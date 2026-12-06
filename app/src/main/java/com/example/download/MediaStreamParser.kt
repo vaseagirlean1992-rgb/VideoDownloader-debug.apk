@@ -1,9 +1,15 @@
 package com.example.download
 
+import android.media.MediaExtractor
+import android.media.MediaFormat
+import android.media.MediaMetadataRetriever
 import android.util.Xml
+import android.webkit.CookieManager
 import okhttp3.OkHttpClient
 import okhttp3.Request
 import org.xmlpull.v1.XmlPullParser
+import java.io.File
+import java.io.FileOutputStream
 import java.io.StringReader
 import java.net.URI
 import javax.crypto.Cipher
@@ -14,12 +20,32 @@ data class DetectedStream(
     val url: String,
     val title: String,
     val formatTag: String, // "mp4", "m3u8", "mpd", "mp3", "m4a", "webm"
-    val qualityLabel: String = "Auto",
+    val qualityLabel: String = "",
+    val height: Int = 0,
+    val bandwidthBps: Long = 0L,
+    val sizeBytes: Long = 0L,
+    val isProbing: Boolean = false,
+    val isMultiVariant: Boolean = false,
     val isAudioOnly: Boolean = false,
     val refererUrl: String? = null,
     val userAgent: String? = null,
     val detectedAt: Long = System.currentTimeMillis()
 )
+
+sealed class StreamInspectionResult {
+    data class MasterVariants(
+        val variants: List<StreamQualityOption>,
+        val isDrmProtected: Boolean = false
+    ) : StreamInspectionResult()
+
+    data class SingleStream(
+        val height: Int,
+        val bandwidthBps: Long,
+        val sizeBytes: Long,
+        val label: String,
+        val isDrmProtected: Boolean = false
+    ) : StreamInspectionResult()
+}
 
 data class StreamQualityOption(
     val height: Int,
@@ -108,15 +134,63 @@ class MediaStreamParser(private val client: OkHttpClient) {
                 relativeOrAbsolute.trim()
             }
         }
+
+        fun inferHeightFromUrl(url: String): Int {
+            val resMatch = Regex("""(\d{3,4})x(2160|1440|1080|720|540|480|360|320|240|144)""", RegexOption.IGNORE_CASE)
+                .find(url)
+            if (resMatch != null) {
+                return resMatch.groupValues[2].toIntOrNull() ?: 0
+            }
+            val pMatch = Regex("""(?:^|[/_\-.=?&])(2160|1440|1080|720|540|480|360|320|240)p(?:[/_\-.&?]|$)""", RegexOption.IGNORE_CASE)
+                .find(url)
+            if (pMatch != null) {
+                return pMatch.groupValues[1].toIntOrNull() ?: 0
+            }
+            val bareMatch = Regex("""(?:^|[/_\-.=?&])(2160|1440|1080|720|480|360|320|240)(?:[/_\-.&?]|$)""", RegexOption.IGNORE_CASE)
+                .find(url)
+            return bareMatch?.groupValues?.getOrNull(1)?.toIntOrNull() ?: 0
+        }
+
+        fun estimateHeightFromBitrate(bps: Long): Int {
+            return when {
+                bps >= 6_500_000L -> 1440
+                bps >= 3_200_000L -> 1080
+                bps >= 1_500_000L -> 720
+                bps >= 750_000L -> 480
+                bps >= 430_000L -> 360
+                bps >= 260_000L -> 320
+                bps > 0L -> 240
+                else -> 0
+            }
+        }
+
+        fun safeCookieFor(url: String): String? {
+            return try {
+                CookieManager.getInstance().getCookie(url)?.takeIf { it.isNotBlank() }
+            } catch (_: Throwable) {
+                null
+            }
+        }
     }
 
-    fun fetchText(url: String, referer: String? = null, userAgent: String? = null): String {
-        val builder = Request.Builder()
-            .url(url)
-            .header("User-Agent", userAgent ?: DEFAULT_USER_AGENT)
+    private fun applyHeaders(
+        builder: Request.Builder,
+        url: String,
+        referer: String?,
+        userAgent: String?
+    ): Request.Builder {
+        builder.header("User-Agent", userAgent ?: DEFAULT_USER_AGENT)
         if (!referer.isNullOrBlank()) {
             builder.header("Referer", referer)
         }
+        safeCookieFor(url)?.let { cookie ->
+            builder.header("Cookie", cookie)
+        }
+        return builder
+    }
+
+    fun fetchText(url: String, referer: String? = null, userAgent: String? = null): String {
+        val builder = applyHeaders(Request.Builder().url(url), url, referer, userAgent)
         client.newCall(builder.build()).execute().use { response ->
             if (!response.isSuccessful) {
                 throw IllegalStateException("HTTP ${response.code} while loading $url")
@@ -126,12 +200,7 @@ class MediaStreamParser(private val client: OkHttpClient) {
     }
 
     fun fetchBytes(url: String, referer: String? = null, userAgent: String? = null): ByteArray {
-        val builder = Request.Builder()
-            .url(url)
-            .header("User-Agent", userAgent ?: DEFAULT_USER_AGENT)
-        if (!referer.isNullOrBlank()) {
-            builder.header("Referer", referer)
-        }
+        val builder = applyHeaders(Request.Builder().url(url), url, referer, userAgent)
         client.newCall(builder.build()).execute().use { response ->
             if (!response.isSuccessful) {
                 throw IllegalStateException("HTTP ${response.code} while downloading $url")
@@ -163,11 +232,17 @@ class MediaStreamParser(private val client: OkHttpClient) {
 
         val streams = matches.map { mediaUrl ->
             val fmt = detectFormatFromUrl(mediaUrl)
+            val inferredH = inferHeightFromUrl(mediaUrl)
             DetectedStream(
                 url = mediaUrl,
                 title = cleanTitle,
                 formatTag = fmt,
-                qualityLabel = if (isAudioFormat(fmt)) "Audio" else fmt.uppercase(),
+                qualityLabel = when {
+                    isAudioFormat(fmt) -> "Audio"
+                    inferredH > 0 -> "${inferredH}p"
+                    else -> fmt.uppercase()
+                },
+                height = inferredH,
                 isAudioOnly = isAudioFormat(fmt),
                 refererUrl = pageUrl,
                 userAgent = DEFAULT_USER_AGENT
@@ -187,19 +262,310 @@ class MediaStreamParser(private val client: OkHttpClient) {
 
     fun probeContentLength(url: String, referer: String? = null, userAgent: String? = null): Long {
         return try {
-            val builder = Request.Builder()
-                .url(url)
-                .head()
-                .header("User-Agent", userAgent ?: DEFAULT_USER_AGENT)
-            if (!referer.isNullOrBlank()) {
-                builder.header("Referer", referer)
-            }
+            val builder = applyHeaders(Request.Builder().url(url).head(), url, referer, userAgent)
             client.newCall(builder.build()).execute().use { resp ->
                 resp.header("Content-Length")?.toLongOrNull() ?: 0L
             }
         } catch (_: Exception) {
             0L
         }
+    }
+
+    fun inspectDetectedStream(
+        streamUrl: String,
+        referer: String? = null,
+        userAgent: String? = null,
+        cacheDir: File? = null
+    ): StreamInspectionResult {
+        val format = detectFormatFromUrl(streamUrl)
+        if (format in setOf("mp4", "mp3", "m4a", "aac", "ogg", "webm")) {
+            val size = probeContentLength(streamUrl, referer, userAgent)
+            var h = inferHeightFromUrl(streamUrl)
+            var bps = 0L
+            if (!isAudioFormat(format) && h == 0) {
+                val probed = probeDirectVideoMetadata(streamUrl, referer, userAgent)
+                h = probed.first
+                bps = probed.second
+            }
+            val label = when {
+                isAudioFormat(format) -> "Audio ${format.uppercase()}"
+                h > 0 -> "${h}p"
+                else -> format.uppercase()
+            }
+            return StreamInspectionResult.SingleStream(
+                height = h,
+                bandwidthBps = bps,
+                sizeBytes = size,
+                label = label
+            )
+        }
+
+        if (format == "mpd") {
+            val xml = fetchText(streamUrl, referer, userAgent)
+            val variants = probeDashQualities(streamUrl, xml, preferAudio = false)
+            return if (variants.size > 1) {
+                StreamInspectionResult.MasterVariants(variants)
+            } else {
+                val first = variants.firstOrNull()
+                StreamInspectionResult.SingleStream(
+                    height = first?.height ?: 0,
+                    bandwidthBps = first?.bandwidthBps ?: 0L,
+                    sizeBytes = first?.contentLengthBytes ?: 0L,
+                    label = first?.titleLabel ?: "MPD"
+                )
+            }
+        }
+
+        val body = fetchText(streamUrl, referer, userAgent)
+        if (!body.trimStart().startsWith("#EXTM3U")) {
+            val size = probeContentLength(streamUrl, referer, userAgent)
+            val h = inferHeightFromUrl(streamUrl)
+            return StreamInspectionResult.SingleStream(
+                height = h,
+                bandwidthBps = 0L,
+                sizeBytes = size,
+                label = if (h > 0) "${h}p" else "MP4"
+            )
+        }
+
+        val lines = body.lines().map { it.trim() }.filter { it.isNotEmpty() }
+        if (lines.any { it.startsWith("#EXT-X-STREAM-INF") }) {
+            val variants = parseMasterHlsVariants(streamUrl, lines, preferAudio = false)
+            if (variants.isNotEmpty()) {
+                return StreamInspectionResult.MasterVariants(variants)
+            }
+        }
+
+        // Single HLS media playlist: inspect URL, segment URLs, bitrate, and first segment video height
+        var height = inferHeightFromUrl(streamUrl)
+        var firstSegUrl: String? = null
+        var firstSegDuration = 0.0
+        var initSegUrl: String? = null
+        var keyMethod: String? = null
+        var keyUrl: String? = null
+        var keyIv: String? = null
+        var isDrm = false
+        var pendingDur = 0.0
+
+        for (line in lines) {
+            when {
+                line.startsWith("#EXT-X-KEY:") -> {
+                    val m = Regex("METHOD=([^,]+)").find(line)?.groupValues?.getOrNull(1)?.uppercase()
+                    keyMethod = m
+                    if (m != null && m != "NONE" && m != "AES-128") {
+                        isDrm = true
+                    }
+                    val u = Regex("""URI="([^"]+)"""").find(line)?.groupValues?.getOrNull(1)
+                    if (u != null) {
+                        if (u.startsWith("skd://") || u.contains("widevine", true) || u.contains("playready", true)) {
+                            isDrm = true
+                        } else {
+                            keyUrl = resolveUrl(streamUrl, u)
+                        }
+                    }
+                    keyIv = Regex("IV=0x([0-9a-fA-F]+)").find(line)?.groupValues?.getOrNull(1)
+                }
+                line.startsWith("#EXT-X-MAP:") -> {
+                    val u = Regex("""URI="([^"]+)"""").find(line)?.groupValues?.getOrNull(1)
+                    if (u != null) {
+                        initSegUrl = resolveUrl(streamUrl, u)
+                        if (height == 0) height = inferHeightFromUrl(initSegUrl)
+                    }
+                }
+                line.startsWith("#EXTINF:") -> {
+                    pendingDur = line.removePrefix("#EXTINF:").substringBefore(',').trim().toDoubleOrNull() ?: 0.0
+                }
+                !line.startsWith("#") && firstSegUrl == null -> {
+                    firstSegUrl = resolveUrl(streamUrl, line)
+                    firstSegDuration = pendingDur
+                    if (height == 0) height = inferHeightFromUrl(firstSegUrl)
+                }
+            }
+        }
+
+        var bandwidthBps = 0L
+        var estimatedTotalBytes = 0L
+        val segCount = lines.count { !it.startsWith("#") }
+
+        if (firstSegUrl != null) {
+            val segBytes = probeContentLength(firstSegUrl, referer, userAgent)
+            if (segBytes > 0L) {
+                if (firstSegDuration > 0.1) {
+                    bandwidthBps = ((segBytes * 8.0) / firstSegDuration).toLong()
+                }
+                if (segCount > 0) {
+                    estimatedTotalBytes = segBytes * segCount
+                }
+            }
+        }
+
+        if (height == 0 && !isDrm && firstSegUrl != null && cacheDir != null) {
+            height = probeHlsSegmentHeight(
+                initUrl = initSegUrl,
+                segUrl = firstSegUrl,
+                keyUrl = if (keyMethod == "AES-128") keyUrl else null,
+                keyIv = keyIv,
+                referer = referer,
+                userAgent = userAgent,
+                cacheDir = cacheDir
+            )
+        }
+
+        val approxHeight = if (height > 0) height else estimateHeightFromBitrate(bandwidthBps)
+        val label = when {
+            height > 0 -> "${height}p"
+            approxHeight > 0 -> "~${approxHeight}p"
+            bandwidthBps > 0 -> "${bandwidthBps / 1000} kbps"
+            else -> "M3U8"
+        }
+
+        return StreamInspectionResult.SingleStream(
+            height = height.takeIf { it > 0 } ?: approxHeight,
+            bandwidthBps = bandwidthBps,
+            sizeBytes = estimatedTotalBytes,
+            label = label,
+            isDrmProtected = isDrm
+        )
+    }
+
+    private fun probeDirectVideoMetadata(
+        url: String,
+        referer: String?,
+        userAgent: String?
+    ): Pair<Int, Long> {
+        val retriever = MediaMetadataRetriever()
+        return try {
+            val headers = HashMap<String, String>()
+            headers["User-Agent"] = userAgent ?: DEFAULT_USER_AGENT
+            if (!referer.isNullOrBlank()) headers["Referer"] = referer
+            safeCookieFor(url)?.let { headers["Cookie"] = it }
+            retriever.setDataSource(url, headers)
+            val h = retriever.extractMetadata(MediaMetadataRetriever.METADATA_KEY_VIDEO_HEIGHT)?.toIntOrNull() ?: 0
+            val br = retriever.extractMetadata(MediaMetadataRetriever.METADATA_KEY_BITRATE)?.toLongOrNull() ?: 0L
+            h to br
+        } catch (_: Throwable) {
+            0 to 0L
+        } finally {
+            try {
+                retriever.release()
+            } catch (_: Throwable) {
+            }
+        }
+    }
+
+    private fun probeHlsSegmentHeight(
+        initUrl: String?,
+        segUrl: String,
+        keyUrl: String?,
+        keyIv: String?,
+        referer: String?,
+        userAgent: String?,
+        cacheDir: File
+    ): Int {
+        val tempFile = File(cacheDir, "probe_${System.nanoTime()}.bin")
+        val extractor = MediaExtractor()
+        return try {
+            FileOutputStream(tempFile).use { out ->
+                if (!initUrl.isNullOrBlank()) {
+                    out.write(fetchBytes(initUrl, referer, userAgent))
+                }
+                if (!keyUrl.isNullOrBlank()) {
+                    val key = fetchBytes(keyUrl, referer, userAgent)
+                    val enc = fetchBytes(segUrl, referer, userAgent)
+                    out.write(decryptAes128(enc, key, keyIv, 0))
+                } else {
+                    val builder = applyHeaders(
+                        Request.Builder().url(segUrl).header("Range", "bytes=0-262143"),
+                        segUrl,
+                        referer,
+                        userAgent
+                    )
+                    client.newCall(builder.build()).execute().use { resp ->
+                        if (resp.isSuccessful || resp.code == 206) {
+                            resp.body?.byteStream()?.use { input ->
+                                val buf = ByteArray(16 * 1024)
+                                var written = 0
+                                while (written < 262144) {
+                                    val r = input.read(buf)
+                                    if (r <= 0) break
+                                    out.write(buf, 0, r)
+                                    written += r
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            if (tempFile.length() < 1024L) return 0
+            extractor.setDataSource(tempFile.absolutePath)
+            for (i in 0 until extractor.trackCount) {
+                val fmt = extractor.getTrackFormat(i)
+                val mime = fmt.getString(MediaFormat.KEY_MIME).orEmpty()
+                if (mime.startsWith("video/") && fmt.containsKey(MediaFormat.KEY_HEIGHT)) {
+                    return fmt.getInteger(MediaFormat.KEY_HEIGHT)
+                }
+            }
+            0
+        } catch (_: Throwable) {
+            0
+        } finally {
+            try {
+                extractor.release()
+            } catch (_: Throwable) {
+            }
+            tempFile.delete()
+        }
+    }
+
+    private fun parseMasterHlsVariants(
+        streamUrl: String,
+        lines: List<String>,
+        preferAudio: Boolean
+    ): List<StreamQualityOption> {
+        val rawOptions = mutableListOf<StreamQualityOption>()
+        var i = 0
+        while (i < lines.size) {
+            val line = lines[i]
+            if (line.startsWith("#EXT-X-STREAM-INF")) {
+                val bw = Regex("BANDWIDTH=(\\d+)").find(line)?.groupValues?.getOrNull(1)?.toLongOrNull() ?: 0L
+                val res = Regex("RESOLUTION=([0-9]+x[0-9]+)").find(line)?.groupValues?.getOrNull(1)
+                val height = res?.substringAfter('x')?.toIntOrNull()
+                    ?: Regex("""NAME="([^"]+)"""").find(line)?.groupValues?.getOrNull(1)
+                        ?.let { Regex("(\\d{3,4})").find(it)?.groupValues?.getOrNull(1)?.toIntOrNull() }
+                    ?: 0
+                val nextUrl = lines.drop(i + 1).firstOrNull { !it.startsWith("#") }
+                if (nextUrl != null) {
+                    val resolved = resolveUrl(streamUrl, nextUrl)
+                    val h = if (height > 0) height else inferHeightFromUrl(resolved)
+                    val estH = if (h > 0) h else estimateHeightFromBitrate(bw)
+                    val label = when {
+                        preferAudio && h == 0 -> if (bw > 0) "${bw / 1000} kbps" else "Audio"
+                        h > 0 -> "${h}p"
+                        estH > 0 -> "~${estH}p"
+                        bw > 0 -> "${bw / 1000} kbps"
+                        else -> "Auto"
+                    }
+                    rawOptions.add(
+                        StreamQualityOption(
+                            height = h.takeIf { it > 0 } ?: estH,
+                            titleLabel = label,
+                            bandwidthBps = bw,
+                            targetUrl = resolved,
+                            formatTag = if (h > 0) "${h}p • m3u8" else "m3u8"
+                        )
+                    )
+                }
+            }
+            i++
+        }
+
+        val deduped = rawOptions
+            .groupBy { it.titleLabel }
+            .values
+            .map { group -> group.maxByOrNull { it.bandwidthBps }!! }
+            .sortedWith(compareByDescending<StreamQualityOption> { it.height }.thenByDescending { it.bandwidthBps })
+
+        return deduped.mapIndexed { idx, opt -> opt.copy(isRecommended = idx == 0) }
     }
 
     fun probeAvailableQualities(
@@ -253,50 +619,9 @@ class MediaStreamParser(private val client: OkHttpClient) {
 
         val lines = body.lines().map { it.trim() }.filter { it.isNotEmpty() }
         if (lines.any { it.startsWith("#EXT-X-STREAM-INF") }) {
-            val rawOptions = mutableListOf<StreamQualityOption>()
-            var i = 0
-            while (i < lines.size) {
-                val line = lines[i]
-                if (line.startsWith("#EXT-X-STREAM-INF")) {
-                    val bw = Regex("BANDWIDTH=(\\d+)").find(line)?.groupValues?.getOrNull(1)?.toLongOrNull() ?: 0L
-                    val res = Regex("RESOLUTION=([0-9]+x[0-9]+)").find(line)?.groupValues?.getOrNull(1)
-                    val height = res?.substringAfter('x')?.toIntOrNull()
-                        ?: Regex("""NAME="([^"]+)"""").find(line)?.groupValues?.getOrNull(1)
-                            ?.let { Regex("(\\d{3,4})").find(it)?.groupValues?.getOrNull(1)?.toIntOrNull() }
-                        ?: 0
-                    val nextUrl = lines.drop(i + 1).firstOrNull { !it.startsWith("#") }
-                    if (nextUrl != null) {
-                        val resolved = resolveUrl(streamUrl, nextUrl)
-                        val h = if (height > 0) height else inferHeightFromUrl(resolved)
-                        val label = when {
-                            preferAudio && h == 0 -> if (bw > 0) "${bw / 1000} kbps" else "Audio"
-                            h > 0 -> "${h}p"
-                            bw > 0 -> "${bw / 1000} kbps"
-                            else -> "Auto"
-                        }
-                        rawOptions.add(
-                            StreamQualityOption(
-                                height = h,
-                                titleLabel = label,
-                                bandwidthBps = bw,
-                                targetUrl = resolved,
-                                formatTag = if (h > 0) "${h}p • m3u8" else "m3u8"
-                            )
-                        )
-                    }
-                }
-                i++
-            }
-
-            // Deduplicate by resolution label keeping highest bandwidth, sorted highest first
-            val deduped = rawOptions
-                .groupBy { it.titleLabel }
-                .values
-                .map { group -> group.maxByOrNull { it.bandwidthBps }!! }
-                .sortedWith(compareByDescending<StreamQualityOption> { it.height }.thenByDescending { it.bandwidthBps })
-
+            val deduped = parseMasterHlsVariants(streamUrl, lines, preferAudio)
             if (deduped.isNotEmpty()) {
-                return deduped.mapIndexed { idx, opt -> opt.copy(isRecommended = idx == 0) }
+                return deduped
             }
         }
 
@@ -311,12 +636,6 @@ class MediaStreamParser(private val client: OkHttpClient) {
                 isRecommended = true
             )
         )
-    }
-
-    private fun inferHeightFromUrl(url: String): Int {
-        val m = Regex("""(?:^|[/_\-.=?])(2160|1440|1080|720|480|360|320|240)p?(?:[/_\-.&?]|$)""", RegexOption.IGNORE_CASE)
-            .find(url)
-        return m?.groupValues?.getOrNull(1)?.toIntOrNull() ?: 0
     }
 
     private fun probeDashQualities(mpdUrl: String, xmlContent: String, preferAudio: Boolean): List<StreamQualityOption> {

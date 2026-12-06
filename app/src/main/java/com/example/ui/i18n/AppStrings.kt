@@ -136,7 +136,8 @@ data class AppStrings(
     val qualityMedium: String = "Medium",
     val qualityLow: String = "Low",
     val qualityOriginal: String = "Original quality",
-    val downloadNow: String = "Download"
+    val downloadNow: String = "Download",
+    val probingQuality: String = "Checking quality…"
 ) {
     fun describeHeight(height: Int): String {
         return when {
@@ -148,6 +149,18 @@ data class AppStrings(
             height >= 300 -> "$qualityMedium ($height)"
             height > 0 -> "$qualityLow ($height)"
             else -> qualityOriginal
+        }
+    }
+
+    fun describeShortTier(height: Int): String {
+        return when {
+            height >= 1080 -> qualityBest
+            height >= 720 -> qualityHigh
+            height >= 480 -> qualityGood
+            height >= 360 -> qualityNormal
+            height >= 300 -> qualityMedium
+            height > 0 -> qualityLow
+            else -> ""
         }
     }
 }
@@ -265,7 +278,8 @@ object StringsProvider {
         qualityMedium = "Medie",
         qualityLow = "Joasă",
         qualityOriginal = "Calitate originală",
-        downloadNow = "Descarcă"
+        downloadNow = "Descarcă",
+        probingQuality = "Se verifică calitatea…"
     )
 
     private val russianStrings = AppStrings(
@@ -345,7 +359,8 @@ object StringsProvider {
         qualityMedium = "Среднее",
         qualityLow = "Низкое",
         qualityOriginal = "Оригинальное качество",
-        downloadNow = "Скачать"
+        downloadNow = "Скачать",
+        probingQuality = "Проверка качества…"
     )
 
     private val ukrainianStrings = AppStrings(

@@ -28,8 +28,9 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.statusBars
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.windowInsetsPadding
+import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.lazy.LazyColumn
-import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.BasicTextField
 import androidx.compose.foundation.text.KeyboardActions
@@ -42,8 +43,9 @@ import androidx.compose.material.icons.filled.ExpandMore
 import androidx.compose.material.icons.filled.Refresh
 import androidx.compose.material.icons.filled.VideoFile
 import androidx.compose.material3.Badge
-import androidx.compose.material3.FilledTonalButton
 import androidx.compose.material3.ButtonDefaults
+import androidx.compose.material3.CircularProgressIndicator
+import androidx.compose.material3.FilledTonalButton
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
@@ -72,6 +74,7 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.viewinterop.AndroidView
 import com.example.data.local.MediaOutputType
 import com.example.download.DetectedStream
+import com.example.download.MediaStoreSaver
 import com.example.download.MediaStreamParser
 import com.example.ui.i18n.LocalAppStrings
 import com.example.ui.theme.CyanAccent
@@ -353,38 +356,97 @@ fun WebBrowserExtractorScreen(
                     LazyColumn(
                         modifier = Modifier
                             .fillMaxWidth()
-                            .heightIn(max = 220.dp)
-                            .padding(horizontal = 12.dp, vertical = 4.dp),
+                            .heightIn(max = 280.dp)
+                            .padding(horizontal = 12.dp, vertical = 6.dp),
                         verticalArrangement = Arrangement.spacedBy(8.dp)
                     ) {
-                        items(detectedStreams, key = { it.url }) { stream ->
+                        itemsIndexed(detectedStreams, key = { _, it -> it.url }) { index, stream ->
+                            val isBestQuality = !stream.isAudioOnly && (stream.height >= 1080 || (index == 0 && stream.height > 0))
+                            val qualityBadgeBg = when {
+                                stream.isAudioOnly -> MintSection.copy(alpha = 0.22f)
+                                isBestQuality -> MintSection.copy(alpha = 0.22f)
+                                stream.height >= 720 -> VioletPrimary.copy(alpha = 0.28f)
+                                else -> Color.White.copy(alpha = 0.10f)
+                            }
+                            val qualityBadgeFg = when {
+                                stream.isAudioOnly -> MintSection
+                                isBestQuality -> MintSection
+                                stream.height >= 720 -> VioletBright
+                                else -> Color.White
+                            }
+                            val qualityText = stream.qualityLabel.ifBlank { stream.formatTag.uppercase() }
+                            val tierLabel = strings.describeShortTier(stream.height)
+                            val metaParts = buildList {
+                                if (tierLabel.isNotEmpty()) add(tierLabel)
+                                add(stream.formatTag.uppercase())
+                                if (stream.sizeBytes > 0L) {
+                                    add(MediaStoreSaver.formatFileSize(stream.sizeBytes))
+                                } else if (stream.bandwidthBps > 0L) {
+                                    val kbps = stream.bandwidthBps / 1000L
+                                    if (kbps >= 1000L) {
+                                        add(String.format("%.1f Mbps", stream.bandwidthBps / 1_000_000.0))
+                                    } else {
+                                        add("$kbps kbps")
+                                    }
+                                }
+                            }.joinToString(" • ")
+
                             Surface(
                                 color = DarkSurfaceElevated,
-                                shape = RoundedCornerShape(10.dp),
+                                shape = RoundedCornerShape(12.dp),
                                 modifier = Modifier.fillMaxWidth()
                             ) {
                                 Row(
                                     modifier = Modifier
                                         .fillMaxWidth()
-                                        .padding(10.dp),
+                                        .padding(horizontal = 10.dp, vertical = 8.dp),
                                     verticalAlignment = Alignment.CenterVertically
                                 ) {
-                                    Surface(
-                                        color = if (stream.isAudioOnly) MintSection.copy(alpha = 0.2f) else VioletPrimary.copy(alpha = 0.25f),
-                                        shape = RoundedCornerShape(6.dp)
-                                    ) {
-                                        Text(
-                                            text = stream.formatTag.uppercase(),
-                                            style = MaterialTheme.typography.labelSmall,
-                                            color = if (stream.isAudioOnly) MintSection else VioletBright,
-                                            modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp)
-                                        )
-                                    }
-                                    Spacer(Modifier.width(10.dp))
                                     Column(modifier = Modifier.weight(1f)) {
+                                        Row(
+                                            verticalAlignment = Alignment.CenterVertically,
+                                            horizontalArrangement = Arrangement.spacedBy(6.dp)
+                                        ) {
+                                            Surface(
+                                                color = qualityBadgeBg,
+                                                shape = RoundedCornerShape(6.dp)
+                                            ) {
+                                                Row(
+                                                    modifier = Modifier.padding(horizontal = 8.dp, vertical = 3.dp),
+                                                    verticalAlignment = Alignment.CenterVertically,
+                                                    horizontalArrangement = Arrangement.spacedBy(4.dp)
+                                                ) {
+                                                    if (stream.isProbing && stream.height == 0) {
+                                                        CircularProgressIndicator(
+                                                            modifier = Modifier.size(11.dp),
+                                                            strokeWidth = 1.6.dp,
+                                                            color = qualityBadgeFg
+                                                        )
+                                                    }
+                                                    Text(
+                                                        text = qualityText,
+                                                        style = MaterialTheme.typography.labelMedium,
+                                                        fontWeight = FontWeight.Bold,
+                                                        color = qualityBadgeFg
+                                                    )
+                                                }
+                                            }
+                                            Text(
+                                                text = if (stream.isProbing && stream.height == 0) {
+                                                    strings.probingQuality
+                                                } else {
+                                                    metaParts
+                                                },
+                                                style = MaterialTheme.typography.labelSmall,
+                                                color = if (isBestQuality) MintSection else TextSecondary,
+                                                maxLines = 1,
+                                                overflow = TextOverflow.Ellipsis
+                                            )
+                                        }
+                                        Spacer(Modifier.height(3.dp))
                                         Text(
                                             text = stream.title,
-                                            style = MaterialTheme.typography.bodyMedium,
+                                            style = MaterialTheme.typography.bodySmall,
                                             fontWeight = FontWeight.Medium,
                                             maxLines = 1,
                                             overflow = TextOverflow.Ellipsis
@@ -392,25 +454,41 @@ fun WebBrowserExtractorScreen(
                                         Text(
                                             text = stream.url,
                                             style = MaterialTheme.typography.labelSmall,
+                                            fontFamily = JetBrainsMono,
                                             color = TextMuted,
                                             maxLines = 1,
                                             overflow = TextOverflow.Ellipsis
                                         )
                                     }
                                     Spacer(Modifier.width(8.dp))
+                                    val mp4Label = when {
+                                        stream.isAudioOnly -> "MP4"
+                                        stream.height > 0 -> "MP4 ${stream.height}p"
+                                        stream.qualityLabel.isNotBlank() && stream.qualityLabel != stream.formatTag.uppercase() ->
+                                            "MP4 ${stream.qualityLabel}"
+                                        else -> "MP4"
+                                    }
                                     FilledTonalButton(
                                         onClick = {
                                             onDownloadStream(stream, MediaOutputType.VIDEO)
                                         },
                                         colors = ButtonDefaults.filledTonalButtonColors(
-                                            containerColor = VioletPrimary,
-                                            contentColor = Color.White
+                                            containerColor = if (isBestQuality) MintSection else VioletPrimary,
+                                            contentColor = if (isBestQuality) Color.Black else Color.White
                                         ),
-                                        modifier = Modifier.height(36.dp)
+                                        contentPadding = PaddingValues(horizontal = 10.dp, vertical = 0.dp),
+                                        modifier = Modifier
+                                            .heightIn(min = 42.dp)
+                                            .testTag("stream_mp4_button_$index")
                                     ) {
                                         Icon(Icons.Filled.VideoFile, null, modifier = Modifier.size(15.dp))
                                         Spacer(Modifier.width(4.dp))
-                                        Text("MP4", style = MaterialTheme.typography.labelSmall)
+                                        Text(
+                                            text = mp4Label,
+                                            style = MaterialTheme.typography.labelMedium,
+                                            fontWeight = FontWeight.Bold,
+                                            maxLines = 1
+                                        )
                                     }
                                     Spacer(Modifier.width(6.dp))
                                     FilledTonalButton(
@@ -418,14 +496,22 @@ fun WebBrowserExtractorScreen(
                                             onDownloadStream(stream, MediaOutputType.AUDIO)
                                         },
                                         colors = ButtonDefaults.filledTonalButtonColors(
-                                            containerColor = MintSection.copy(alpha = 0.25f),
+                                            containerColor = MintSection.copy(alpha = 0.22f),
                                             contentColor = MintSection
                                         ),
-                                        modifier = Modifier.height(36.dp)
+                                        contentPadding = PaddingValues(horizontal = 10.dp, vertical = 0.dp),
+                                        modifier = Modifier
+                                            .heightIn(min = 42.dp)
+                                            .testTag("stream_mp3_button_$index")
                                     ) {
                                         Icon(Icons.Filled.AudioFile, null, modifier = Modifier.size(15.dp))
                                         Spacer(Modifier.width(4.dp))
-                                        Text("MP3", style = MaterialTheme.typography.labelSmall)
+                                        Text(
+                                            text = "MP3",
+                                            style = MaterialTheme.typography.labelMedium,
+                                            fontWeight = FontWeight.Bold,
+                                            maxLines = 1
+                                        )
                                     }
                                 }
                             }

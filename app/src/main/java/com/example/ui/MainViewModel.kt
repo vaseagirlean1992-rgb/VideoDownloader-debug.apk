@@ -14,6 +14,7 @@ import com.example.data.settings.DownloaderSettings
 import com.example.download.DetectedStream
 import com.example.download.MediaStoreSaver
 import com.example.download.MediaStreamParser
+import com.example.download.StreamInspectionResult
 import com.example.download.StreamQualityOption
 import com.example.ui.components.QualityPickerUiState
 import kotlinx.coroutines.Dispatchers
@@ -22,8 +23,10 @@ import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.stateIn
+import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
 import java.io.File
+import java.util.concurrent.ConcurrentHashMap
 
 class MainViewModel(application: Application) : AndroidViewModel(application) {
 
@@ -69,6 +72,10 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
 
     private val _qualityPickerState = MutableStateFlow(QualityPickerUiState())
     val qualityPickerState: StateFlow<QualityPickerUiState> = _qualityPickerState.asStateFlow()
+
+    private val seenStreamUrls = ConcurrentHashMap.newKeySet<String>()
+    private val expandedMasterUrls = ConcurrentHashMap.newKeySet<String>()
+    private val variantMetadataMap = ConcurrentHashMap<String, StreamQualityOption>()
 
     fun setUrlInput(value: String) {
         _urlInput.value = value
@@ -119,6 +126,35 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         requestStreamQualityPicker(syntheticStream, outputType)
     }
 
+    /**
+     * Starts download directly when the clicked row already represents a specific quality
+     * (e.g. 1080p / 720p / 480p / 320p / 240p), or opens the quality picker if multi-variant/unprobed.
+     * Returns true if download started immediately without opening the modal picker.
+     */
+    fun startDetectedStreamDownload(stream: DetectedStream, outputType: MediaOutputType): Boolean {
+        if (stream.isMultiVariant || (stream.isProbing && stream.height == 0 && !stream.isAudioOnly)) {
+            requestStreamQualityPicker(stream, outputType)
+            return false
+        }
+        val resolvedTitle = _customTitleInput.value.trim().ifBlank { stream.title }
+        val resolvedFormatTag = when {
+            outputType == MediaOutputType.AUDIO -> "mp3"
+            stream.height > 0 -> "${stream.height}p • ${stream.formatTag}"
+            else -> stream.formatTag
+        }
+        engine.enqueueDownload(
+            title = resolvedTitle,
+            sourceUrl = stream.refererUrl ?: stream.url,
+            streamUrl = stream.url,
+            formatTag = resolvedFormatTag,
+            outputType = outputType,
+            refererUrl = stream.refererUrl,
+            userAgent = stream.userAgent
+        )
+        _customTitleInput.value = ""
+        return true
+    }
+
     fun requestStreamQualityPicker(stream: DetectedStream, outputType: MediaOutputType) {
         val resolvedTitle = _customTitleInput.value.trim().ifBlank { stream.title }
         _qualityPickerState.value = QualityPickerUiState(
@@ -144,9 +180,11 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             val options = probed.ifEmpty {
                 listOf(
                     StreamQualityOption(
-                        height = 0,
-                        titleLabel = if (outputType == MediaOutputType.AUDIO) "Audio" else "Original",
-                        bandwidthBps = 0L,
+                        height = stream.height,
+                        titleLabel = stream.qualityLabel.ifBlank {
+                            if (outputType == MediaOutputType.AUDIO) "Audio" else "Original"
+                        },
+                        bandwidthBps = stream.bandwidthBps,
                         targetUrl = stream.url,
                         formatTag = stream.formatTag,
                         isRecommended = true
@@ -185,6 +223,9 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     fun clearDetectedStreams() {
+        seenStreamUrls.clear()
+        expandedMasterUrls.clear()
+        variantMetadataMap.clear()
         _detectedStreams.value = emptyList()
         _browserTitle.value = ""
     }
@@ -193,6 +234,16 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         if (title.isNotBlank()) {
             _browserTitle.value = title
         }
+    }
+
+    private fun sortStreams(list: List<DetectedStream>): List<DetectedStream> {
+        return list.sortedWith(
+            compareByDescending<DetectedStream> { if (it.isAudioOnly) 0 else 1 }
+                .thenByDescending { it.height }
+                .thenByDescending { it.bandwidthBps }
+                .thenByDescending { it.sizeBytes }
+                .thenBy { it.detectedAt }
+        )
     }
 
     fun onWebResourceSeen(
@@ -212,32 +263,148 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             lower.contains(".ogg")
         if (!looksLikeMedia) return
 
-        // Skip tiny ad/tracking pixels or segments (individual .ts segments are handled inside m3u8)
-        if (lower.contains(".ts?") || lower.endsWith(".ts")) return
+        // Skip individual .ts/.m4s segments (handled inside playlists)
+        if (lower.contains(".ts?") || lower.endsWith(".ts") || lower.contains(".m4s?") || lower.endsWith(".m4s")) return
 
         val rules = ignoreRules.value.filter { it.isEnabled }
         if (rules.any { it.pattern.isNotBlank() && lower.contains(it.pattern.lowercase()) }) {
             return
         }
 
-        val currentList = _detectedStreams.value
-        if (currentList.any { it.url == resourceUrl }) return
+        if (expandedMasterUrls.contains(resourceUrl) || !seenStreamUrls.add(resourceUrl)) {
+            return
+        }
 
         val fmt = MediaStreamParser.detectFormatFromUrl(resourceUrl)
         val isAudio = MediaStreamParser.isAudioFormat(fmt)
         val cleanTitle = pageTitle.ifBlank { _browserTitle.value }
             .ifBlank { Uri.parse(pageUrl).host ?: "Captured Media" }
 
+        val mapped = variantMetadataMap[resourceUrl]
+        val inferredH = mapped?.height ?: MediaStreamParser.inferHeightFromUrl(resourceUrl)
+        val initialLabel = when {
+            mapped != null -> mapped.titleLabel
+            isAudio -> "Audio ${fmt.uppercase()}"
+            inferredH > 0 -> "${inferredH}p"
+            else -> fmt.uppercase()
+        }
+
         val newItem = DetectedStream(
             url = resourceUrl,
             title = cleanTitle,
             formatTag = fmt,
-            qualityLabel = if (isAudio) "Audio ${fmt.uppercase()}" else fmt.uppercase(),
+            qualityLabel = initialLabel,
+            height = inferredH,
+            bandwidthBps = mapped?.bandwidthBps ?: 0L,
+            sizeBytes = mapped?.contentLengthBytes ?: 0L,
+            isProbing = mapped == null && (fmt == "m3u8" || fmt == "mpd" || (fmt == "mp4" && inferredH == 0)),
             isAudioOnly = isAudio,
             refererUrl = pageUrl,
             userAgent = userAgent
         )
-        _detectedStreams.value = listOf(newItem) + currentList
+        _detectedStreams.update { current ->
+            if (current.any { it.url == resourceUrl }) current else sortStreams(current + newItem)
+        }
+
+        // Probe in background so every stream button shows its real resolution (1080p, 720p, 480p, 320p, 240p)
+        if (newItem.isProbing || fmt == "m3u8" || fmt == "mpd") {
+            viewModelScope.launch(Dispatchers.IO) {
+                val result = try {
+                    engine.parser.inspectDetectedStream(
+                        streamUrl = resourceUrl,
+                        referer = pageUrl,
+                        userAgent = userAgent,
+                        cacheDir = app.cacheDir
+                    )
+                } catch (_: Exception) {
+                    null
+                }
+
+                if (result == null) {
+                    _detectedStreams.update { current ->
+                        current.map { item ->
+                            if (item.url == resourceUrl) item.copy(isProbing = false) else item
+                        }
+                    }
+                    return@launch
+                }
+
+                when (result) {
+                    is StreamInspectionResult.MasterVariants -> {
+                        result.variants.forEach { variant ->
+                            variantMetadataMap[variant.targetUrl] = variant
+                        }
+                        if (result.variants.size > 1) {
+                            expandedMasterUrls.add(resourceUrl)
+                            _detectedStreams.update { current ->
+                                val withoutMaster = current.filterNot { it.url == resourceUrl }.toMutableList()
+                                result.variants.forEach { variant ->
+                                    seenStreamUrls.add(variant.targetUrl)
+                                    val variantFormat = MediaStreamParser.detectFormatFromUrl(variant.targetUrl)
+                                    val existingIdx = withoutMaster.indexOfFirst { it.url == variant.targetUrl }
+                                    val updatedStream = DetectedStream(
+                                        url = variant.targetUrl,
+                                        title = cleanTitle,
+                                        formatTag = variantFormat,
+                                        qualityLabel = variant.titleLabel,
+                                        height = variant.height,
+                                        bandwidthBps = variant.bandwidthBps,
+                                        sizeBytes = variant.contentLengthBytes,
+                                        isProbing = false,
+                                        isMultiVariant = false,
+                                        isAudioOnly = isAudio,
+                                        refererUrl = pageUrl,
+                                        userAgent = userAgent
+                                    )
+                                    if (existingIdx >= 0) {
+                                        withoutMaster[existingIdx] = updatedStream
+                                    } else {
+                                        withoutMaster.add(updatedStream)
+                                    }
+                                }
+                                sortStreams(withoutMaster)
+                            }
+                        } else {
+                            val only = result.variants.firstOrNull()
+                            _detectedStreams.update { current ->
+                                sortStreams(
+                                    current.map { item ->
+                                        if (item.url == resourceUrl) {
+                                            item.copy(
+                                                height = only?.height ?: item.height,
+                                                bandwidthBps = only?.bandwidthBps ?: item.bandwidthBps,
+                                                qualityLabel = only?.titleLabel ?: item.qualityLabel,
+                                                isProbing = false
+                                            )
+                                        } else item
+                                    }
+                                )
+                            }
+                        }
+                    }
+
+                    is StreamInspectionResult.SingleStream -> {
+                        _detectedStreams.update { current ->
+                            sortStreams(
+                                current.map { item ->
+                                    if (item.url == resourceUrl) {
+                                        val finalHeight = if (result.height > 0) result.height else item.height
+                                        val finalLabel = if (result.label.isNotBlank()) result.label else item.qualityLabel
+                                        item.copy(
+                                            height = finalHeight,
+                                            bandwidthBps = if (result.bandwidthBps > 0L) result.bandwidthBps else item.bandwidthBps,
+                                            sizeBytes = if (result.sizeBytes > 0L) result.sizeBytes else item.sizeBytes,
+                                            qualityLabel = finalLabel,
+                                            isProbing = false
+                                        )
+                                    } else item
+                                }
+                            )
+                        }
+                    }
+                }
+            }
+        }
     }
 
     fun pauseTask(taskId: Long) = engine.pauseTask(taskId)

@@ -375,6 +375,9 @@ class DownloadEngine(
                     if (!task.refererUrl.isNullOrBlank()) {
                         reqBuilder.header("Referer", task.refererUrl!!)
                     }
+                    MediaStreamParser.safeCookieFor(parsed.url)?.let { cookie ->
+                        reqBuilder.header("Cookie", cookie)
+                    }
                     if (existingBytes > 0L) {
                         reqBuilder.header("Range", "bytes=$existingBytes-")
                     }

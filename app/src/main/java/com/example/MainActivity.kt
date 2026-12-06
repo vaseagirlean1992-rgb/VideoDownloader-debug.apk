@@ -182,7 +182,19 @@ private fun VideoDownloaderRoot(viewModel: MainViewModel) {
                 onPageTitleChanged = { viewModel.updateBrowserPageTitle(it) },
                 onDownloadStream = { stream, outType ->
                     ensureNotificationPermission()
-                    viewModel.requestStreamQualityPicker(stream, outType)
+                    val startedImmediately = viewModel.startDetectedStreamDownload(stream, outType)
+                    if (startedImmediately) {
+                        val qLabel = stream.qualityLabel.ifBlank { outType.name }
+                        android.widget.Toast.makeText(
+                            context,
+                            "${strings.downloadNow}: $qLabel",
+                            android.widget.Toast.LENGTH_SHORT
+                        ).show()
+                        if (settings.autoCloseBrowserOnDetect) {
+                            overlayRoute = OverlayRoute.None
+                            currentMainTab = 1
+                        }
+                    }
                 },
                 onClose = {
                     overlayRoute = OverlayRoute.None
