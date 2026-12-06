@@ -45,12 +45,34 @@ object MediaMuxerHelper {
             return muxedFile to targetExt
         }
 
-        // Fallback: keep combined raw stream so download completes cleanly if container is already playable TS/MP4
+        // Fallback: keep combined raw stream so download completes cleanly if container is already MP3/AAC/TS/MP4
         muxedFile.delete()
-        val fallbackExt = if (wantAudioOnly) "aac" else "mp4"
+        val fallbackExt = if (wantAudioOnly) {
+            if (looksLikeMp3File(combinedRaw)) "mp3" else "aac"
+        } else {
+            "mp4"
+        }
         val fallbackFile = File(workDir, "output_fallback.$fallbackExt")
         combinedRaw.renameTo(fallbackFile)
         return fallbackFile to fallbackExt
+    }
+
+    private fun looksLikeMp3File(file: File): Boolean {
+        return try {
+            val head = ByteArray(16)
+            val read = file.inputStream().use { it.read(head) }
+            if (read < 3) return false
+            // ID3 tag
+            if (head[0] == 'I'.code.toByte() && head[1] == 'D'.code.toByte() && head[2] == '3'.code.toByte()) {
+                return true
+            }
+            // MPEG Audio frame sync (0xFF followed by 0xE0..0xFF, layer != 00 ADTS is 0xF0/0xF8 layer 00, MP3 layer is 01/10/11)
+            val b0 = head[0].toInt() and 0xFF
+            val b1 = head[1].toInt() and 0xFF
+            b0 == 0xFF && (b1 and 0xE0) == 0xE0 && (b1 and 0x06) != 0x00
+        } catch (_: Exception) {
+            false
+        }
     }
 
     /**

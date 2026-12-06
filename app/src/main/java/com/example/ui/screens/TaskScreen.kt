@@ -94,9 +94,20 @@ private val VIDEO_SITES = listOf(
 )
 
 private val AUDIO_SITES = listOf(
+    QuickSitePreset("OK.ru", "https://m.ok.ru/music", MediaOutputType.AUDIO),
+    QuickSitePreset("VK.ru", "https://m.vk.ru/audio", MediaOutputType.AUDIO),
+    QuickSitePreset("Yandex Music", "https://music.yandex.ru", MediaOutputType.AUDIO),
+    QuickSitePreset("YouTube Music", "https://music.youtube.com", MediaOutputType.AUDIO),
     QuickSitePreset("YouTube", "https://m.youtube.com", MediaOutputType.AUDIO),
+    QuickSitePreset("Spotify", "https://open.spotify.com", MediaOutputType.AUDIO),
+    QuickSitePreset("Apple Music", "https://music.apple.com", MediaOutputType.AUDIO),
+    QuickSitePreset("Deezer", "https://www.deezer.com", MediaOutputType.AUDIO),
     QuickSitePreset("SoundCloud", "https://m.soundcloud.com", MediaOutputType.AUDIO),
-    QuickSitePreset("Spotify", "https://open.spotify.com", MediaOutputType.AUDIO)
+    QuickSitePreset("Bandcamp", "https://bandcamp.com", MediaOutputType.AUDIO),
+    QuickSitePreset("Audiomack", "https://audiomack.com", MediaOutputType.AUDIO),
+    QuickSitePreset("Mixcloud", "https://www.mixcloud.com", MediaOutputType.AUDIO),
+    QuickSitePreset("Shazam", "https://www.shazam.com", MediaOutputType.AUDIO),
+    QuickSitePreset("Jamendo", "https://www.jamendo.com", MediaOutputType.AUDIO)
 )
 
 @OptIn(ExperimentalLayoutApi::class)

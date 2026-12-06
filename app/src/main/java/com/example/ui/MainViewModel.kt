@@ -239,8 +239,15 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     private fun sortStreams(list: List<DetectedStream>): List<DetectedStream> {
+        val preferAudioFirst = _selectedOutputType.value == MediaOutputType.AUDIO
         return list.sortedWith(
-            compareByDescending<DetectedStream> { if (it.isAudioOnly) 0 else 1 }
+            compareByDescending<DetectedStream> {
+                if (preferAudioFirst) {
+                    if (it.isAudioOnly) 1 else 0
+                } else {
+                    if (it.isAudioOnly) 0 else 1
+                }
+            }
                 .thenByDescending { it.height }
                 .thenByDescending { it.audioBitrateKbps }
                 .thenByDescending { it.bandwidthBps }
@@ -253,35 +260,139 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         resourceUrl: String,
         pageUrl: String,
         pageTitle: String,
-        userAgent: String?
+        userAgent: String?,
+        hintIsAudio: Boolean = false
     ) {
-        val lower = resourceUrl.lowercase()
-        val looksLikeMedia = lower.contains(".m3u8") ||
-            lower.contains(".mpd") ||
-            lower.contains(".mp4") ||
-            lower.contains(".mp3") ||
-            lower.contains(".m4a") ||
-            lower.contains(".webm") ||
-            lower.contains(".aac") ||
-            lower.contains(".ogg")
-        if (!looksLikeMedia) return
+        val rawLower = resourceUrl.lowercase()
+        if (!rawLower.startsWith("http://") && !rawLower.startsWith("https://")) return
+        // Ignore YouTube SABR/UMP protobuf transport chunks
+        if (rawLower.contains("ump=1") || rawLower.contains("srfvp=1")) return
 
-        // Skip individual .ts/.m4s segments (handled inside playlists)
-        if (lower.contains(".ts?") || lower.endsWith(".ts") || lower.contains(".m4s?") || lower.endsWith(".m4s")) return
+        // Normalize YouTube/GoogleVideo chunked range URLs when range isn't signed in sparams
+        val normalizedUrl = if (rawLower.contains("videoplayback") && (rawLower.contains("&range=") || rawLower.contains("?range="))) {
+            val sparams = Regex("""[?&]sparams=([^&]+)""").find(resourceUrl)?.groupValues?.getOrNull(1).orEmpty()
+            if (!sparams.contains("range", ignoreCase = true)) {
+                resourceUrl
+                    .replace(Regex("""\?range=[^&]+&"""), "?")
+                    .replace(Regex("""&range=[^&]+"""), "")
+                    .replace(Regex("""&rn=[^&]+"""), "")
+                    .replace(Regex("""&rbuf=[^&]+"""), "")
+            } else resourceUrl
+        } else resourceUrl
+
+        val lower = normalizedUrl.lowercase()
+        val pathOnly = lower.substringBefore('?').substringBefore('#')
+
+        // Skip individual segments & static web assets
+        if (pathOnly.endsWith(".ts") || pathOnly.endsWith(".m4s") ||
+            pathOnly.endsWith(".js") || pathOnly.endsWith(".css") ||
+            pathOnly.endsWith(".png") || pathOnly.endsWith(".jpg") ||
+            pathOnly.endsWith(".jpeg") || pathOnly.endsWith(".gif") ||
+            pathOnly.endsWith(".webp") || pathOnly.endsWith(".svg") ||
+            pathOnly.endsWith(".woff") || pathOnly.endsWith(".woff2") ||
+            pathOnly.endsWith(".ttf") || pathOnly.endsWith(".ico")
+        ) return
 
         val rules = ignoreRules.value.filter { it.isEnabled }
         if (rules.any { it.pattern.isNotBlank() && lower.contains(it.pattern.lowercase()) }) {
             return
         }
 
-        if (expandedMasterUrls.contains(resourceUrl) || !seenStreamUrls.add(resourceUrl)) {
+        val hasDirectMediaHint = hintIsAudio ||
+            MediaStreamParser.hasExplicitMediaExtension(normalizedUrl) ||
+            MediaStreamParser.isAudioUrlHint(normalizedUrl) ||
+            lower.contains("videoplayback") ||
+            lower.contains("mime=video") ||
+            lower.contains("mime%3dvideo") ||
+            lower.contains("/stream/hls") ||
+            lower.contains("/stream/progressive")
+
+        val needsContentTypeDiscovery = !hasDirectMediaHint && (
+            lower.contains("mycdn.me") ||
+                lower.contains("okcdn") ||
+                lower.contains("yandex.net") ||
+                lower.contains("strm.yandex") ||
+                lower.contains("sndcdn.com") ||
+                lower.contains("dzcdn.net") ||
+                lower.contains("scdn.co") ||
+                lower.contains("bcbits.com") ||
+                lower.contains("vkuseraudio") ||
+                lower.contains("vk-cdn.net") ||
+                lower.contains("userapi.com") ||
+                lower.contains("audiomack") ||
+                lower.contains("mixcloud") ||
+                lower.contains("jamendo") ||
+                lower.contains("/audio") ||
+                lower.contains("/music") ||
+                lower.contains("/track") ||
+                lower.contains("cmd=media") ||
+                lower.contains("st.cmd=usermusic")
+            )
+
+        if (!hasDirectMediaHint && !needsContentTypeDiscovery) return
+
+        val cleanTitle = pageTitle.ifBlank { _browserTitle.value }
+            .ifBlank { Uri.parse(pageUrl).host ?: "Captured Media" }
+
+        if (expandedMasterUrls.contains(normalizedUrl)) return
+        if (!seenStreamUrls.add(normalizedUrl)) {
+            // Refresh track title from mediaSession or promote audio hint if JS Audio hook arrives slightly after shouldInterceptRequest
+            _detectedStreams.update { cur ->
+                cur.map { item ->
+                    if (item.url == normalizedUrl) {
+                        val updatedTitle = if (cleanTitle.contains(" - ") && !item.title.contains(" - ")) cleanTitle else item.title
+                        val promotedAudio = hintIsAudio && !item.isAudioOnly && item.height == 0
+                        item.copy(
+                            title = updatedTitle,
+                            isAudioOnly = item.isAudioOnly || promotedAudio,
+                            formatTag = if (promotedAudio && item.formatTag == "mp4") "mp3" else item.formatTag
+                        )
+                    } else item
+                }
+            }
             return
         }
 
-        val fmt = MediaStreamParser.detectFormatFromUrl(resourceUrl)
-        val isAudio = MediaStreamParser.isAudioFormat(fmt)
-        val cleanTitle = pageTitle.ifBlank { _browserTitle.value }
-            .ifBlank { Uri.parse(pageUrl).host ?: "Captured Media" }
+        if (needsContentTypeDiscovery) {
+            viewModelScope.launch(Dispatchers.IO) {
+                val probedType = try {
+                    engine.parser.probeContentTypeInfo(normalizedUrl, pageUrl, userAgent)
+                } catch (_: Exception) {
+                    null
+                }
+                if (probedType == null || !probedType.isMedia) return@launch
+                addAndInspectDetectedStream(
+                    resourceUrl = normalizedUrl,
+                    pageUrl = pageUrl,
+                    cleanTitle = cleanTitle,
+                    userAgent = userAgent,
+                    forcedFormat = probedType.formatTag,
+                    forcedAudioOnly = probedType.isAudio
+                )
+            }
+            return
+        }
+
+        addAndInspectDetectedStream(
+            resourceUrl = normalizedUrl,
+            pageUrl = pageUrl,
+            cleanTitle = cleanTitle,
+            userAgent = userAgent,
+            forcedFormat = null,
+            forcedAudioOnly = hintIsAudio
+        )
+    }
+
+    private fun addAndInspectDetectedStream(
+        resourceUrl: String,
+        pageUrl: String,
+        cleanTitle: String,
+        userAgent: String?,
+        forcedFormat: String?,
+        forcedAudioOnly: Boolean
+    ) {
+        val fmt = forcedFormat ?: MediaStreamParser.detectFormatFromUrl(resourceUrl)
+        val isAudio = forcedAudioOnly || MediaStreamParser.isAudioFormat(fmt) || MediaStreamParser.isAudioUrlHint(resourceUrl)
 
         val mapped = variantMetadataMap[resourceUrl]
         val inferredH = mapped?.height ?: if (isAudio) 0 else MediaStreamParser.inferHeightFromUrl(resourceUrl)
@@ -289,7 +400,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         val initialLabel = when {
             mapped != null -> mapped.titleLabel
             isAudio && inferredAudioKbps > 0 -> "$inferredAudioKbps kbps"
-            isAudio -> "Audio ${fmt.uppercase()}"
+            isAudio -> "Audio ${if (fmt == "mp4") "MP3" else fmt.uppercase()}"
             inferredH > 0 -> "${inferredH}p"
             else -> fmt.uppercase()
         }
@@ -297,6 +408,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         val needsProbe = mapped == null && (
             fmt == "m3u8" ||
                 fmt == "mpd" ||
+                !MediaStreamParser.hasExplicitMediaExtension(resourceUrl) ||
                 (fmt == "mp4" && (inferredH == 0 || inferredAudioKbps == 0)) ||
                 (isAudio && inferredAudioKbps == 0)
             )
@@ -304,7 +416,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         val newItem = DetectedStream(
             url = resourceUrl,
             title = cleanTitle,
-            formatTag = fmt,
+            formatTag = if (isAudio && fmt == "mp4") "mp3" else fmt,
             qualityLabel = initialLabel,
             height = inferredH,
             audioBitrateKbps = inferredAudioKbps,
@@ -481,8 +593,12 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                                         val finalHeight = if (result.height > 0) result.height else item.height
                                         val finalAudioKbps = if (result.audioBitrateKbps > 0) result.audioBitrateKbps else item.audioBitrateKbps
                                         val finalLabel = if (result.label.isNotBlank()) result.label else item.qualityLabel
+                                        val finalAudioOnly = result.isAudioOnly || item.isAudioOnly
+                                        val finalFmt = result.formatTag.ifBlank { item.formatTag }
                                         item.copy(
-                                            height = finalHeight,
+                                            formatTag = finalFmt,
+                                            isAudioOnly = finalAudioOnly,
+                                            height = if (finalAudioOnly) 0 else finalHeight,
                                             audioBitrateKbps = finalAudioKbps,
                                             bandwidthBps = if (result.bandwidthBps > 0L) result.bandwidthBps else item.bandwidthBps,
                                             sizeBytes = if (result.sizeBytes > 0L) result.sizeBytes else item.sizeBytes,

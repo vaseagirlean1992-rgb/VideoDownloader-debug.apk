@@ -2,6 +2,8 @@ package com.example.ui.screens
 
 import android.annotation.SuppressLint
 import android.graphics.Bitmap
+import android.webkit.CookieManager
+import android.webkit.JavascriptInterface
 import android.webkit.WebChromeClient
 import android.webkit.WebResourceRequest
 import android.webkit.WebResourceResponse
@@ -59,6 +61,7 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -90,16 +93,15 @@ import com.example.ui.theme.VioletBright
 import com.example.ui.theme.VioletHeaderEnd
 import com.example.ui.theme.VioletHeaderStart
 import com.example.ui.theme.VioletPrimary
-import org.json.JSONArray
 
-@SuppressLint("SetJavaScriptEnabled")
+@SuppressLint("SetJavaScriptEnabled", "JavascriptInterface")
 @Composable
 fun WebBrowserExtractorScreen(
     initialUrl: String,
     preferredOutputType: MediaOutputType,
     detectedStreams: List<DetectedStream>,
     autoCloseOnDetect: Boolean,
-    onResourceSeen: (resourceUrl: String, pageUrl: String, pageTitle: String, userAgent: String?) -> Unit,
+    onResourceSeen: (resourceUrl: String, pageUrl: String, pageTitle: String, userAgent: String?, hintIsAudio: Boolean) -> Unit,
     onPageTitleChanged: (String) -> Unit,
     onDownloadStream: (DetectedStream, MediaOutputType) -> Unit,
     onClose: () -> Unit
@@ -112,8 +114,219 @@ fun WebBrowserExtractorScreen(
     var loadProgress by remember { mutableIntStateOf(0) }
     var isPanelExpanded by remember { mutableStateOf(true) }
 
+    val latestOnResourceSeen by rememberUpdatedState(onResourceSeen)
+    val latestOnPageTitleChanged by rememberUpdatedState(onPageTitleChanged)
+    val latestPageUrl by rememberUpdatedState(currentPageUrl)
+    val latestPageTitle by rememberUpdatedState(currentPageTitle)
+
+    val snifferJs = remember {
+        """
+        (function() {
+            function bestTitle() {
+                try {
+                    if (navigator.mediaSession && navigator.mediaSession.metadata) {
+                        var m = navigator.mediaSession.metadata;
+                        var parts = [];
+                        if (m.artist) parts.push(m.artist);
+                        if (m.title) parts.push(m.title);
+                        if (parts.length > 0) return parts.join(' - ');
+                    }
+                } catch(e) {}
+                return document.title || '';
+            }
+            function toAbs(u) {
+                try { return new URL(u, window.location.href).href; } catch(e) { return u; }
+            }
+            function report(url, isAudio) {
+                try {
+                    if (!url || typeof url !== 'string') return;
+                    var abs = toAbs(url);
+                    if (abs.indexOf('http://') !== 0 && abs.indexOf('https://') !== 0) return;
+                    if (window.AndroidMediaBridge && AndroidMediaBridge.onMediaFound) {
+                        AndroidMediaBridge.onMediaFound(abs, bestTitle(), !!isAudio);
+                    }
+                } catch(e) {}
+            }
+            function looksLikeMediaUrl(u) {
+                if (!u || typeof u !== 'string') return false;
+                var l = u.toLowerCase();
+                if (l.indexOf('http') !== 0) return false;
+                if (/\.(js|css|png|jpg|jpeg|gif|webp|svg|woff2?|ttf|ico)(\?|${'$'})/i.test(l)) return false;
+                return /\.(m3u8|mpd|mp4|mp3|m4a|webm|aac|ogg|opus|flac|wav)(\?|${'$'}|#)/i.test(l)
+                    || l.indexOf('videoplayback') !== -1
+                    || l.indexOf('mp3-preview') !== -1
+                    || l.indexOf('get-mp3') !== -1
+                    || l.indexOf('vkuseraudio') !== -1
+                    || l.indexOf('bcbits.com/stream') !== -1
+                    || l.indexOf('dzcdn.net/stream') !== -1
+                    || l.indexOf('sndcdn.com') !== -1
+                    || l.indexOf('mycdn.me') !== -1
+                    || l.indexOf('okcdn') !== -1
+                    || l.indexOf('strm.yandex') !== -1
+                    || l.indexOf('userapi.com') !== -1
+                    || l.indexOf('mime=audio') !== -1
+                    || l.indexOf('mime%3daudio') !== -1;
+            }
+            function isAudioUrlHint(u) {
+                var l = (u || '').toLowerCase();
+                return /\.(mp3|m4a|aac|ogg|opus|flac|wav)(\?|${'$'})/i.test(l)
+                    || l.indexOf('mime=audio') !== -1
+                    || l.indexOf('mime%3daudio') !== -1
+                    || l.indexOf('mp3-preview') !== -1
+                    || l.indexOf('get-mp3') !== -1
+                    || l.indexOf('vkuseraudio') !== -1
+                    || l.indexOf('bcbits.com/stream') !== -1
+                    || l.indexOf('dzcdn.net/stream') !== -1
+                    || (l.indexOf('audio') !== -1 && (l.indexOf('mycdn.me') !== -1 || l.indexOf('okcdn') !== -1 || l.indexOf('sndcdn') !== -1));
+            }
+            function scanYoutubePlayerData(obj) {
+                try {
+                    if (!obj || !obj.streamingData) return;
+                    var sd = obj.streamingData;
+                    var vTitle = (obj.videoDetails && obj.videoDetails.title) ? obj.videoDetails.title : bestTitle();
+                    var list = [].concat(sd.formats || [], sd.adaptiveFormats || []);
+                    for (var i = 0; i < list.length; i++) {
+                        var f = list[i];
+                        if (f && f.url && typeof f.url === 'string' && f.url.indexOf('http') === 0) {
+                            var mt = (f.mimeType || '').toLowerCase();
+                            var isAud = mt.indexOf('audio/') === 0;
+                            if (window.AndroidMediaBridge && AndroidMediaBridge.onMediaFound) {
+                                AndroidMediaBridge.onMediaFound(f.url, vTitle, isAud);
+                            }
+                        }
+                    }
+                } catch(e) {}
+            }
+            function scanJsonText(txt) {
+                try {
+                    if (!txt || txt.length > 900000 || txt.indexOf('http') === -1) return;
+                    if (txt.indexOf('"streamingData"') !== -1) {
+                        try { scanYoutubePlayerData(JSON.parse(txt)); } catch(e) {}
+                    }
+                    var matches = txt.replace(/\\\//g, '/').match(/https?:\/\/[^"'\\\s<>]+/g);
+                    if (!matches) return;
+                    for (var i = 0; i < matches.length; i++) {
+                        var u = matches[i];
+                        var audHint = isAudioUrlHint(u);
+                        if (looksLikeMediaUrl(u) || audHint) {
+                            report(u, audHint);
+                        }
+                    }
+                } catch(e) {}
+            }
+            function scanDomAndPerf() {
+                try {
+                    if (window.ytInitialPlayerResponse) {
+                        scanYoutubePlayerData(window.ytInitialPlayerResponse);
+                    }
+                    document.querySelectorAll('video, audio, source').forEach(function(el) {
+                        var isAud = el.tagName === 'AUDIO' || (el.parentElement && el.parentElement.tagName === 'AUDIO');
+                        if (el.src) report(el.src, isAud);
+                        if (el.currentSrc) report(el.currentSrc, isAud);
+                    });
+                    if (window.performance && performance.getEntriesByType) {
+                        performance.getEntriesByType('resource').forEach(function(r) {
+                            if (looksLikeMediaUrl(r.name)) {
+                                report(r.name, isAudioUrlHint(r.name));
+                            }
+                        });
+                    }
+                } catch(e) {}
+            }
+            if (!window.__vdSnifferInstalled) {
+                window.__vdSnifferInstalled = true;
+                var OrigAudio = window.Audio;
+                if (OrigAudio) {
+                    window.Audio = function(src) {
+                        if (src) report(src, true);
+                        return arguments.length ? new OrigAudio(src) : new OrigAudio();
+                    };
+                    window.Audio.prototype = OrigAudio.prototype;
+                }
+                try {
+                    var desc = Object.getOwnPropertyDescriptor(HTMLMediaElement.prototype, 'src');
+                    if (desc && desc.set) {
+                        Object.defineProperty(HTMLMediaElement.prototype, 'src', {
+                            configurable: true,
+                            enumerable: desc.enumerable,
+                            get: function() { return desc.get.call(this); },
+                            set: function(val) {
+                                var isAud = (this.tagName === 'AUDIO') || (OrigAudio && (this instanceof OrigAudio));
+                                if (val) report(val, isAud);
+                                return desc.set.call(this, val);
+                            }
+                        });
+                    }
+                } catch(e) {}
+                try {
+                    var origPlay = HTMLMediaElement.prototype.play;
+                    HTMLMediaElement.prototype.play = function() {
+                        var u = this.currentSrc || this.src;
+                        var isAud = (this.tagName === 'AUDIO') || (OrigAudio && (this instanceof OrigAudio));
+                        if (u) report(u, isAud);
+                        return origPlay.apply(this, arguments);
+                    };
+                    var origLoad = HTMLMediaElement.prototype.load;
+                    HTMLMediaElement.prototype.load = function() {
+                        var u = this.currentSrc || this.src;
+                        var isAud = (this.tagName === 'AUDIO') || (OrigAudio && (this instanceof OrigAudio));
+                        if (u) report(u, isAud);
+                        return origLoad.apply(this, arguments);
+                    };
+                } catch(e) {}
+                if (window.fetch) {
+                    var origFetch = window.fetch;
+                    window.fetch = function() {
+                        var p = origFetch.apply(this, arguments);
+                        p.then(function(resp) {
+                            try {
+                                var rUrl = resp.url || '';
+                                var ct = (resp.headers && resp.headers.get ? (resp.headers.get('content-type') || '') : '').toLowerCase();
+                                if (ct.indexOf('audio/') === 0 || ct.indexOf('video/') === 0 || ct.indexOf('mpegurl') !== -1 || ct.indexOf('dash+xml') !== -1) {
+                                    report(rUrl, ct.indexOf('audio/') === 0);
+                                } else if (ct.indexOf('json') !== -1 || ct.indexOf('javascript') !== -1 || ct.indexOf('text/plain') !== -1) {
+                                    resp.clone().text().then(scanJsonText).catch(function(){});
+                                }
+                            } catch(e) {}
+                        }).catch(function(){});
+                        return p;
+                    };
+                }
+                try {
+                    var origOpen = XMLHttpRequest.prototype.open;
+                    var origSend = XMLHttpRequest.prototype.send;
+                    XMLHttpRequest.prototype.open = function(method, url) {
+                        this.__vdUrl = url;
+                        return origOpen.apply(this, arguments);
+                    };
+                    XMLHttpRequest.prototype.send = function() {
+                        this.addEventListener('load', function() {
+                            try {
+                                var ct = (this.getResponseHeader('content-type') || '').toLowerCase();
+                                var rUrl = this.responseURL || this.__vdUrl || '';
+                                if (ct.indexOf('audio/') === 0 || ct.indexOf('video/') === 0 || ct.indexOf('mpegurl') !== -1 || ct.indexOf('dash+xml') !== -1) {
+                                    report(rUrl, ct.indexOf('audio/') === 0);
+                                } else if ((!this.responseType || this.responseType === 'text' || this.responseType === 'json') &&
+                                    (ct.indexOf('json') !== -1 || rUrl.indexOf('ok.ru') !== -1 || rUrl.indexOf('vk.') !== -1 || rUrl.indexOf('yandex') !== -1 || rUrl.indexOf('soundcloud') !== -1)) {
+                                    var txt = typeof this.responseText === 'string' ? this.responseText : (this.response ? JSON.stringify(this.response) : '');
+                                    scanJsonText(txt);
+                                }
+                            } catch(e) {}
+                        });
+                        return origSend.apply(this, arguments);
+                    };
+                } catch(e) {}
+                setInterval(scanDomAndPerf, 1500);
+            }
+            scanDomAndPerf();
+        })();
+        """.trimIndent()
+    }
+
     val webView = remember {
         WebView(context).apply {
+            CookieManager.getInstance().setAcceptCookie(true)
+            CookieManager.getInstance().setAcceptThirdPartyCookies(this, true)
             settings.apply {
                 javaScriptEnabled = true
                 domStorageEnabled = true
@@ -124,6 +337,24 @@ fun WebBrowserExtractorScreen(
                 useWideViewPort = true
                 userAgentString = MediaStreamParser.DEFAULT_USER_AGENT
             }
+            addJavascriptInterface(
+                object {
+                    @JavascriptInterface
+                    fun onMediaFound(url: String?, trackTitle: String?, isAudioHint: Boolean) {
+                        if (!url.isNullOrBlank() && url.startsWith("http")) {
+                            val title = trackTitle?.takeIf { it.isNotBlank() } ?: latestPageTitle
+                            latestOnResourceSeen(
+                                url,
+                                latestPageUrl,
+                                title,
+                                MediaStreamParser.DEFAULT_USER_AGENT,
+                                isAudioHint
+                            )
+                        }
+                    }
+                },
+                "AndroidMediaBridge"
+            )
         }
     }
 
@@ -243,7 +474,7 @@ fun WebBrowserExtractorScreen(
                             override fun onReceivedTitle(view: WebView?, title: String?) {
                                 if (!title.isNullOrBlank()) {
                                     currentPageTitle = title
-                                    onPageTitleChanged(title)
+                                    latestOnPageTitleChanged(title)
                                 }
                             }
                         }
@@ -253,6 +484,16 @@ fun WebBrowserExtractorScreen(
                                     currentPageUrl = url
                                     addressText = url
                                 }
+                                view?.evaluateJavascript(snifferJs, null)
+                            }
+
+                            override fun doUpdateVisitedHistory(view: WebView?, url: String?, isReload: Boolean) {
+                                super.doUpdateVisitedHistory(view, url, isReload)
+                                if (url != null) {
+                                    currentPageUrl = url
+                                    addressText = url
+                                }
+                                view?.evaluateJavascript(snifferJs, null)
                             }
 
                             override fun shouldInterceptRequest(
@@ -260,49 +501,18 @@ fun WebBrowserExtractorScreen(
                                 request: WebResourceRequest?
                             ): WebResourceResponse? {
                                 val resUrl = request?.url?.toString()
-                                if (resUrl != null) {
+                                val isPost = request?.method?.equals("POST", ignoreCase = true) == true
+                                if (resUrl != null && !isPost) {
                                     val ua = request.requestHeaders?.get("User-Agent")
                                         ?: MediaStreamParser.DEFAULT_USER_AGENT
-                                    onResourceSeen(resUrl, currentPageUrl, currentPageTitle, ua)
+                                    latestOnResourceSeen(resUrl, latestPageUrl, latestPageTitle, ua, false)
                                 }
                                 return super.shouldInterceptRequest(view, request)
                             }
 
                             override fun onPageFinished(view: WebView?, url: String?) {
                                 super.onPageFinished(view, url)
-                                val page = url ?: currentPageUrl
-                                val js = """
-                                    (function() {
-                                        var urls = [];
-                                        document.querySelectorAll('video, audio, source').forEach(function(el) {
-                                            if (el.src) urls.push(el.src);
-                                            if (el.currentSrc) urls.push(el.currentSrc);
-                                        });
-                                        if (window.performance && performance.getEntriesByType) {
-                                            performance.getEntriesByType('resource').forEach(function(r) {
-                                                if (/\.(m3u8|mpd|mp4|mp3|m4a|webm|aac)/i.test(r.name)) {
-                                                    urls.push(r.name);
-                                                }
-                                            });
-                                        }
-                                        return JSON.stringify(urls);
-                                    })();
-                                """.trimIndent()
-                                view?.evaluateJavascript(js) { rawJson ->
-                                    try {
-                                        val clean = rawJson?.trim('"')?.replace("\\\"", "\"")?.replace("\\/", "/")
-                                        if (!clean.isNullOrBlank() && clean.startsWith("[")) {
-                                            val arr = JSONArray(clean)
-                                            for (i in 0 until arr.length()) {
-                                                val found = arr.optString(i)
-                                                if (found.startsWith("http")) {
-                                                    onResourceSeen(found, page, currentPageTitle, MediaStreamParser.DEFAULT_USER_AGENT)
-                                                }
-                                            }
-                                        }
-                                    } catch (_: Exception) {
-                                    }
-                                }
+                                view?.evaluateJavascript(snifferJs, null)
                             }
                         }
                         loadUrl(initialUrl)

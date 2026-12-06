@@ -160,11 +160,14 @@ class DownloadEngine(
             var parsed = parser.parseStreamPlaylist(effectiveStreamUrl, task.refererUrl, task.userAgent, wantAudio)
 
             // If user pasted a webpage URL directly, scan HTML for media URLs
-            if (parsed is ParsedPlaylist.DirectMedia && !effectiveStreamUrl.lowercase().let {
-                    it.contains(".mp4") || it.contains(".mp3") || it.contains(".m4a") ||
-                        it.contains(".m3u8") || it.contains(".mpd") || it.contains(".webm")
-                }
-            ) {
+            val isUnresolvedDirectPage = parsed is ParsedPlaylist.HtmlPage || (
+                parsed is ParsedPlaylist.DirectMedia &&
+                    task.sourceUrl == effectiveStreamUrl &&
+                    !MediaStreamParser.hasExplicitMediaExtension(effectiveStreamUrl) &&
+                    !MediaStreamParser.isAudioUrlHint(effectiveStreamUrl) &&
+                    !effectiveStreamUrl.lowercase().contains("videoplayback")
+                )
+            if (isUnresolvedDirectPage) {
                 val ignorePatterns = dao.getEnabledIgnoreRules().map { it.pattern }
                 val (pageTitle, detected) = parser.extractStreamsFromWebpage(
                     pageUrl = effectiveStreamUrl,
@@ -186,6 +189,10 @@ class DownloadEngine(
             }
 
             when (parsed) {
+                is ParsedPlaylist.HtmlPage -> {
+                    throw IllegalStateException("No direct playable audio/video stream found on this page. Open it in the in-app browser and press Play.")
+                }
+
                 is ParsedPlaylist.DrmProtected -> {
                     throw IllegalStateException(parsed.reason)
                 }
@@ -435,7 +442,8 @@ class DownloadEngine(
                         }
                     }
 
-                    val (finalFile, finalExt) = if (wantAudio && !MediaStreamParser.isAudioFormat(ext)) {
+                    val isAlreadyAudio = parsed.isAudio || MediaStreamParser.isAudioFormat(ext)
+                    val (finalFile, finalExt) = if (wantAudio && !isAlreadyAudio) {
                         task = task.copy(status = DownloadStatus.MUXING.name, progressPercent = 97)
                         dao.updateTask(task)
                         MediaMuxerHelper.extractAudioFromVideoFile(tempFile, workDir)

@@ -96,9 +96,11 @@ object MediaStoreSaver {
         val mimeType = when (extension.lowercase()) {
             "mp3" -> "audio/mpeg"
             "m4a", "aac" -> "audio/mp4"
-            "ogg" -> "audio/ogg"
+            "ogg", "opus" -> "audio/ogg"
+            "flac" -> "audio/flac"
+            "wav" -> "audio/wav"
             "webm" -> if (isAudio) "audio/webm" else "video/webm"
-            else -> "video/mp4"
+            else -> if (isAudio) "audio/mpeg" else "video/mp4"
         }
 
         // Also keep a readable copy in app-owned external media directory for guaranteed playback & offline access

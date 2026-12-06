@@ -49,6 +49,8 @@ sealed class StreamInspectionResult {
         val sizeBytes: Long,
         val durationSec: Double = 0.0,
         val label: String,
+        val formatTag: String = "",
+        val isAudioOnly: Boolean = false,
         val isDrmProtected: Boolean = false
     ) : StreamInspectionResult()
 }
@@ -81,6 +83,7 @@ data class HlsSegment(
 
 sealed class ParsedPlaylist {
     data class DirectMedia(val url: String, val formatTag: String, val isAudio: Boolean) : ParsedPlaylist()
+    data class HtmlPage(val url: String) : ParsedPlaylist()
     data class HlsMedia(
         val segments: List<HlsSegment>,
         val initSegmentUrl: String? = null
@@ -92,6 +95,14 @@ sealed class ParsedPlaylist {
     ) : ParsedPlaylist()
     data class DrmProtected(val reason: String) : ParsedPlaylist()
 }
+
+data class ProbedMediaType(
+    val contentType: String,
+    val formatTag: String,
+    val isAudio: Boolean,
+    val isMedia: Boolean,
+    val isHtml: Boolean
+)
 
 class MediaStreamParser(private val client: OkHttpClient) {
 
@@ -114,17 +125,44 @@ class MediaStreamParser(private val client: OkHttpClient) {
             setOf(RegexOption.IGNORE_CASE, RegexOption.DOT_MATCHES_ALL)
         )
 
+        fun hasExplicitMediaExtension(url: String): Boolean {
+            val clean = url.substringBefore('?').substringBefore('#').lowercase()
+            return clean.endsWith(".m3u8") ||
+                clean.endsWith(".mpd") ||
+                clean.endsWith(".mp4") ||
+                clean.endsWith(".mp3") ||
+                clean.endsWith(".m4a") ||
+                clean.endsWith(".aac") ||
+                clean.endsWith(".ogg") ||
+                clean.endsWith(".opus") ||
+                clean.endsWith(".flac") ||
+                clean.endsWith(".wav") ||
+                clean.endsWith(".webm")
+        }
+
         fun detectFormatFromUrl(url: String): String {
             val clean = url.substringBefore('?').substringBefore('#').lowercase()
+            val fullLower = url.lowercase()
             return when {
-                clean.endsWith(".m3u8") -> "m3u8"
+                clean.endsWith(".m3u8") || fullLower.contains("/stream/hls") || (fullLower.contains("vkuseraudio") && fullLower.contains("index.m3u8")) -> "m3u8"
                 clean.endsWith(".mpd") -> "mpd"
                 clean.endsWith(".mp3") -> "mp3"
                 clean.endsWith(".m4a") -> "m4a"
                 clean.endsWith(".aac") -> "aac"
                 clean.endsWith(".ogg") -> "ogg"
+                clean.endsWith(".opus") -> "opus"
+                clean.endsWith(".flac") -> "flac"
+                clean.endsWith(".wav") -> "wav"
                 clean.endsWith(".webm") -> "webm"
                 clean.endsWith(".mp4") -> "mp4"
+                fullLower.contains("mime=audio%2fmp4") || fullLower.contains("mime=audio/mp4") -> "m4a"
+                fullLower.contains("mime=audio%2fwebm") || fullLower.contains("mime=audio/webm") -> "webm"
+                fullLower.contains("mime=audio%2fogg") || fullLower.contains("mime=audio/ogg") -> "ogg"
+                fullLower.contains("mime=audio%2faac") || fullLower.contains("mime=audio/aac") -> "aac"
+                fullLower.contains("mime=audio%2fmpeg") || fullLower.contains("mime=audio/mpeg") -> "mp3"
+                fullLower.contains("mp3-preview") || fullLower.contains("get-mp3") ||
+                    fullLower.contains("bcbits.com/stream") || fullLower.contains("dzcdn.net/stream") ||
+                    fullLower.contains("/stream/progressive") || fullLower.contains("vkuseraudio") -> "mp3"
                 clean.contains("m3u8") -> "m3u8"
                 clean.contains("mpd") -> "mpd"
                 else -> "mp4"
@@ -132,7 +170,20 @@ class MediaStreamParser(private val client: OkHttpClient) {
         }
 
         fun isAudioFormat(formatTag: String): Boolean {
-            return formatTag.lowercase() in setOf("mp3", "m4a", "aac", "ogg", "opus", "wav")
+            return formatTag.lowercase() in setOf("mp3", "m4a", "aac", "ogg", "opus", "wav", "flac")
+        }
+
+        fun isAudioUrlHint(url: String): Boolean {
+            val l = url.lowercase()
+            return isAudioFormat(detectFormatFromUrl(url)) ||
+                l.contains("mime=audio") ||
+                l.contains("mime%3daudio") ||
+                l.contains("type=audio") ||
+                l.contains("mp3-preview") ||
+                l.contains("get-mp3") ||
+                l.contains("vkuseraudio") ||
+                l.contains("bcbits.com/stream") ||
+                l.contains("dzcdn.net/stream")
         }
 
         fun resolveUrl(baseUrl: String, relativeOrAbsolute: String): String {
@@ -290,6 +341,10 @@ class MediaStreamParser(private val client: OkHttpClient) {
     }
 
     fun probeContentLength(url: String, referer: String? = null, userAgent: String? = null): Long {
+        if (url.contains("videoplayback", ignoreCase = true)) {
+            val clen = Regex("""[?&]clen=(\d+)""").find(url)?.groupValues?.getOrNull(1)?.toLongOrNull()
+            if (clen != null && clen > 0L) return clen
+        }
         val headLen = try {
             val builder = applyHeaders(Request.Builder().url(url).head(), url, referer, userAgent)
             client.newCall(builder.build()).execute().use { resp ->
@@ -339,6 +394,70 @@ class MediaStreamParser(private val client: OkHttpClient) {
         }
     }
 
+    fun probeContentTypeInfo(
+        url: String,
+        referer: String? = null,
+        userAgent: String? = null
+    ): ProbedMediaType? {
+        fun parseMime(rawCt: String?): ProbedMediaType? {
+            val ct = rawCt?.substringBefore(';')?.trim()?.lowercase().orEmpty()
+            if (ct.isBlank()) return null
+            return when {
+                ct.contains("text/html") || ct.contains("application/xhtml") ->
+                    ProbedMediaType(ct, "html", isAudio = false, isMedia = false, isHtml = true)
+                ct.contains("mpegurl") ->
+                    ProbedMediaType(ct, "m3u8", isAudio = isAudioUrlHint(url), isMedia = true, isHtml = false)
+                ct.contains("dash+xml") ->
+                    ProbedMediaType(ct, "mpd", isAudio = false, isMedia = true, isHtml = false)
+                ct == "audio/mpeg" || ct == "audio/mp3" ->
+                    ProbedMediaType(ct, "mp3", isAudio = true, isMedia = true, isHtml = false)
+                ct == "audio/mp4" || ct == "audio/x-m4a" || ct == "audio/m4a" ->
+                    ProbedMediaType(ct, "m4a", isAudio = true, isMedia = true, isHtml = false)
+                ct == "audio/aac" || ct == "audio/x-aac" || ct == "audio/aacp" ->
+                    ProbedMediaType(ct, "aac", isAudio = true, isMedia = true, isHtml = false)
+                ct == "audio/ogg" || ct == "audio/opus" ->
+                    ProbedMediaType(ct, "ogg", isAudio = true, isMedia = true, isHtml = false)
+                ct == "audio/flac" || ct == "audio/x-flac" ->
+                    ProbedMediaType(ct, "flac", isAudio = true, isMedia = true, isHtml = false)
+                ct == "audio/wav" || ct == "audio/x-wav" ->
+                    ProbedMediaType(ct, "wav", isAudio = true, isMedia = true, isHtml = false)
+                ct == "audio/webm" ->
+                    ProbedMediaType(ct, "webm", isAudio = true, isMedia = true, isHtml = false)
+                ct.startsWith("audio/") ->
+                    ProbedMediaType(ct, "mp3", isAudio = true, isMedia = true, isHtml = false)
+                ct == "video/webm" ->
+                    ProbedMediaType(ct, "webm", isAudio = false, isMedia = true, isHtml = false)
+                ct.startsWith("video/") ->
+                    ProbedMediaType(ct, "mp4", isAudio = false, isMedia = true, isHtml = false)
+                else -> null
+            }
+        }
+
+        val headResult = try {
+            val builder = applyHeaders(Request.Builder().url(url).head(), url, referer, userAgent)
+            client.newCall(builder.build()).execute().use { resp ->
+                if (resp.isSuccessful) parseMime(resp.header("Content-Type")) else null
+            }
+        } catch (_: Exception) {
+            null
+        }
+        if (headResult != null) return headResult
+
+        return try {
+            val builder = applyHeaders(
+                Request.Builder().url(url).header("Range", "bytes=0-0"),
+                url,
+                referer,
+                userAgent
+            )
+            client.newCall(builder.build()).execute().use { resp ->
+                if (resp.isSuccessful || resp.code == 206) parseMime(resp.header("Content-Type")) else null
+            }
+        } catch (_: Exception) {
+            null
+        }
+    }
+
     fun inspectDetectedStream(
         streamUrl: String,
         referer: String? = null,
@@ -346,20 +465,71 @@ class MediaStreamParser(private val client: OkHttpClient) {
         cacheDir: File? = null,
         knownBandwidthBps: Long = 0L
     ): StreamInspectionResult {
-        val format = detectFormatFromUrl(streamUrl)
-        val audioOnly = isAudioFormat(format)
-        if (format in setOf("mp4", "mp3", "m4a", "aac", "ogg", "webm")) {
-            val size = probeContentLength(streamUrl, referer, userAgent)
-            var h = if (audioOnly) 0 else inferHeightFromUrl(streamUrl)
+        var format = detectFormatFromUrl(streamUrl)
+        var audioOnly = isAudioFormat(format) || isAudioUrlHint(streamUrl)
+        if (!hasExplicitMediaExtension(streamUrl)) {
+            val probedType = probeContentTypeInfo(streamUrl, referer, userAgent)
+            if (probedType != null && probedType.isMedia) {
+                format = probedType.formatTag
+                audioOnly = probedType.isAudio || audioOnly
+            }
+        }
+        if (format in setOf("mp4", "mp3", "m4a", "aac", "ogg", "opus", "flac", "wav", "webm")) {
+            val isVideoPlayback = streamUrl.contains("videoplayback", ignoreCase = true)
+            val itag = if (isVideoPlayback) {
+                Regex("""[?&]itag=(\d+)""").find(streamUrl)?.groupValues?.getOrNull(1)?.toIntOrNull() ?: 0
+            } else 0
+            val ytSize = if (isVideoPlayback) {
+                Regex("""[?&]clen=(\d+)""").find(streamUrl)?.groupValues?.getOrNull(1)?.toLongOrNull() ?: 0L
+            } else 0L
+            val ytDur = if (isVideoPlayback) {
+                Regex("""[?&]dur=([0-9]+(?:\.[0-9]+)?)""").find(streamUrl)?.groupValues?.getOrNull(1)?.toDoubleOrNull() ?: 0.0
+            } else 0.0
+
+            val itagInfo = when (itag) {
+                139 -> Triple(0, 48, "m4a")
+                140 -> Triple(0, 128, "m4a")
+                141 -> Triple(0, 256, "m4a")
+                249 -> Triple(0, 50, "webm")
+                250 -> Triple(0, 70, "webm")
+                251 -> Triple(0, 160, "webm")
+                18 -> Triple(360, 96, "mp4")
+                22 -> Triple(720, 192, "mp4")
+                160, 278, 394 -> Triple(144, 0, format)
+                133, 242, 395 -> Triple(240, 0, format)
+                134, 243, 396 -> Triple(360, 0, format)
+                135, 244, 397 -> Triple(480, 0, format)
+                136, 247, 298, 302, 398 -> Triple(720, 0, format)
+                137, 248, 299, 303, 399 -> Triple(1080, 0, format)
+                271, 308, 400 -> Triple(1440, 0, format)
+                313, 315, 401 -> Triple(2160, 0, format)
+                else -> null
+            }
+
+            if (itagInfo != null) {
+                if (itagInfo.first == 0 && itagInfo.second > 0) {
+                    audioOnly = true
+                }
+                format = itagInfo.third
+            }
+
+            val size = if (ytSize > 0L) ytSize else probeContentLength(streamUrl, referer, userAgent)
+            var h = if (audioOnly) 0 else (itagInfo?.first?.takeIf { it > 0 } ?: inferHeightFromUrl(streamUrl))
             var bps = knownBandwidthBps
-            var audioKbps = inferAudioBitrateFromUrl(streamUrl)
-            var durationSec = 0.0
-            if (h == 0 || audioKbps == 0 || !audioOnly) {
+            var audioKbps = itagInfo?.second?.takeIf { it > 0 } ?: inferAudioBitrateFromUrl(streamUrl)
+            var durationSec = ytDur
+            if (isVideoPlayback && bps == 0L && size > 0L && durationSec > 0.5) {
+                bps = ((size * 8.0) / durationSec).toLong()
+            }
+            if (!isVideoPlayback && (h == 0 || audioKbps == 0 || !audioOnly || durationSec == 0.0)) {
                 val probed = probeDirectMediaMetadata(streamUrl, referer, userAgent, audioOnly)
                 if (!audioOnly && h == 0) h = probed.height
                 if (probed.totalBitrateBps > 0L) bps = probed.totalBitrateBps
                 if (audioKbps == 0 && probed.audioKbps > 0) audioKbps = probed.audioKbps
                 if (probed.durationSec > 0.0) durationSec = probed.durationSec
+            }
+            if (audioOnly && audioKbps == 0 && bps > 0L) {
+                audioKbps = normalizeAudioBitrateKbps((bps / 1000L).toInt())
             }
             val finalSize = if (size > 0L) size else if (bps > 0L && durationSec > 0.0) ((bps * durationSec) / 8.0).toLong() else 0L
             val label = when {
@@ -374,7 +544,9 @@ class MediaStreamParser(private val client: OkHttpClient) {
                 bandwidthBps = bps,
                 sizeBytes = finalSize,
                 durationSec = durationSec,
-                label = label
+                label = label,
+                formatTag = format,
+                isAudioOnly = audioOnly
             )
         }
 
@@ -1113,12 +1285,25 @@ class MediaStreamParser(private val client: OkHttpClient) {
         } else null
         val cleanUrl = streamUrl.substringBefore("#vd_rep=")
 
-        val format = detectFormatFromUrl(cleanUrl)
-        if (format in setOf("mp4", "mp3", "m4a", "aac", "ogg", "webm")) {
+        var format = detectFormatFromUrl(cleanUrl)
+        var probedIsAudio = isAudioFormat(format) || isAudioUrlHint(cleanUrl)
+        if (!hasExplicitMediaExtension(cleanUrl) && !cleanUrl.contains("m3u8", true) && !cleanUrl.contains("mpd", true)) {
+            val probedType = probeContentTypeInfo(cleanUrl, referer, userAgent)
+            if (probedType != null) {
+                if (probedType.isHtml) {
+                    return ParsedPlaylist.HtmlPage(cleanUrl)
+                }
+                if (probedType.isMedia) {
+                    format = probedType.formatTag
+                    probedIsAudio = probedType.isAudio || probedIsAudio
+                }
+            }
+        }
+        if (format in setOf("mp4", "mp3", "m4a", "aac", "ogg", "opus", "flac", "wav", "webm")) {
             return ParsedPlaylist.DirectMedia(
                 url = cleanUrl,
                 formatTag = format,
-                isAudio = isAudioFormat(format)
+                isAudio = isAudioFormat(format) || probedIsAudio
             )
         }
 
