@@ -1,0 +1,694 @@
+package com.example.ui.i18n
+
+import androidx.compose.runtime.staticCompositionLocalOf
+import java.util.Locale
+
+enum class AppLanguage(
+    val code: String,
+    val nativeName: String,
+    val englishName: String
+) {
+    SYSTEM("system", "System Default", "System Default"),
+    EN("en", "English", "English"),
+    RO("ro", "Română", "Romanian"),
+    RU("ru", "Русский", "Russian"),
+    UK("uk", "Українська", "Ukrainian"),
+    ES("es", "Español", "Spanish"),
+    FR("fr", "Français", "French"),
+    DE("de", "Deutsch", "German"),
+    IT("it", "Italiano", "Italian"),
+    PT("pt", "Português", "Portuguese"),
+    PL("pl", "Polski", "Polish"),
+    TR("tr", "Türkçe", "Turkish"),
+    BG("bg", "Български", "Bulgarian"),
+    HU("hu", "Magyar", "Hungarian"),
+    CS("cs", "Čeština", "Czech"),
+    SK("sk", "Slovenčina", "Slovak"),
+    SR("sr", "Српски", "Serbian"),
+    HR("hr", "Hrvatski", "Croatian"),
+    NL("nl", "Nederlands", "Dutch"),
+    SV("sv", "Svenska", "Swedish"),
+    NO("no", "Norsk", "Norwegian"),
+    DA("da", "Dansk", "Danish"),
+    FI("fi", "Suomi", "Finnish"),
+    EL("el", "Ελληνικά", "Greek"),
+    AR("ar", "العربية", "Arabic"),
+    HE("he", "עברית", "Hebrew"),
+    FA("fa", "فارسی", "Persian"),
+    HI("hi", "हिन्दी", "Hindi"),
+    BN("bn", "বাংলা", "Bengali"),
+    ID("id", "Bahasa Indonesia", "Indonesian"),
+    MS("ms", "Bahasa Melayu", "Malay"),
+    VI("vi", "Tiếng Việt", "Vietnamese"),
+    TH("th", "ไทย", "Thai"),
+    ZH("zh", "中文 (简体)", "Chinese (Simplified)"),
+    ZH_TW("zh-TW", "中文 (繁體)", "Chinese (Traditional)"),
+    JA("ja", "日本語", "Japanese"),
+    KO("ko", "한국어", "Korean"),
+    KK("kk", "Қазақша", "Kazakh"),
+    UZ("uz", "Oʻzbekcha", "Uzbek"),
+    AZ("az", "Azərbaycanca", "Azerbaijani"),
+    KA("ka", "ქართული", "Georgian"),
+    HY("hy", "Հայերեն", "Armenian");
+
+    companion object {
+        fun fromCode(code: String): AppLanguage {
+            return entries.firstOrNull { it.code.equals(code, ignoreCase = true) } ?: SYSTEM
+        }
+    }
+}
+
+data class AppStrings(
+    val appName: String = "Video Downloader",
+    val tabTask: String = "Task",
+    val tabDownload: String = "Download",
+    val tabLibrary: String = "Library",
+    val subtabWebpage: String = "Webpage URL",
+    val subtabStreamLink: String = "Stream / Link",
+    val formatVideoMp4: String = "Video (MP4)",
+    val formatAudioMp3: String = "Audio (MP3)",
+    val filenameHint: String = "Custom file name (optional)",
+    val btnOpenExtract: String = "Open page & Extract media",
+    val btnStartDownload: String = "Start Download",
+    val videoPlatformsTitle: String = "Video Platforms (MP4)",
+    val audioPlatformsTitle: String = "Audio Platforms (MP3 / M4A)",
+    val whyDownloadFailed: String = "Why download failed?",
+    val saveToLabel: String = "Save to:",
+    val availableSpaceLabel: String = "Available space:",
+    val downloadWarning: String = "Tip: Keep the download notification active or disable battery optimization for uninterrupted long downloads.",
+    val downloadList: String = "Download list",
+    val pauseAll: String = "Pause all",
+    val resumeAll: String = "Resume all",
+    val pause: String = "Pause",
+    val resume: String = "Resume",
+    val retry: String = "Retry",
+    val cancel: String = "Cancel",
+    val noActiveDownloads: String = "No active downloads",
+    val noActiveDownloadsDesc: String = "Open a webpage or paste an MP4, M3U8, or MP3 link in the Task tab.",
+    val allFilter: String = "All",
+    val noLibraryFiles: String = "No downloaded files yet",
+    val noLibraryFilesDesc: String = "Completed MP4 videos and MP3/M4A audio files will appear here.",
+    val play: String = "Play",
+    val share: String = "Share",
+    val delete: String = "Delete",
+    val settingsTitle: String = "Settings",
+    val sectionGeneral: String = "General",
+    val languageTitle: String = "Language",
+    val selectLanguage: String = "Select language",
+    val searchLanguageHint: String = "Search language...",
+    val sectionDownload: String = "Download",
+    val saveDirectory: String = "Save directory",
+    val autoCloseTitle: String = "Auto-close webpage when detecting media",
+    val autoCloseSubtitle: String = "If disabled, app keeps the browser open so you can choose more streams",
+    val maxConnectionsTitle: String = "Download max connections",
+    val soundNotifyTitle: String = "Enable sound notification",
+    val soundNotifySubtitle: String = "Sound notify when download is complete or an error occurs",
+    val vibrateNotifyTitle: String = "Enable vibrate notification",
+    val vibrateNotifySubtitle: String = "Vibrate notify when download is complete or an error occurs",
+    val sectionIgnoreUrls: String = "Ignore URL list (for ads, etc)",
+    val predefinedIgnoreTitle: String = "Predefined ignore links",
+    val customIgnoreTitle: String = "Custom ignore links",
+    val sectionSupport: String = "System & Support",
+    val batteryOptTitle: String = "Battery optimization",
+    val batteryOptSubtitle: String = "Allow uninterrupted background downloads",
+    val emailTitle: String = "Email",
+    val emailSubtitle: String = "Send feedback or report a site compatibility issue",
+    val close: String = "Close",
+    val save: String = "Save",
+    val done: String = "Done",
+    val gotIt: String = "Got it",
+    val playMediaPrompt: String = "Play video or audio on page to capture stream…",
+    val detectedStreams: String = "Detected media streams",
+    val statusQueued: String = "Queued...",
+    val statusExtracting: String = "Analyzing stream...",
+    val statusMuxingAudio: String = "Extracting audio...",
+    val statusMuxingVideo: String = "Merging MP4...",
+    val statusPaused: String = "Paused",
+    val statusFailed: String = "Failed",
+    val statusDownloadingVideo: String = "Downloading video",
+    val statusDownloadingAudio: String = "Downloading audio"
+)
+
+val LocalAppStrings = staticCompositionLocalOf { AppStrings() }
+
+object StringsProvider {
+    fun resolve(languageCode: String): AppStrings {
+        val effectiveCode = if (languageCode == AppLanguage.SYSTEM.code) {
+            Locale.getDefault().language
+        } else {
+            languageCode
+        }.lowercase()
+
+        return when {
+            effectiveCode.startsWith("ro") -> romanianStrings
+            effectiveCode.startsWith("ru") -> russianStrings
+            effectiveCode.startsWith("uk") -> ukrainianStrings
+            effectiveCode.startsWith("es") -> spanishStrings
+            effectiveCode.startsWith("fr") -> frenchStrings
+            effectiveCode.startsWith("de") -> germanStrings
+            effectiveCode.startsWith("it") -> italianStrings
+            effectiveCode.startsWith("pt") -> portugueseStrings
+            effectiveCode.startsWith("pl") -> polishStrings
+            effectiveCode.startsWith("tr") -> turkishStrings
+            effectiveCode.startsWith("bg") -> bulgarianStrings
+            effectiveCode.startsWith("hu") -> hungarianStrings
+            effectiveCode.startsWith("cs") -> czechStrings
+            effectiveCode.startsWith("nl") -> dutchStrings
+            effectiveCode.startsWith("el") -> greekStrings
+            effectiveCode.startsWith("ar") -> arabicStrings
+            effectiveCode.startsWith("hi") -> hindiStrings
+            effectiveCode.startsWith("zh-tw") -> chineseTraditionalStrings
+            effectiveCode.startsWith("zh") -> chineseStrings
+            effectiveCode.startsWith("ja") -> japaneseStrings
+            effectiveCode.startsWith("ko") -> koreanStrings
+            else -> AppStrings()
+        }
+    }
+
+    private val romanianStrings = AppStrings(
+        tabTask = "Sarcină",
+        tabDownload = "Descărcări",
+        tabLibrary = "Bibliotecă",
+        subtabWebpage = "URL Pagină",
+        subtabStreamLink = "Link Stream",
+        formatVideoMp4 = "Video (MP4)",
+        formatAudioMp3 = "Audio (MP3)",
+        filenameHint = "Nume fișier personalizat (opțional)",
+        btnOpenExtract = "Deschide pagina și Extrage",
+        btnStartDownload = "Începe descărcarea",
+        videoPlatformsTitle = "Platforme Video (MP4)",
+        audioPlatformsTitle = "Platforme Audio (MP3 / M4A)",
+        whyDownloadFailed = "De ce a eșuat descărcarea?",
+        saveToLabel = "Salvare în:",
+        availableSpaceLabel = "Spațiu disponibil:",
+        downloadWarning = "Sfat: Păstrați notificarea activă sau dezactivați optimizarea bateriei pentru descărcări lungi fără întreruperi.",
+        downloadList = "Lista de descărcări",
+        pauseAll = "Pauză totală",
+        resumeAll = "Reluare totală",
+        pause = "Pauză",
+        resume = "Reia",
+        retry = "Reîncearcă",
+        cancel = "Anulează",
+        noActiveDownloads = "Nicio descărcare activă",
+        noActiveDownloadsDesc = "Deschideți o pagină web sau lipiți un link MP4, M3U8 sau MP3 în fila Sarcină.",
+        allFilter = "Toate",
+        noLibraryFiles = "Niciun fișier descărcat încă",
+        noLibraryFilesDesc = "Videoclipurile MP4 și fișierele audio MP3/M4A finalizate vor apărea aici.",
+        play = "Redă",
+        share = "Distribuie",
+        delete = "Șterge",
+        settingsTitle = "Setări",
+        sectionGeneral = "General",
+        languageTitle = "Limbă",
+        selectLanguage = "Selectați limba",
+        searchLanguageHint = "Caută limba...",
+        sectionDownload = "Descărcare",
+        saveDirectory = "Director de salvare",
+        autoCloseTitle = "Închide automat pagina la detectarea media",
+        autoCloseSubtitle = "Dacă este dezactivat, browserul rămâne deschis pentru a alege alte fluxuri",
+        maxConnectionsTitle = "Conexiuni maxime de descărcare",
+        soundNotifyTitle = "Notificare sonoră",
+        soundNotifySubtitle = "Sunet la finalizarea descărcării sau la eroare",
+        vibrateNotifyTitle = "Notificare prin vibrație",
+        vibrateNotifySubtitle = "Vibrație la finalizarea descărcării sau la eroare",
+        sectionIgnoreUrls = "Listă URL ignorate (reclame etc.)",
+        predefinedIgnoreTitle = "Linkuri ignorate predefinite",
+        customIgnoreTitle = "Linkuri ignorate personalizate",
+        sectionSupport = "Sistem și Suport",
+        batteryOptTitle = "Optimizare baterie",
+        batteryOptSubtitle = "Permite descărcări în fundal fără întreruperi",
+        emailTitle = "Email",
+        emailSubtitle = "Trimiteți feedback sau raportați o problemă cu un site",
+        close = "Închide",
+        save = "Salvează",
+        done = "Gata",
+        gotIt = "Am înțeles",
+        playMediaPrompt = "Redați video sau audio pe pagină pentru a capta fluxul…",
+        detectedStreams = "Fluxuri media detectate",
+        statusQueued = "În coadă...",
+        statusExtracting = "Se analizează fluxul...",
+        statusMuxingAudio = "Se extrage audio...",
+        statusMuxingVideo = "Se îmbină MP4...",
+        statusPaused = "În pauză",
+        statusFailed = "Eșuat",
+        statusDownloadingVideo = "Se descarcă video",
+        statusDownloadingAudio = "Se descarcă audio"
+    )
+
+    private val russianStrings = AppStrings(
+        tabTask = "Задача",
+        tabDownload = "Загрузки",
+        tabLibrary = "Медиа",
+        subtabWebpage = "URL страницы",
+        subtabStreamLink = "Ссылка потока",
+        formatVideoMp4 = "Видео (MP4)",
+        formatAudioMp3 = "Аудио (MP3)",
+        filenameHint = "Имя файла (необязательно)",
+        btnOpenExtract = "Открыть и извлечь медиа",
+        btnStartDownload = "Начать загрузку",
+        videoPlatformsTitle = "Видео платформы (MP4)",
+        audioPlatformsTitle = "Аудио платформы (MP3 / M4A)",
+        whyDownloadFailed = "Почему загрузка не удалась?",
+        saveToLabel = "Сохранить в:",
+        availableSpaceLabel = "Свободно:",
+        downloadWarning = "Совет: не отключайте уведомление и разрешите работу в фоне для стабильной загрузки.",
+        downloadList = "Список загрузок",
+        pauseAll = "Пауза все",
+        resumeAll = "Продолжить все",
+        pause = "Пауза",
+        resume = "Продолжить",
+        retry = "Повтор",
+        cancel = "Отмена",
+        noActiveDownloads = "Нет активных загрузок",
+        noActiveDownloadsDesc = "Откройте сайт или вставьте ссылку MP4, M3U8 или MP3 во вкладке Задача.",
+        allFilter = "Все",
+        noLibraryFiles = "Нет загруженных файлов",
+        noLibraryFilesDesc = "Готовые видео MP4 и аудио MP3/M4A появятся здесь.",
+        play = "Воспроизвести",
+        share = "Поделиться",
+        delete = "Удалить",
+        settingsTitle = "Настройки",
+        sectionGeneral = "Основные",
+        languageTitle = "Язык",
+        selectLanguage = "Выберите язык",
+        searchLanguageHint = "Поиск языка...",
+        sectionDownload = "Загрузка",
+        saveDirectory = "Папка сохранения",
+        autoCloseTitle = "Автозакрытие страницы при обнаружении медиа",
+        autoCloseSubtitle = "Если выключено, браузер останется открытым для выбора других потоков",
+        maxConnectionsTitle = "Макс. число потоков",
+        soundNotifyTitle = "Звуковое уведомление",
+        soundNotifySubtitle = "Звук при завершении загрузки или ошибке",
+        vibrateNotifyTitle = "Вибрация",
+        vibrateNotifySubtitle = "Вибрация при завершении загрузки или ошибке",
+        sectionIgnoreUrls = "Игнорируемые URL (реклама и т.д.)",
+        predefinedIgnoreTitle = "Встроенные фильтры",
+        customIgnoreTitle = "Пользовательские фильтры",
+        sectionSupport = "Система и поддержка",
+        batteryOptTitle = "Оптимизация батареи",
+        batteryOptSubtitle = "Разрешить фоновую загрузку без ограничений",
+        emailTitle = "Email",
+        emailSubtitle = "Отправить отзыв или сообщить о проблеме",
+        close = "Закрыть",
+        save = "Сохранить",
+        done = "Готово",
+        gotIt = "Понятно",
+        playMediaPrompt = "Включите видео или аудио на странице для перехвата потока…",
+        detectedStreams = "Найденные потоки",
+        statusQueued = "В очереди...",
+        statusExtracting = "Анализ потока...",
+        statusMuxingAudio = "Извлечение аудио...",
+        statusMuxingVideo = "Сборка MP4...",
+        statusPaused = "Пауза",
+        statusFailed = "Ошибка",
+        statusDownloadingVideo = "Загрузка видео",
+        statusDownloadingAudio = "Загрузка аудио"
+    )
+
+    private val ukrainianStrings = AppStrings(
+        tabTask = "Завдання",
+        tabDownload = "Завантаження",
+        tabLibrary = "Медіа",
+        subtabWebpage = "URL сторінки",
+        subtabStreamLink = "Посилання потоку",
+        formatVideoMp4 = "Відео (MP4)",
+        formatAudioMp3 = "Аудіо (MP3)",
+        filenameHint = "Назва файлу (необов'язково)",
+        btnOpenExtract = "Відкрити та витягти медіа",
+        btnStartDownload = "Почати завантаження",
+        whyDownloadFailed = "Чому завантаження не вдалося?",
+        saveToLabel = "Зберегти в:",
+        availableSpaceLabel = "Вільно:",
+        downloadList = "Список завантажень",
+        pauseAll = "Пауза все",
+        resumeAll = "Продовжити все",
+        pause = "Пауза",
+        resume = "Продовжити",
+        retry = "Повтор",
+        cancel = "Скасувати",
+        settingsTitle = "Налаштування",
+        sectionGeneral = "Загальні",
+        languageTitle = "Мова",
+        selectLanguage = "Оберіть мову",
+        searchLanguageHint = "Пошук мови...",
+        sectionDownload = "Завантаження",
+        saveDirectory = "Папка збереження",
+        close = "Закрити",
+        save = "Зберегти",
+        done = "Готово",
+        gotIt = "Зрозуміло"
+    )
+
+    private val spanishStrings = AppStrings(
+        tabTask = "Tarea",
+        tabDownload = "Descargas",
+        tabLibrary = "Biblioteca",
+        subtabWebpage = "URL de página",
+        subtabStreamLink = "Enlace directo",
+        btnOpenExtract = "Abrir página y extraer",
+        btnStartDownload = "Iniciar descarga",
+        whyDownloadFailed = "¿Por qué falló la descarga?",
+        saveToLabel = "Guardar en:",
+        availableSpaceLabel = "Espacio disponible:",
+        downloadList = "Lista de descargas",
+        pauseAll = "Pausar todo",
+        resumeAll = "Reanudar todo",
+        pause = "Pausa",
+        resume = "Reanudar",
+        retry = "Reintentar",
+        cancel = "Cancelar",
+        allFilter = "Todo",
+        play = "Reproducir",
+        share = "Compartir",
+        delete = "Eliminar",
+        settingsTitle = "Ajustes",
+        sectionGeneral = "General",
+        languageTitle = "Idioma",
+        selectLanguage = "Seleccionar idioma",
+        searchLanguageHint = "Buscar idioma...",
+        sectionDownload = "Descarga",
+        saveDirectory = "Carpeta de guardado",
+        close = "Cerrar",
+        save = "Guardar",
+        done = "Listo",
+        gotIt = "Entendido"
+    )
+
+    private val frenchStrings = AppStrings(
+        tabTask = "Tâche",
+        tabDownload = "Téléchargements",
+        tabLibrary = "Bibliothèque",
+        subtabWebpage = "URL de la page",
+        subtabStreamLink = "Lien direct",
+        btnOpenExtract = "Ouvrir et extraire",
+        btnStartDownload = "Démarrer",
+        whyDownloadFailed = "Pourquoi le téléchargement a échoué ?",
+        saveToLabel = "Enregistrer dans :",
+        availableSpaceLabel = "Espace disponible :",
+        downloadList = "File de téléchargement",
+        pauseAll = "Tout suspendre",
+        resumeAll = "Tout reprendre",
+        pause = "Pause",
+        resume = "Reprendre",
+        retry = "Réessayer",
+        cancel = "Annuler",
+        allFilter = "Tout",
+        play = "Lire",
+        share = "Partager",
+        delete = "Supprimer",
+        settingsTitle = "Paramètres",
+        sectionGeneral = "Général",
+        languageTitle = "Langue",
+        selectLanguage = "Choisir la langue",
+        searchLanguageHint = "Rechercher une langue...",
+        sectionDownload = "Téléchargement",
+        saveDirectory = "Dossier de destination",
+        close = "Fermer",
+        save = "Enregistrer",
+        done = "Terminé",
+        gotIt = "Compris"
+    )
+
+    private val germanStrings = AppStrings(
+        tabTask = "Aufgabe",
+        tabDownload = "Downloads",
+        tabLibrary = "Mediathek",
+        subtabWebpage = "Webseiten-URL",
+        subtabStreamLink = "Stream-Link",
+        btnOpenExtract = "Seite öffnen & extrahieren",
+        btnStartDownload = "Download starten",
+        whyDownloadFailed = "Warum ist der Download fehlgeschlagen?",
+        saveToLabel = "Speichern unter:",
+        availableSpaceLabel = "Verfügbarer Speicher:",
+        downloadList = "Download-Liste",
+        pauseAll = "Alle pausieren",
+        resumeAll = "Alle fortsetzen",
+        pause = "Pause",
+        resume = "Fortsetzen",
+        retry = "Erneut",
+        cancel = "Abbrechen",
+        allFilter = "Alle",
+        play = "Abspielen",
+        share = "Teilen",
+        delete = "Löschen",
+        settingsTitle = "Einstellungen",
+        sectionGeneral = "Allgemein",
+        languageTitle = "Sprache",
+        selectLanguage = "Sprache wählen",
+        searchLanguageHint = "Sprache suchen...",
+        sectionDownload = "Download",
+        saveDirectory = "Speicherordner",
+        close = "Schließen",
+        save = "Speichern",
+        done = "Fertig",
+        gotIt = "Verstanden"
+    )
+
+    private val italianStrings = AppStrings(
+        tabTask = "Attività",
+        tabDownload = "Download",
+        tabLibrary = "Libreria",
+        subtabWebpage = "URL pagina",
+        subtabStreamLink = "Link stream",
+        btnOpenExtract = "Apri pagina ed estrai",
+        btnStartDownload = "Avvia download",
+        whyDownloadFailed = "Perché il download è fallito?",
+        saveToLabel = "Salva in:",
+        availableSpaceLabel = "Spazio disponibile:",
+        downloadList = "Elenco download",
+        pauseAll = "Metti in pausa tutto",
+        resumeAll = "Riprendi tutto",
+        pause = "Pausa",
+        resume = "Riprendi",
+        retry = "Riprova",
+        cancel = "Annulla",
+        allFilter = "Tutto",
+        play = "Riproduci",
+        share = "Condividi",
+        delete = "Elimina",
+        settingsTitle = "Impostazioni",
+        sectionGeneral = "Generale",
+        languageTitle = "Lingua",
+        selectLanguage = "Seleziona lingua",
+        searchLanguageHint = "Cerca lingua...",
+        sectionDownload = "Download",
+        saveDirectory = "Cartella di salvataggio",
+        close = "Chiudi",
+        save = "Salva",
+        done = "Fatto",
+        gotIt = "Ho capito"
+    )
+
+    private val portugueseStrings = AppStrings(
+        tabTask = "Tarefa",
+        tabDownload = "Downloads",
+        tabLibrary = "Biblioteca",
+        subtabWebpage = "URL da página",
+        subtabStreamLink = "Link direto",
+        btnOpenExtract = "Abrir página e extrair",
+        btnStartDownload = "Iniciar download",
+        whyDownloadFailed = "Por que o download falhou?",
+        saveToLabel = "Salvar em:",
+        availableSpaceLabel = "Espaço disponível:",
+        downloadList = "Lista de downloads",
+        pauseAll = "Pausar tudo",
+        resumeAll = "Retomar tudo",
+        pause = "Pausar",
+        resume = "Retomar",
+        retry = "Tentar novamente",
+        cancel = "Cancelar",
+        allFilter = "Tudo",
+        play = "Reproduzir",
+        share = "Compartilhar",
+        delete = "Excluir",
+        settingsTitle = "Configurações",
+        sectionGeneral = "Geral",
+        languageTitle = "Idioma",
+        selectLanguage = "Selecionar idioma",
+        searchLanguageHint = "Pesquisar idioma...",
+        sectionDownload = "Download",
+        saveDirectory = "Pasta de salvamento",
+        close = "Fechar",
+        save = "Salvar",
+        done = "Concluído",
+        gotIt = "Entendi"
+    )
+
+    private val polishStrings = AppStrings(
+        tabTask = "Zadanie",
+        tabDownload = "Pobieranie",
+        tabLibrary = "Biblioteka",
+        btnOpenExtract = "Otwórz stronę i wyodrębnij",
+        btnStartDownload = "Rozpocznij pobieranie",
+        settingsTitle = "Ustawienia",
+        sectionGeneral = "Ogólne",
+        languageTitle = "Język",
+        selectLanguage = "Wybierz język",
+        searchLanguageHint = "Szukaj języka...",
+        close = "Zamknij",
+        save = "Zapisz",
+        done = "Gotowe"
+    )
+
+    private val turkishStrings = AppStrings(
+        tabTask = "Görev",
+        tabDownload = "İndirilenler",
+        tabLibrary = "Kitaplık",
+        btnOpenExtract = "Sayfayı aç ve çıkar",
+        btnStartDownload = "İndirmeyi Başlat",
+        settingsTitle = "Ayarlar",
+        sectionGeneral = "Genel",
+        languageTitle = "Dil",
+        selectLanguage = "Dil seçin",
+        searchLanguageHint = "Dil ara...",
+        close = "Kapat",
+        save = "Kaydet",
+        done = "Tamam"
+    )
+
+    private val bulgarianStrings = AppStrings(
+        tabTask = "Задача",
+        tabDownload = "Изтегляния",
+        tabLibrary = "Библиотека",
+        settingsTitle = "Настройки",
+        sectionGeneral = "Общи",
+        languageTitle = "Език",
+        selectLanguage = "Изберете език",
+        searchLanguageHint = "Търсене на език..."
+    )
+
+    private val hungarianStrings = AppStrings(
+        tabTask = "Feladat",
+        tabDownload = "Letöltések",
+        tabLibrary = "Könyvtár",
+        settingsTitle = "Beállítások",
+        sectionGeneral = "Általános",
+        languageTitle = "Nyelv",
+        selectLanguage = "Nyelv kiválasztása",
+        searchLanguageHint = "Nyelv keresése..."
+    )
+
+    private val czechStrings = AppStrings(
+        tabTask = "Úkol",
+        tabDownload = "Stahování",
+        tabLibrary = "Knihovna",
+        settingsTitle = "Nastavení",
+        sectionGeneral = "Obecné",
+        languageTitle = "Jazyk",
+        selectLanguage = "Vyberte jazyk",
+        searchLanguageHint = "Hledat jazyk..."
+    )
+
+    private val dutchStrings = AppStrings(
+        tabTask = "Taak",
+        tabDownload = "Downloads",
+        tabLibrary = "Bibliotheek",
+        settingsTitle = "Instellingen",
+        sectionGeneral = "Algemeen",
+        languageTitle = "Taal",
+        selectLanguage = "Selecteer taal",
+        searchLanguageHint = "Zoek taal..."
+    )
+
+    private val greekStrings = AppStrings(
+        tabTask = "Εργασία",
+        tabDownload = "Λήψεις",
+        tabLibrary = "Βιβλιοθήκη",
+        settingsTitle = "Ρυθμίσεις",
+        sectionGeneral = "Γενικά",
+        languageTitle = "Γλώσσα",
+        selectLanguage = "Επιλέξτε γλώσσα",
+        searchLanguageHint = "Αναζήτηση γλώσσας..."
+    )
+
+    private val arabicStrings = AppStrings(
+        tabTask = "مهمة",
+        tabDownload = "التنزيلات",
+        tabLibrary = "المكتبة",
+        btnOpenExtract = "فتح الصفحة واستخراج الوسائط",
+        btnStartDownload = "بدء التنزيل",
+        settingsTitle = "الإعدادات",
+        sectionGeneral = "عام",
+        languageTitle = "اللغة",
+        selectLanguage = "اختر اللغة",
+        searchLanguageHint = "ابحث عن اللغة...",
+        close = "إغلاق",
+        save = "حفظ",
+        done = "تم"
+    )
+
+    private val hindiStrings = AppStrings(
+        tabTask = "टास्क",
+        tabDownload = "डाउनलोड",
+        tabLibrary = "लाइब्रेरी",
+        settingsTitle = "सेटिंग्स",
+        sectionGeneral = "सामान्य",
+        languageTitle = "भाषा",
+        selectLanguage = "भाषा चुनें",
+        searchLanguageHint = "भाषा खोजें..."
+    )
+
+    private val chineseStrings = AppStrings(
+        tabTask = "任务",
+        tabDownload = "下载",
+        tabLibrary = "媒体库",
+        btnOpenExtract = "打开网页并提取媒体",
+        btnStartDownload = "开始下载",
+        settingsTitle = "设置",
+        sectionGeneral = "通用",
+        languageTitle = "语言",
+        selectLanguage = "选择语言",
+        searchLanguageHint = "搜索语言...",
+        close = "关闭",
+        save = "保存",
+        done = "完成"
+    )
+
+    private val chineseTraditionalStrings = AppStrings(
+        tabTask = "任務",
+        tabDownload = "下載",
+        tabLibrary = "媒體庫",
+        btnOpenExtract = "開啟網頁並擷取媒體",
+        btnStartDownload = "開始下載",
+        settingsTitle = "設定",
+        sectionGeneral = "一般",
+        languageTitle = "語言",
+        selectLanguage = "選擇語言",
+        searchLanguageHint = "搜尋語言...",
+        close = "關閉",
+        save = "儲存",
+        done = "完成"
+    )
+
+    private val japaneseStrings = AppStrings(
+        tabTask = "タスク",
+        tabDownload = "ダウンロード",
+        tabLibrary = "ライブラリ",
+        btnOpenExtract = "ページを開いて抽出",
+        btnStartDownload = "ダウンロード開始",
+        settingsTitle = "設定",
+        sectionGeneral = "一般",
+        languageTitle = "言語",
+        selectLanguage = "言語を選択",
+        searchLanguageHint = "言語を検索...",
+        close = "閉じる",
+        save = "保存",
+        done = "完了"
+    )
+
+    private val koreanStrings = AppStrings(
+        tabTask = "작업",
+        tabDownload = "다운로드",
+        tabLibrary = "보관함",
+        btnOpenExtract = "페이지 열기 및 추출",
+        btnStartDownload = "다운로드 시작",
+        settingsTitle = "설정",
+        sectionGeneral = "일반",
+        languageTitle = "언어",
+        selectLanguage = "언어 선택",
+        searchLanguageHint = "언어 검색...",
+        close = "닫기",
+        save = "저장",
+        done = "완료"
+    )
+}

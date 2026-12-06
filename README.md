@@ -1,11 +1,16 @@
-<div align="center">
+# Video Downloader (Android)
 
-<img width="1200" height="475" alt="GHBanner" src="https://github.com/user-attachments/assets/0aa67016-6eaf-458a-adb2-6e31a0763ed6" />
+Aplicație Android pentru descărcarea videoclipurilor (MP4) și a fișierelor audio (MP3 / M4A), cu browser integrat de capturare a fluxurilor, manager multi-conexiune de descărcare, bibliotecă media cu player încorporat și suport multilingv în Setări.
 
-  <h1>Built with AI Studio</h2>
+## Construire automată APK și descărcare prin GitHub Releases
 
-  <p>The fastest path from prompt to production with Gemini.</p>
+Proiectul include fluxul GitHub Actions `.github/workflows/build-debug-apk.yml`, care:
 
-  <a href="https://aistudio.google.com/apps">Start building</a>
+1. Decodează sau generează automat `debug.keystore`.
+2. Rulează `./gradlew :app:assembleDebug`.
+3. Încarcă **`VideoDownloader-debug.apk`** în:
+   - **GitHub Actions → Artifacts** (`VideoDownloader-debug-apk`)
+   - **GitHub Releases** (sub eticheta `latest-debug` la fiecare push pe `main`/`master` sau rulare manuală `workflow_dispatch`, ori sub eticheta tag-ului pentru push pe `v*`).
 
-</div>
+### Descărcare directă APK după push pe GitHub
+După finalizarea rulării workflow-ului în tab-ul **Actions**, fișierul APK poate fi descărcat direct din secțiunea **Releases** a depozitului GitHub (`VideoDownloader-debug.apk`).

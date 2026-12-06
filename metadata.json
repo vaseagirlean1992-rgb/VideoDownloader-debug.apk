@@ -1,0 +1,6 @@
+{
+  "name": "Video Downloader",
+  "description": "Download MP4 videos and MP3 audio from webpages, HLS (m3u8), DASH (mpd), and direct media links with an integrated stream-sniffer browser, multi-connection download manager, and built-in media player.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

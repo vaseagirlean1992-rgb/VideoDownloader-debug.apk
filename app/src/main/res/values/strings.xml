@@ -1,0 +1,27 @@
+<resources>
+    <string name="app_name">Video Downloader</string>
+    <string name="tab_task">Task</string>
+    <string name="tab_download">Download</string>
+    <string name="tab_library">Library</string>
+    <string name="subtab_webpage_url">Webpage URL</string>
+    <string name="subtab_stream_link">Stream / Link</string>
+    <string name="url_hint">Paste video or audio URL (https://…)</string>
+    <string name="filename_hint">Custom file name (optional)</string>
+    <string name="btn_open_extract">Open page &amp; Extract media</string>
+    <string name="btn_start_download">Start Download</string>
+    <string name="why_download_failed">Why download failed?</string>
+    <string name="save_to_format">Save to: %1$s</string>
+    <string name="available_space_format">Available space: %1$s</string>
+    <string name="download_warning">Tip: Keep the download notification active or disable battery optimization for uninterrupted long downloads.</string>
+    <string name="download_list">Download list</string>
+    <string name="pause_download">Pause all</string>
+    <string name="resume_download">Resume all</string>
+    <string name="cancel">Cancel</string>
+    <string name="pause">Pause</string>
+    <string name="resume">Resume</string>
+    <string name="retry">Retry</string>
+    <string name="delete">Delete</string>
+    <string name="settings_title">Settings</string>
+    <string name="format_video_mp4">Video (MP4)</string>
+    <string name="format_audio_mp3">Audio (MP3)</string>
+</resources>
