@@ -126,6 +126,21 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         requestStreamQualityPicker(syntheticStream, outputType)
     }
 
+    private fun findPairedAudioUrl(stream: DetectedStream): String? {
+        if (!stream.pairedAudioUrl.isNullOrBlank()) return stream.pairedAudioUrl
+        if (stream.isAudioOnly || stream.audioBitrateKbps > 0) return null
+        val samePageAudio = _detectedStreams.value.filter {
+            it.isAudioOnly && it.refererUrl == stream.refererUrl && it.url != stream.url
+        }
+        if (samePageAudio.isEmpty()) return null
+        // Prefer MP4/AAC/MP3 audio tracks so MediaMuxer can mux cleanly into MP4
+        val muxerFriendly = samePageAudio.filter {
+            it.formatTag.lowercase() in setOf("m4a", "aac", "mp4", "mp3")
+        }
+        val candidates = muxerFriendly.ifEmpty { samePageAudio }
+        return candidates.maxByOrNull { it.audioBitrateKbps.toLong().coerceAtLeast(it.bandwidthBps) }?.url
+    }
+
     /**
      * Starts download directly when the clicked row already represents a specific quality
      * (e.g. 1080p / 720p / 480p / 320p / 240p), or opens the quality picker if multi-variant/unprobed.
@@ -135,6 +150,14 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         if (stream.isMultiVariant || (stream.isProbing && stream.height == 0 && stream.audioBitrateKbps == 0)) {
             requestStreamQualityPicker(stream, outputType)
             return false
+        }
+        val effectiveAudioUrl = findPairedAudioUrl(stream)
+        val targetStreamUrl = when {
+            outputType == MediaOutputType.AUDIO && !stream.isAudioOnly && !effectiveAudioUrl.isNullOrBlank() ->
+                effectiveAudioUrl
+            outputType == MediaOutputType.VIDEO && !stream.isAudioOnly && !effectiveAudioUrl.isNullOrBlank() ->
+                MediaStreamParser.appendPairedAudioFragment(stream.url, effectiveAudioUrl)
+            else -> stream.url
         }
         val resolvedTitle = _customTitleInput.value.trim().ifBlank { stream.title }
         val resolvedFormatTag = when {
@@ -146,7 +169,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         engine.enqueueDownload(
             title = resolvedTitle,
             sourceUrl = stream.refererUrl ?: stream.url,
-            streamUrl = stream.url,
+            streamUrl = targetStreamUrl,
             formatTag = resolvedFormatTag,
             outputType = outputType,
             refererUrl = stream.refererUrl,
@@ -207,10 +230,17 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
 
     fun confirmQualityDownload(option: StreamQualityOption) {
         val state = _qualityPickerState.value
+        val targetStreamUrl = when {
+            state.outputType == MediaOutputType.AUDIO && !option.pairedAudioUrl.isNullOrBlank() ->
+                option.pairedAudioUrl
+            state.outputType == MediaOutputType.VIDEO && !option.pairedAudioUrl.isNullOrBlank() ->
+                MediaStreamParser.appendPairedAudioFragment(option.targetUrl, option.pairedAudioUrl)
+            else -> option.targetUrl
+        }
         engine.enqueueDownload(
             title = state.title,
             sourceUrl = state.sourceUrl,
-            streamUrl = option.targetUrl,
+            streamUrl = targetStreamUrl,
             formatTag = option.formatTag,
             outputType = state.outputType,
             refererUrl = state.refererUrl,
@@ -463,11 +493,13 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                         result.audioVariants.forEach { audioVar ->
                             variantMetadataMap[audioVar.targetUrl] = audioVar
                         }
-                        val bestAudioFromMaster = result.audioVariants.firstOrNull()?.audioBitrateKbps ?: 0
+                        val bestAudioOption = result.audioVariants.firstOrNull()
+                        val bestAudioFromMaster = bestAudioOption?.audioBitrateKbps ?: 0
                         val hasExpandedChildren = result.variants.size > 1 || result.audioVariants.isNotEmpty()
                         if (hasExpandedChildren) {
                             expandedMasterUrls.add(resourceUrl)
                             val variantsToProbeAudio = mutableListOf<Pair<String, Long>>()
+                            val pairedAudioUrlsToProbe = LinkedHashSet<String>()
                             _detectedStreams.update { current ->
                                 val withoutMaster = current.filterNot { it.url == resourceUrl }.toMutableList()
                                 result.variants.forEach { variant ->
@@ -475,12 +507,16 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                                     val variantFormat = MediaStreamParser.detectFormatFromUrl(variant.targetUrl)
                                     val existingIdx = withoutMaster.indexOfFirst { it.url == variant.targetUrl }
                                     val existingAudio = if (existingIdx >= 0) withoutMaster[existingIdx].audioBitrateKbps else 0
+                                    val pairedAudio = variant.pairedAudioUrl ?: bestAudioOption?.targetUrl
                                     val resolvedAudioKbps = when {
                                         existingAudio > 0 -> existingAudio
                                         variant.audioBitrateKbps > 0 -> variant.audioBitrateKbps
                                         else -> bestAudioFromMaster
                                     }
-                                    if (resolvedAudioKbps == 0 || variant.contentLengthBytes == 0L) {
+                                    if (resolvedAudioKbps == 0 && !pairedAudio.isNullOrBlank()) {
+                                        pairedAudioUrlsToProbe.add(pairedAudio)
+                                    }
+                                    if ((resolvedAudioKbps == 0 && pairedAudio.isNullOrBlank()) || variant.contentLengthBytes == 0L) {
                                         variantsToProbeAudio.add(variant.targetUrl to variant.bandwidthBps)
                                     }
                                     val updatedStream = DetectedStream(
@@ -496,6 +532,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                                         isProbing = false,
                                         isMultiVariant = false,
                                         isAudioOnly = isAudio,
+                                        pairedAudioUrl = pairedAudio,
                                         refererUrl = pageUrl,
                                         userAgent = userAgent
                                     )
@@ -508,6 +545,9 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                                 // Add dedicated audio-only quality variants (>= 128 kbps up to best)
                                 result.audioVariants.forEach { audioVar ->
                                     seenStreamUrls.add(audioVar.targetUrl)
+                                    if (audioVar.audioBitrateKbps == 0 || audioVar.contentLengthBytes == 0L) {
+                                        pairedAudioUrlsToProbe.add(audioVar.targetUrl)
+                                    }
                                     val audioFmt = MediaStreamParser.detectFormatFromUrl(audioVar.targetUrl)
                                     val existingIdx = withoutMaster.indexOfFirst { it.url == audioVar.targetUrl }
                                     val audioStream = DetectedStream(
@@ -533,6 +573,40 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                                     }
                                 }
                                 sortStreams(withoutMaster)
+                            }
+                            // Probe dedicated paired audio playlists once to populate kbps & size on both audio & video rows
+                            pairedAudioUrlsToProbe.forEach { audioUrl ->
+                                launch(Dispatchers.IO) {
+                                    val single = try {
+                                        engine.parser.inspectDetectedStream(
+                                            streamUrl = audioUrl,
+                                            referer = pageUrl,
+                                            userAgent = userAgent,
+                                            cacheDir = app.cacheDir
+                                        ) as? StreamInspectionResult.SingleStream
+                                    } catch (_: Exception) {
+                                        null
+                                    }
+                                    if (single != null && (single.audioBitrateKbps > 0 || single.sizeBytes > 0L || single.durationSec > 0.0)) {
+                                        _detectedStreams.update { cur ->
+                                            cur.map { item ->
+                                                when {
+                                                    item.url == audioUrl -> item.copy(
+                                                        audioBitrateKbps = if (single.audioBitrateKbps > 0) single.audioBitrateKbps else item.audioBitrateKbps,
+                                                        sizeBytes = if (single.sizeBytes > 0L) single.sizeBytes else item.sizeBytes,
+                                                        durationSec = if (single.durationSec > 0.0) single.durationSec else item.durationSec,
+                                                        qualityLabel = if (single.audioBitrateKbps > 0) "${single.audioBitrateKbps} kbps" else item.qualityLabel
+                                                    )
+                                                    item.pairedAudioUrl == audioUrl -> item.copy(
+                                                        audioBitrateKbps = if (single.audioBitrateKbps > 0) single.audioBitrateKbps else item.audioBitrateKbps,
+                                                        durationSec = if (single.durationSec > 0.0 && item.durationSec == 0.0) single.durationSec else item.durationSec
+                                                    )
+                                                    else -> item
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
                             }
                             // Probe muxed audio track kbps & real VBR size for expanded variants
                             variantsToProbeAudio.forEach { (variantUrl, variantBandwidth) ->
@@ -576,6 +650,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                                                 sizeBytes = only?.contentLengthBytes?.takeIf { it > 0L } ?: item.sizeBytes,
                                                 durationSec = only?.durationSec?.takeIf { it > 0.0 } ?: item.durationSec,
                                                 qualityLabel = only?.titleLabel ?: item.qualityLabel,
+                                                pairedAudioUrl = only?.pairedAudioUrl ?: bestAudioOption?.targetUrl,
                                                 isProbing = false
                                             )
                                         } else item

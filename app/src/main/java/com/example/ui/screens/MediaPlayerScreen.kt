@@ -101,29 +101,33 @@ fun MediaPlayerScreen(
 
     DisposableEffect(media.id) {
         try {
-            val source = media.localFilePath
-                ?: media.mediaStoreUri
-                ?: throw IllegalStateException("Media file path not found")
-            player.setDataSource(source)
-            player.setOnPreparedListener { mp ->
-                isPrepared = true
-                durationMs = mp.duration.coerceAtLeast(1)
-                if (mp.videoWidth > 0 && mp.videoHeight > 0) {
-                    videoAspectRatio = mp.videoWidth.toFloat() / mp.videoHeight.toFloat()
+            if (media.totalBytes in 1L..2048L && media.durationMs == 0L) {
+                playerError = "Fișierul este corupt sau incomplet (${MediaStoreSaver.formatFileSize(media.totalBytes)}). Șterge-l și descarcă din nou după ce pornești redarea în browser."
+            } else {
+                val source = media.localFilePath
+                    ?: media.mediaStoreUri
+                    ?: throw IllegalStateException("Media file path not found")
+                player.setDataSource(source)
+                player.setOnPreparedListener { mp ->
+                    isPrepared = true
+                    durationMs = mp.duration.coerceAtLeast(1)
+                    if (mp.videoWidth > 0 && mp.videoHeight > 0) {
+                        videoAspectRatio = mp.videoWidth.toFloat() / mp.videoHeight.toFloat()
+                    }
+                    mp.start()
+                    isPlaying = true
                 }
-                mp.start()
-                isPlaying = true
-            }
-            player.setOnCompletionListener {
-                isPlaying = false
-                positionMs = durationMs
-            }
-            player.setOnErrorListener { _, what, extra ->
-                playerError = "Playback error ($what/$extra)"
-                true
-            }
-            if (isAudio) {
-                player.prepareAsync()
+                player.setOnCompletionListener {
+                    isPlaying = false
+                    positionMs = durationMs
+                }
+                player.setOnErrorListener { _, what, extra ->
+                    playerError = "Playback error ($what/$extra) — fișier invalid (${MediaStoreSaver.formatFileSize(media.totalBytes)})."
+                    true
+                }
+                if (isAudio) {
+                    player.prepareAsync()
+                }
             }
         } catch (e: Exception) {
             playerError = e.message ?: "Unable to open media file"
