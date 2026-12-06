@@ -40,6 +40,28 @@ object MediaStoreSaver {
         }
     }
 
+    fun formatCompactFileSize(bytes: Long): String {
+        if (bytes <= 0L) return ""
+        val kb = 1024.0
+        val mb = kb * 1024.0
+        val gb = mb * 1024.0
+        return when {
+            bytes >= gb -> {
+                val valGb = bytes / gb
+                val formatted = if (valGb >= 10.0) String.format("%.0f", valGb) else String.format("%.1f", valGb)
+                val clean = formatted.removeSuffix(".0").removeSuffix(",0")
+                "${clean}GB"
+            }
+            bytes >= mb -> {
+                val valMb = bytes / mb
+                val formatted = String.format("%.0f", valMb)
+                "${formatted}MB"
+            }
+            bytes >= kb -> "${(bytes / kb).toLong()}KB"
+            else -> "${bytes}B"
+        }
+    }
+
     fun formatDuration(ms: Long): String {
         if (ms <= 0L) return "00:00"
         val totalSeconds = ms / 1000L

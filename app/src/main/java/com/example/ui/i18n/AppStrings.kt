@@ -163,6 +163,28 @@ data class AppStrings(
             else -> ""
         }
     }
+
+    fun describeAudioBitrate(kbps: Int): String {
+        return when {
+            kbps >= 300 -> "$qualityBest (${kbps} kbps)"
+            kbps >= 240 -> "$qualityHigh (${kbps} kbps)"
+            kbps >= 180 -> "$qualityGood (${kbps} kbps)"
+            kbps >= 128 -> "$qualityNormal (${kbps} kbps)"
+            kbps > 0 -> "$qualityLow (${kbps} kbps)"
+            else -> formatAudioMp3
+        }
+    }
+
+    fun describeShortAudioTier(kbps: Int): String {
+        return when {
+            kbps >= 300 -> qualityBest
+            kbps >= 240 -> qualityHigh
+            kbps >= 180 -> qualityGood
+            kbps >= 128 -> qualityNormal
+            kbps > 0 -> qualityLow
+            else -> ""
+        }
+    }
 }
 
 val LocalAppStrings = staticCompositionLocalOf { AppStrings() }

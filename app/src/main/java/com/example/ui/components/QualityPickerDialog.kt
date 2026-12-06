@@ -121,12 +121,11 @@ fun QualityPickerDialog(
                         val primaryColor = if (isSelected) MintSection else MaterialTheme.colorScheme.onSurface
                         val secondaryColor = if (isSelected) MintSection else TextSecondary
 
-                        val baseDesc = if (option.height > 0) {
-                            strings.describeHeight(option.height)
-                        } else if (state.outputType == MediaOutputType.AUDIO) {
-                            strings.formatAudioMp3
-                        } else {
-                            strings.qualityOriginal
+                        val baseDesc = when {
+                            option.audioBitrateKbps > 0 -> strings.describeAudioBitrate(option.audioBitrateKbps)
+                            option.height > 0 -> strings.describeHeight(option.height)
+                            state.outputType == MediaOutputType.AUDIO -> strings.formatAudioMp3
+                            else -> strings.qualityOriginal
                         }
 
                         val extraMeta = buildList {
@@ -163,8 +162,14 @@ fun QualityPickerDialog(
                                 verticalAlignment = Alignment.CenterVertically
                             ) {
                                 Column(modifier = Modifier.weight(1f)) {
+                                    val compactSize = MediaStoreSaver.formatCompactFileSize(option.contentLengthBytes)
+                                    val displayTitle = if (compactSize.isNotEmpty()) {
+                                        "${option.titleLabel}-$compactSize"
+                                    } else {
+                                        option.titleLabel
+                                    }
                                     Text(
-                                        text = option.titleLabel,
+                                        text = displayTitle,
                                         fontSize = 19.sp,
                                         fontWeight = FontWeight.SemiBold,
                                         color = primaryColor

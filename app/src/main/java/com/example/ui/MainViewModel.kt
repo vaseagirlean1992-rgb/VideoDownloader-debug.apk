@@ -132,12 +132,13 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
      * Returns true if download started immediately without opening the modal picker.
      */
     fun startDetectedStreamDownload(stream: DetectedStream, outputType: MediaOutputType): Boolean {
-        if (stream.isMultiVariant || (stream.isProbing && stream.height == 0 && !stream.isAudioOnly)) {
+        if (stream.isMultiVariant || (stream.isProbing && stream.height == 0 && stream.audioBitrateKbps == 0)) {
             requestStreamQualityPicker(stream, outputType)
             return false
         }
         val resolvedTitle = _customTitleInput.value.trim().ifBlank { stream.title }
         val resolvedFormatTag = when {
+            outputType == MediaOutputType.AUDIO && stream.audioBitrateKbps > 0 -> "${stream.audioBitrateKbps}k • mp3"
             outputType == MediaOutputType.AUDIO -> "mp3"
             stream.height > 0 -> "${stream.height}p • ${stream.formatTag}"
             else -> stream.formatTag
@@ -187,6 +188,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                         bandwidthBps = stream.bandwidthBps,
                         targetUrl = stream.url,
                         formatTag = stream.formatTag,
+                        audioBitrateKbps = stream.audioBitrateKbps,
                         isRecommended = true
                     )
                 )
@@ -240,6 +242,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         return list.sortedWith(
             compareByDescending<DetectedStream> { if (it.isAudioOnly) 0 else 1 }
                 .thenByDescending { it.height }
+                .thenByDescending { it.audioBitrateKbps }
                 .thenByDescending { it.bandwidthBps }
                 .thenByDescending { it.sizeBytes }
                 .thenBy { it.detectedAt }
@@ -281,13 +284,22 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             .ifBlank { Uri.parse(pageUrl).host ?: "Captured Media" }
 
         val mapped = variantMetadataMap[resourceUrl]
-        val inferredH = mapped?.height ?: MediaStreamParser.inferHeightFromUrl(resourceUrl)
+        val inferredH = mapped?.height ?: if (isAudio) 0 else MediaStreamParser.inferHeightFromUrl(resourceUrl)
+        val inferredAudioKbps = mapped?.audioBitrateKbps ?: MediaStreamParser.inferAudioBitrateFromUrl(resourceUrl)
         val initialLabel = when {
             mapped != null -> mapped.titleLabel
+            isAudio && inferredAudioKbps > 0 -> "$inferredAudioKbps kbps"
             isAudio -> "Audio ${fmt.uppercase()}"
             inferredH > 0 -> "${inferredH}p"
             else -> fmt.uppercase()
         }
+
+        val needsProbe = mapped == null && (
+            fmt == "m3u8" ||
+                fmt == "mpd" ||
+                (fmt == "mp4" && (inferredH == 0 || inferredAudioKbps == 0)) ||
+                (isAudio && inferredAudioKbps == 0)
+            )
 
         val newItem = DetectedStream(
             url = resourceUrl,
@@ -295,9 +307,11 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             formatTag = fmt,
             qualityLabel = initialLabel,
             height = inferredH,
+            audioBitrateKbps = inferredAudioKbps,
             bandwidthBps = mapped?.bandwidthBps ?: 0L,
             sizeBytes = mapped?.contentLengthBytes ?: 0L,
-            isProbing = mapped == null && (fmt == "m3u8" || fmt == "mpd" || (fmt == "mp4" && inferredH == 0)),
+            durationSec = mapped?.durationSec ?: 0.0,
+            isProbing = needsProbe,
             isAudioOnly = isAudio,
             refererUrl = pageUrl,
             userAgent = userAgent
@@ -306,8 +320,8 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             if (current.any { it.url == resourceUrl }) current else sortStreams(current + newItem)
         }
 
-        // Probe in background so every stream button shows its real resolution (1080p, 720p, 480p, 320p, 240p)
-        if (newItem.isProbing || fmt == "m3u8" || fmt == "mpd") {
+        // Probe in background so every MP4 and MP3 button shows its real quality
+        if (needsProbe || fmt == "m3u8" || fmt == "mpd") {
             viewModelScope.launch(Dispatchers.IO) {
                 val result = try {
                     engine.parser.inspectDetectedStream(
@@ -334,22 +348,39 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                         result.variants.forEach { variant ->
                             variantMetadataMap[variant.targetUrl] = variant
                         }
-                        if (result.variants.size > 1) {
+                        result.audioVariants.forEach { audioVar ->
+                            variantMetadataMap[audioVar.targetUrl] = audioVar
+                        }
+                        val bestAudioFromMaster = result.audioVariants.firstOrNull()?.audioBitrateKbps ?: 0
+                        val hasExpandedChildren = result.variants.size > 1 || result.audioVariants.isNotEmpty()
+                        if (hasExpandedChildren) {
                             expandedMasterUrls.add(resourceUrl)
+                            val variantsToProbeAudio = mutableListOf<Pair<String, Long>>()
                             _detectedStreams.update { current ->
                                 val withoutMaster = current.filterNot { it.url == resourceUrl }.toMutableList()
                                 result.variants.forEach { variant ->
                                     seenStreamUrls.add(variant.targetUrl)
                                     val variantFormat = MediaStreamParser.detectFormatFromUrl(variant.targetUrl)
                                     val existingIdx = withoutMaster.indexOfFirst { it.url == variant.targetUrl }
+                                    val existingAudio = if (existingIdx >= 0) withoutMaster[existingIdx].audioBitrateKbps else 0
+                                    val resolvedAudioKbps = when {
+                                        existingAudio > 0 -> existingAudio
+                                        variant.audioBitrateKbps > 0 -> variant.audioBitrateKbps
+                                        else -> bestAudioFromMaster
+                                    }
+                                    if (resolvedAudioKbps == 0 || variant.contentLengthBytes == 0L) {
+                                        variantsToProbeAudio.add(variant.targetUrl to variant.bandwidthBps)
+                                    }
                                     val updatedStream = DetectedStream(
                                         url = variant.targetUrl,
                                         title = cleanTitle,
                                         formatTag = variantFormat,
                                         qualityLabel = variant.titleLabel,
                                         height = variant.height,
+                                        audioBitrateKbps = resolvedAudioKbps,
                                         bandwidthBps = variant.bandwidthBps,
                                         sizeBytes = variant.contentLengthBytes,
+                                        durationSec = variant.durationSec,
                                         isProbing = false,
                                         isMultiVariant = false,
                                         isAudioOnly = isAudio,
@@ -362,7 +393,63 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                                         withoutMaster.add(updatedStream)
                                     }
                                 }
+                                // Add dedicated audio-only quality variants (>= 128 kbps up to best)
+                                result.audioVariants.forEach { audioVar ->
+                                    seenStreamUrls.add(audioVar.targetUrl)
+                                    val audioFmt = MediaStreamParser.detectFormatFromUrl(audioVar.targetUrl)
+                                    val existingIdx = withoutMaster.indexOfFirst { it.url == audioVar.targetUrl }
+                                    val audioStream = DetectedStream(
+                                        url = audioVar.targetUrl,
+                                        title = cleanTitle,
+                                        formatTag = audioFmt,
+                                        qualityLabel = audioVar.titleLabel,
+                                        height = 0,
+                                        audioBitrateKbps = audioVar.audioBitrateKbps,
+                                        bandwidthBps = audioVar.bandwidthBps,
+                                        sizeBytes = audioVar.contentLengthBytes,
+                                        durationSec = audioVar.durationSec,
+                                        isProbing = false,
+                                        isMultiVariant = false,
+                                        isAudioOnly = true,
+                                        refererUrl = pageUrl,
+                                        userAgent = userAgent
+                                    )
+                                    if (existingIdx >= 0) {
+                                        withoutMaster[existingIdx] = audioStream
+                                    } else {
+                                        withoutMaster.add(audioStream)
+                                    }
+                                }
                                 sortStreams(withoutMaster)
+                            }
+                            // Probe muxed audio track kbps & real VBR size for expanded variants
+                            variantsToProbeAudio.forEach { (variantUrl, variantBandwidth) ->
+                                launch(Dispatchers.IO) {
+                                    val single = try {
+                                        engine.parser.inspectDetectedStream(
+                                            streamUrl = variantUrl,
+                                            referer = pageUrl,
+                                            userAgent = userAgent,
+                                            cacheDir = app.cacheDir,
+                                            knownBandwidthBps = variantBandwidth
+                                        ) as? StreamInspectionResult.SingleStream
+                                    } catch (_: Exception) {
+                                        null
+                                    }
+                                    if (single != null && (single.audioBitrateKbps > 0 || single.sizeBytes > 0L || single.durationSec > 0.0)) {
+                                        _detectedStreams.update { cur ->
+                                            cur.map { item ->
+                                                if (item.url == variantUrl) {
+                                                    item.copy(
+                                                        audioBitrateKbps = if (single.audioBitrateKbps > 0) single.audioBitrateKbps else item.audioBitrateKbps,
+                                                        sizeBytes = if (single.sizeBytes > 0L) single.sizeBytes else item.sizeBytes,
+                                                        durationSec = if (single.durationSec > 0.0) single.durationSec else item.durationSec
+                                                    )
+                                                } else item
+                                            }
+                                        }
+                                    }
+                                }
                             }
                         } else {
                             val only = result.variants.firstOrNull()
@@ -372,7 +459,10 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                                         if (item.url == resourceUrl) {
                                             item.copy(
                                                 height = only?.height ?: item.height,
+                                                audioBitrateKbps = only?.audioBitrateKbps?.takeIf { it > 0 } ?: bestAudioFromMaster,
                                                 bandwidthBps = only?.bandwidthBps ?: item.bandwidthBps,
+                                                sizeBytes = only?.contentLengthBytes?.takeIf { it > 0L } ?: item.sizeBytes,
+                                                durationSec = only?.durationSec?.takeIf { it > 0.0 } ?: item.durationSec,
                                                 qualityLabel = only?.titleLabel ?: item.qualityLabel,
                                                 isProbing = false
                                             )
@@ -389,11 +479,14 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                                 current.map { item ->
                                     if (item.url == resourceUrl) {
                                         val finalHeight = if (result.height > 0) result.height else item.height
+                                        val finalAudioKbps = if (result.audioBitrateKbps > 0) result.audioBitrateKbps else item.audioBitrateKbps
                                         val finalLabel = if (result.label.isNotBlank()) result.label else item.qualityLabel
                                         item.copy(
                                             height = finalHeight,
+                                            audioBitrateKbps = finalAudioKbps,
                                             bandwidthBps = if (result.bandwidthBps > 0L) result.bandwidthBps else item.bandwidthBps,
                                             sizeBytes = if (result.sizeBytes > 0L) result.sizeBytes else item.sizeBytes,
+                                            durationSec = if (result.durationSec > 0.0) result.durationSec else item.durationSec,
                                             qualityLabel = finalLabel,
                                             isProbing = false
                                         )
