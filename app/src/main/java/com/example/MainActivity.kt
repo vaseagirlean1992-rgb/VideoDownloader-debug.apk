@@ -64,6 +64,7 @@ import androidx.core.content.ContextCompat
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.example.data.local.DownloadTaskEntity
 import com.example.ui.MainViewModel
+import com.example.ui.components.QualityPickerDialog
 import com.example.ui.i18n.LocalAppStrings
 import com.example.ui.i18n.StringsProvider
 import com.example.ui.screens.DownloadScreen
@@ -133,6 +134,7 @@ private fun VideoDownloaderRoot(viewModel: MainViewModel) {
     val selectedOutputType by viewModel.selectedOutputType.collectAsStateWithLifecycle()
     val availableSpaceText by viewModel.availableSpaceText.collectAsStateWithLifecycle()
     val detectedStreams by viewModel.detectedStreams.collectAsStateWithLifecycle()
+    val qualityPickerState by viewModel.qualityPickerState.collectAsStateWithLifecycle()
 
     var currentMainTab by rememberSaveable { mutableIntStateOf(0) } // 0 = Task, 1 = Download, 2 = Library
     var overlayRoute by remember { mutableStateOf<OverlayRoute>(OverlayRoute.None) }
@@ -166,6 +168,7 @@ private fun VideoDownloaderRoot(viewModel: MainViewModel) {
 
     CompositionLocalProvider(LocalAppStrings provides appStrings) {
         val strings = LocalAppStrings.current
+        Box(modifier = Modifier.fillMaxSize()) {
         when (val route = overlayRoute) {
         is OverlayRoute.WebBrowser -> {
             WebBrowserExtractorScreen(
@@ -179,14 +182,12 @@ private fun VideoDownloaderRoot(viewModel: MainViewModel) {
                 onPageTitleChanged = { viewModel.updateBrowserPageTitle(it) },
                 onDownloadStream = { stream, outType ->
                     ensureNotificationPermission()
-                    viewModel.enqueueDetectedStream(stream, outType)
-                    currentMainTab = 1
+                    viewModel.requestStreamQualityPicker(stream, outType)
                 },
                 onClose = {
                     overlayRoute = OverlayRoute.None
                 }
             )
-            return@CompositionLocalProvider
         }
 
         is OverlayRoute.Settings -> {
@@ -204,7 +205,6 @@ private fun VideoDownloaderRoot(viewModel: MainViewModel) {
                 onDeleteCustomIgnoreRule = viewModel::deleteCustomIgnoreRule,
                 onBack = { overlayRoute = OverlayRoute.None }
             )
-            return@CompositionLocalProvider
         }
 
         is OverlayRoute.Player -> {
@@ -213,11 +213,9 @@ private fun VideoDownloaderRoot(viewModel: MainViewModel) {
                 onShare = { viewModel.shareMedia(route.media) },
                 onBack = { overlayRoute = OverlayRoute.None }
             )
-            return@CompositionLocalProvider
         }
 
-        OverlayRoute.None -> Unit
-    }
+        OverlayRoute.None -> {
 
     BoxWithConstraints(
         modifier = Modifier
@@ -426,8 +424,7 @@ private fun VideoDownloaderRoot(viewModel: MainViewModel) {
                             },
                             onStartDirectDownload = {
                                 ensureNotificationPermission()
-                                viewModel.startDirectLinkDownload(urlInput, customTitleInput, selectedOutputType)
-                                currentMainTab = 1
+                                viewModel.requestDirectLinkQualityPicker(urlInput, customTitleInput, selectedOutputType)
                             }
                         )
 
@@ -461,5 +458,23 @@ private fun VideoDownloaderRoot(viewModel: MainViewModel) {
             }
         }
     }
+        } // end OverlayRoute.None
+        } // end when
+
+        QualityPickerDialog(
+            state = qualityPickerState,
+            onSelectOption = viewModel::selectQualityOption,
+            onConfirmOption = { option ->
+                viewModel.confirmQualityDownload(option)
+                if (overlayRoute is OverlayRoute.WebBrowser && settings.autoCloseBrowserOnDetect) {
+                    overlayRoute = OverlayRoute.None
+                }
+                if (overlayRoute == OverlayRoute.None || settings.autoCloseBrowserOnDetect) {
+                    currentMainTab = 1
+                }
+            },
+            onDismiss = viewModel::dismissQualityPicker
+        )
+        } // end Box
     }
 }

@@ -401,7 +401,6 @@ fun WebBrowserExtractorScreen(
                                     FilledTonalButton(
                                         onClick = {
                                             onDownloadStream(stream, MediaOutputType.VIDEO)
-                                            if (autoCloseOnDetect) onClose()
                                         },
                                         colors = ButtonDefaults.filledTonalButtonColors(
                                             containerColor = VioletPrimary,
@@ -417,7 +416,6 @@ fun WebBrowserExtractorScreen(
                                     FilledTonalButton(
                                         onClick = {
                                             onDownloadStream(stream, MediaOutputType.AUDIO)
-                                            if (autoCloseOnDetect) onClose()
                                         },
                                         colors = ButtonDefaults.filledTonalButtonColors(
                                             containerColor = MintSection.copy(alpha = 0.25f),

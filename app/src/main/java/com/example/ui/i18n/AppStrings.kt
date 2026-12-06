@@ -126,8 +126,31 @@ data class AppStrings(
     val statusPaused: String = "Paused",
     val statusFailed: String = "Failed",
     val statusDownloadingVideo: String = "Downloading video",
-    val statusDownloadingAudio: String = "Downloading audio"
-)
+    val statusDownloadingAudio: String = "Downloading audio",
+    val selectQuality: String = "Select quality",
+    val checkingQualities: String = "Checking available qualities…",
+    val qualityBest: String = "Best",
+    val qualityHigh: String = "High",
+    val qualityGood: String = "Good",
+    val qualityNormal: String = "Standard",
+    val qualityMedium: String = "Medium",
+    val qualityLow: String = "Low",
+    val qualityOriginal: String = "Original quality",
+    val downloadNow: String = "Download"
+) {
+    fun describeHeight(height: Int): String {
+        return when {
+            height >= 2160 -> "$qualityBest (4K / $height)"
+            height >= 1080 -> "$qualityBest ($height)"
+            height >= 720 -> "$qualityHigh ($height)"
+            height >= 480 -> "$qualityGood ($height)"
+            height >= 360 -> "$qualityNormal ($height)"
+            height >= 300 -> "$qualityMedium ($height)"
+            height > 0 -> "$qualityLow ($height)"
+            else -> qualityOriginal
+        }
+    }
+}
 
 val LocalAppStrings = staticCompositionLocalOf { AppStrings() }
 
@@ -232,7 +255,17 @@ object StringsProvider {
         statusPaused = "În pauză",
         statusFailed = "Eșuat",
         statusDownloadingVideo = "Se descarcă video",
-        statusDownloadingAudio = "Se descarcă audio"
+        statusDownloadingAudio = "Se descarcă audio",
+        selectQuality = "Alege calitatea",
+        checkingQualities = "Se verifică calitățile disponibile…",
+        qualityBest = "Cea mai bună",
+        qualityHigh = "Înaltă",
+        qualityGood = "Bună",
+        qualityNormal = "Obișnuită",
+        qualityMedium = "Medie",
+        qualityLow = "Joasă",
+        qualityOriginal = "Calitate originală",
+        downloadNow = "Descarcă"
     )
 
     private val russianStrings = AppStrings(
@@ -302,7 +335,17 @@ object StringsProvider {
         statusPaused = "Пауза",
         statusFailed = "Ошибка",
         statusDownloadingVideo = "Загрузка видео",
-        statusDownloadingAudio = "Загрузка аудио"
+        statusDownloadingAudio = "Загрузка аудио",
+        selectQuality = "Выберите качество",
+        checkingQualities = "Проверка доступного качества…",
+        qualityBest = "Наилучшее",
+        qualityHigh = "Высокое",
+        qualityGood = "Хорошее",
+        qualityNormal = "Обычное",
+        qualityMedium = "Среднее",
+        qualityLow = "Низкое",
+        qualityOriginal = "Оригинальное качество",
+        downloadNow = "Скачать"
     )
 
     private val ukrainianStrings = AppStrings(

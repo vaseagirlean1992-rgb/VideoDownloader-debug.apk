@@ -14,6 +14,8 @@ import com.example.data.settings.DownloaderSettings
 import com.example.download.DetectedStream
 import com.example.download.MediaStoreSaver
 import com.example.download.MediaStreamParser
+import com.example.download.StreamQualityOption
+import com.example.ui.components.QualityPickerUiState
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharingStarted
@@ -65,6 +67,9 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     private val _browserTitle = MutableStateFlow("")
     val browserTitle: StateFlow<String> = _browserTitle.asStateFlow()
 
+    private val _qualityPickerState = MutableStateFlow(QualityPickerUiState())
+    val qualityPickerState: StateFlow<QualityPickerUiState> = _qualityPickerState.asStateFlow()
+
     fun setUrlInput(value: String) {
         _urlInput.value = value
     }
@@ -97,7 +102,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         }
     }
 
-    fun startDirectLinkDownload(url: String, customTitle: String, outputType: MediaOutputType) {
+    fun requestDirectLinkQualityPicker(url: String, customTitle: String, outputType: MediaOutputType) {
         val normalized = normalizeUrl(url)
         if (normalized.isBlank()) return
         val format = MediaStreamParser.detectFormatFromUrl(normalized)
@@ -105,27 +110,78 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             val pathSeg = Uri.parse(normalized).lastPathSegment?.substringBefore('.')?.take(60)
             pathSeg?.takeIf { it.isNotBlank() } ?: "Media_${System.currentTimeMillis()}"
         }
-        engine.enqueueDownload(
+        val syntheticStream = DetectedStream(
+            url = normalized,
             title = title,
-            sourceUrl = normalized,
-            streamUrl = normalized,
             formatTag = if (outputType == MediaOutputType.AUDIO && format == "mp4") "m4a" else format,
-            outputType = outputType
+            isAudioOnly = outputType == MediaOutputType.AUDIO
         )
-        _customTitleInput.value = ""
+        requestStreamQualityPicker(syntheticStream, outputType)
     }
 
-    fun enqueueDetectedStream(stream: DetectedStream, outputType: MediaOutputType) {
-        val title = _customTitleInput.value.trim().ifBlank { stream.title }
-        engine.enqueueDownload(
-            title = title,
+    fun requestStreamQualityPicker(stream: DetectedStream, outputType: MediaOutputType) {
+        val resolvedTitle = _customTitleInput.value.trim().ifBlank { stream.title }
+        _qualityPickerState.value = QualityPickerUiState(
+            isVisible = true,
+            isLoading = true,
+            title = resolvedTitle,
             sourceUrl = stream.refererUrl ?: stream.url,
-            streamUrl = stream.url,
-            formatTag = stream.formatTag,
             outputType = outputType,
             refererUrl = stream.refererUrl,
             userAgent = stream.userAgent
         )
+        viewModelScope.launch(Dispatchers.IO) {
+            val probed = try {
+                engine.parser.probeAvailableQualities(
+                    streamUrl = stream.url,
+                    referer = stream.refererUrl,
+                    userAgent = stream.userAgent,
+                    preferAudio = outputType == MediaOutputType.AUDIO
+                )
+            } catch (_: Exception) {
+                emptyList()
+            }
+            val options = probed.ifEmpty {
+                listOf(
+                    StreamQualityOption(
+                        height = 0,
+                        titleLabel = if (outputType == MediaOutputType.AUDIO) "Audio" else "Original",
+                        bandwidthBps = 0L,
+                        targetUrl = stream.url,
+                        formatTag = stream.formatTag,
+                        isRecommended = true
+                    )
+                )
+            }
+            _qualityPickerState.value = _qualityPickerState.value.copy(
+                isLoading = false,
+                options = options,
+                selectedIndex = 0
+            )
+        }
+    }
+
+    fun selectQualityOption(index: Int) {
+        _qualityPickerState.value = _qualityPickerState.value.copy(selectedIndex = index)
+    }
+
+    fun confirmQualityDownload(option: StreamQualityOption) {
+        val state = _qualityPickerState.value
+        engine.enqueueDownload(
+            title = state.title,
+            sourceUrl = state.sourceUrl,
+            streamUrl = option.targetUrl,
+            formatTag = option.formatTag,
+            outputType = state.outputType,
+            refererUrl = state.refererUrl,
+            userAgent = state.userAgent
+        )
+        _customTitleInput.value = ""
+        _qualityPickerState.value = QualityPickerUiState()
+    }
+
+    fun dismissQualityPicker() {
+        _qualityPickerState.value = QualityPickerUiState()
     }
 
     fun clearDetectedStreams() {
