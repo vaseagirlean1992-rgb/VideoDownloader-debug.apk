@@ -41,6 +41,40 @@ class DownloadForegroundService : Service() {
         fun stopService(context: Context) {
             context.stopService(Intent(context, DownloadForegroundService::class.java))
         }
+
+        fun showCompletionNotification(context: Context, title: String, success: Boolean) {
+            val manager = context.getSystemService(NotificationManager::class.java) ?: return
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                if (manager.getNotificationChannel(CHANNEL_ID) == null) {
+                    val channel = NotificationChannel(
+                        CHANNEL_ID,
+                        "Media Downloads",
+                        NotificationManager.IMPORTANCE_LOW
+                    ).apply {
+                        description = "Active video and audio download progress"
+                    }
+                    manager.createNotificationChannel(channel)
+                }
+            }
+            val openIntent = PendingIntent.getActivity(
+                context,
+                1,
+                Intent(context, MainActivity::class.java).apply {
+                    flags = Intent.FLAG_ACTIVITY_SINGLE_TOP
+                },
+                PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT
+            )
+            val statusText = if (success) "100% ✓" else "Download failed"
+            val notif = NotificationCompat.Builder(context, CHANNEL_ID)
+                .setSmallIcon(if (success) android.R.drawable.stat_sys_download_done else android.R.drawable.stat_notify_error)
+                .setContentTitle(title)
+                .setContentText(statusText)
+                .setAutoCancel(true)
+                .setSilent(true)
+                .setContentIntent(openIntent)
+                .build()
+            manager.notify(NOTIFICATION_ID + 1, notif)
+        }
     }
 
     override fun onCreate() {

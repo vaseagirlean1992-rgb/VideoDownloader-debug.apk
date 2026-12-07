@@ -302,7 +302,11 @@ private fun DownloadTaskRow(
         val statusLabel = when (task.status) {
             DownloadStatus.QUEUED.name -> strings.statusQueued
             DownloadStatus.EXTRACTING.name -> strings.statusExtracting
-            DownloadStatus.MUXING.name -> if (isAudio) strings.statusMuxingAudio else strings.statusMuxingVideo
+            DownloadStatus.MUXING.name -> {
+                val base = if (isAudio) strings.statusMuxingAudio else strings.statusMuxingVideo
+                val muxPct = stats?.muxProgressPercent
+                if (muxPct != null) "$base ($muxPct%)" else base
+            }
             DownloadStatus.PAUSED.name -> "${strings.statusPaused} (${task.progressPercent}%)"
             DownloadStatus.FAILED.name -> strings.statusFailed
             else -> if (isAudio) {
@@ -334,7 +338,8 @@ private fun DownloadTaskRow(
             )
         }
 
-        if (task.status == DownloadStatus.DOWNLOADING.name && stats != null) {
+        val showLiveStats = (task.status == DownloadStatus.DOWNLOADING.name || task.status == DownloadStatus.MUXING.name) && stats != null
+        if (showLiveStats && stats != null) {
             val speedText = MediaStoreSaver.formatSpeed(stats.bytesPerSecond)
             val etaText = stats.etaSeconds?.let { MediaStoreSaver.formatRemainingDuration(it) }.orEmpty()
             val detailParts = buildList {
@@ -363,8 +368,13 @@ private fun DownloadTaskRow(
 
         Spacer(Modifier.height(8.dp))
 
+        val effectiveProgress = if (task.status == DownloadStatus.MUXING.name && stats?.muxProgressPercent != null) {
+            (95f + (stats.muxProgressPercent * 0.049f)) / 100f
+        } else {
+            (task.progressPercent.coerceIn(0, 100)) / 100f
+        }
         LinearProgressIndicator(
-            progress = { (task.progressPercent.coerceIn(0, 100)) / 100f },
+            progress = { effectiveProgress.coerceIn(0f, 1f) },
             modifier = Modifier
                 .fillMaxWidth()
                 .height(4.dp),

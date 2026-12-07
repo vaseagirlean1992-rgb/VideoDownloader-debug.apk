@@ -1,6 +1,10 @@
 package com.example.download
 
 import android.content.Context
+import android.media.AudioAttributes
+import android.media.AudioFormat
+import android.media.AudioManager
+import android.media.AudioTrack
 import android.media.RingtoneManager
 import android.os.Build
 import android.os.VibrationEffect
@@ -21,6 +25,7 @@ import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.async
 import kotlinx.coroutines.awaitAll
 import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
@@ -37,10 +42,14 @@ import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicInteger
 import java.util.concurrent.atomic.AtomicLong
+import kotlin.math.PI
+import kotlin.math.exp
+import kotlin.math.sin
 
 data class DownloadLiveStats(
     val bytesPerSecond: Long = 0L,
-    val etaSeconds: Long? = null
+    val etaSeconds: Long? = null,
+    val muxProgressPercent: Int? = null
 )
 
 class DownloadEngine(
@@ -236,8 +245,9 @@ class DownloadEngine(
                         errorMessage = e.message ?: "Download failed"
                     )
                 )
+                DownloadForegroundService.showCompletionNotification(context, latest.title, success = false)
             }
-            notifyCompletion(settings.soundNotificationEnabled, settings.vibrateNotificationEnabled)
+            notifyCompletion(settings.soundNotificationEnabled, settings.vibrateNotificationEnabled, isSuccess = false)
         }
     }
 
@@ -400,9 +410,10 @@ class DownloadEngine(
                     }
                 } else null
 
-                task = task.copy(status = DownloadStatus.MUXING.name, progressPercent = 97)
+                task = task.copy(status = DownloadStatus.MUXING.name, progressPercent = 95)
                 dao.updateTask(task)
-                DownloadForegroundService.updateProgress(context, task.title, 97, "Finalizing media file...")
+                val muxReporter = MuxProgressReporter(taskId, task.title, useAudioOnlyTrack)
+                muxReporter.start()
 
                 val (mergedFile, ext) = MediaMuxerHelper.mergeSegmentsToOutput(
                     segmentFiles = segmentFiles,
@@ -411,10 +422,20 @@ class DownloadEngine(
                     wantAudioOnly = useAudioOnlyTrack,
                     audioSegmentFiles = audioSegmentFiles,
                     audioInitSegmentFile = audInitFile,
-                    directAudioFile = directAudioFile
+                    directAudioFile = directAudioFile,
+                    onProgress = { f -> muxReporter.report(f * 0.78f) }
                 )
 
-                finishAndPersist(task, mergedFile, ext, useAudioOnlyTrack, settings.saveFolderName, settings.audioFolderName, settings)
+                finishAndPersist(
+                    task = task,
+                    finalFile = mergedFile,
+                    ext = ext,
+                    isAudio = useAudioOnlyTrack,
+                    videoFolder = settings.saveFolderName,
+                    audioFolder = settings.audioFolderName,
+                    settings = settings,
+                    onSaveProgress = { f -> muxReporter.report(0.78f + f * 0.22f) }
+                )
             }
 
             is ParsedPlaylist.HlsMedia -> {
@@ -557,9 +578,10 @@ class DownloadEngine(
                     }
                 } else null
 
-                task = task.copy(status = DownloadStatus.MUXING.name, progressPercent = 97)
+                task = task.copy(status = DownloadStatus.MUXING.name, progressPercent = 95)
                 dao.updateTask(task)
-                DownloadForegroundService.updateProgress(context, task.title, 97, "Finalizing media file...")
+                val muxReporter = MuxProgressReporter(taskId, task.title, wantAudio)
+                muxReporter.start()
 
                 val (mergedFile, ext) = MediaMuxerHelper.mergeSegmentsToOutput(
                     segmentFiles = segmentFiles,
@@ -568,10 +590,20 @@ class DownloadEngine(
                     wantAudioOnly = wantAudio,
                     audioSegmentFiles = audioSegmentFiles,
                     audioInitSegmentFile = audInitFile,
-                    directAudioFile = directAudioFile
+                    directAudioFile = directAudioFile,
+                    onProgress = { f -> muxReporter.report(f * 0.78f) }
                 )
 
-                finishAndPersist(task, mergedFile, ext, wantAudio, settings.saveFolderName, settings.audioFolderName, settings)
+                finishAndPersist(
+                    task = task,
+                    finalFile = mergedFile,
+                    ext = ext,
+                    isAudio = wantAudio,
+                    videoFolder = settings.saveFolderName,
+                    audioFolder = settings.audioFolderName,
+                    settings = settings,
+                    onSaveProgress = { f -> muxReporter.report(0.78f + f * 0.22f) }
+                )
             }
 
             is ParsedPlaylist.DirectMedia -> {
@@ -694,16 +726,26 @@ class DownloadEngine(
                 }
 
                 val isAlreadyAudio = parsed.isAudio || MediaStreamParser.isAudioFormat(ext)
+                var directMuxReporter: MuxProgressReporter? = null
                 val (finalFile, finalExt) = when {
                     wantAudio && !isAlreadyAudio -> {
-                        task = task.copy(status = DownloadStatus.MUXING.name, progressPercent = 97)
+                        task = task.copy(status = DownloadStatus.MUXING.name, progressPercent = 95)
                         dao.updateTask(task)
-                        MediaMuxerHelper.extractAudioFromVideoFile(tempFile, workDir)
+                        val reporter = MuxProgressReporter(taskId, task.title, isAudio = true).also {
+                            it.start()
+                            directMuxReporter = it
+                        }
+                        MediaMuxerHelper.extractAudioFromVideoFile(tempFile, workDir) { f ->
+                            reporter.report(f * 0.78f)
+                        }
                     }
                     !wantAudio && !isAlreadyAudio && !parsed.pairedAudioUrl.isNullOrBlank() -> {
                         task = task.copy(status = DownloadStatus.MUXING.name, progressPercent = 93)
                         dao.updateTask(task)
-                        DownloadForegroundService.updateProgress(context, task.title, 93, "Downloading & merging audio...")
+                        val reporter = MuxProgressReporter(taskId, task.title, isAudio = false).also {
+                            it.start()
+                            directMuxReporter = it
+                        }
                         val pairedAudioFile = resolveAndDownloadPairedAudio(
                             audioUrl = parsed.pairedAudioUrl,
                             workDir = workDir,
@@ -712,7 +754,9 @@ class DownloadEngine(
                             maxConnections = settings.maxConnections
                         )
                         if (pairedAudioFile != null) {
-                            MediaMuxerHelper.mergeDirectVideoAndAudio(tempFile, pairedAudioFile, workDir)
+                            MediaMuxerHelper.mergeDirectVideoAndAudio(tempFile, pairedAudioFile, workDir) { f ->
+                                reporter.report(f * 0.78f)
+                            }
                         } else {
                             tempFile to ext
                         }
@@ -720,7 +764,19 @@ class DownloadEngine(
                     else -> tempFile to ext
                 }
 
-                finishAndPersist(task, finalFile, finalExt, wantAudio, settings.saveFolderName, settings.audioFolderName, settings)
+                val saveProgressCallback: ((Float) -> Unit)? = directMuxReporter?.let { reporter ->
+                    { f: Float -> reporter.report(0.78f + f * 0.22f) }
+                }
+                finishAndPersist(
+                    task = task,
+                    finalFile = finalFile,
+                    ext = finalExt,
+                    isAudio = wantAudio,
+                    videoFolder = settings.saveFolderName,
+                    audioFolder = settings.audioFolderName,
+                    settings = settings,
+                    onSaveProgress = saveProgressCallback
+                )
             }
         }
     }
@@ -958,7 +1014,8 @@ class DownloadEngine(
         isAudio: Boolean,
         videoFolder: String,
         audioFolder: String,
-        settings: com.example.data.settings.DownloaderSettings
+        settings: com.example.data.settings.DownloaderSettings,
+        onSaveProgress: ((Float) -> Unit)? = null
     ) {
         if (!finalFile.exists() || finalFile.length() < 512L || !MediaMuxerHelper.hasPlayableMediaTrack(finalFile)) {
             val badLen = if (finalFile.exists()) finalFile.length() else 0L
@@ -967,6 +1024,11 @@ class DownloadEngine(
                 "Downloaded file is not playable (${MediaStoreSaver.formatFileSize(badLen)}). The stream may be DRM-protected or expired."
             )
         }
+        val effectiveSaveProgress: ((Float) -> Unit)? = onSaveProgress ?: if (finalFile.length() >= 8L * 1024L * 1024L) {
+            val reporter = MuxProgressReporter(task.id, task.title, isAudio).apply { start() }
+            val progressCb: (Float) -> Unit = { f -> reporter.report(f) }
+            progressCb
+        } else null
         val durationMs = MediaMuxerHelper.readDurationMs(finalFile)
         val saved = MediaStoreSaver.saveToDeviceMediaLibrary(
             context = context,
@@ -974,8 +1036,10 @@ class DownloadEngine(
             title = task.title,
             extension = ext,
             isAudio = isAudio,
-            folderName = if (isAudio) audioFolder else videoFolder
+            folderName = if (isAudio) audioFolder else videoFolder,
+            onProgress = effectiveSaveProgress
         )
+        clearLiveStats(task.id)
         cleanupWorkDir(task.id)
         dao.updateTask(
             task.copy(
@@ -992,15 +1056,33 @@ class DownloadEngine(
                 errorMessage = null
             )
         )
-        notifyCompletion(settings.soundNotificationEnabled, settings.vibrateNotificationEnabled)
+        DownloadForegroundService.showCompletionNotification(context, saved.displayName, success = true)
+        notifyCompletion(settings.soundNotificationEnabled, settings.vibrateNotificationEnabled, isSuccess = true)
     }
 
-    private fun notifyCompletion(sound: Boolean, vibrate: Boolean) {
+    private fun notifyCompletion(sound: Boolean, vibrate: Boolean, isSuccess: Boolean = true) {
         if (sound) {
-            try {
-                val uri = RingtoneManager.getDefaultUri(RingtoneManager.TYPE_NOTIFICATION)
-                RingtoneManager.getRingtone(context, uri)?.play()
-            } catch (_: Exception) {
+            val audioManager = context.getSystemService(Context.AUDIO_SERVICE) as? AudioManager
+            val ringerMode = audioManager?.ringerMode ?: AudioManager.RINGER_MODE_NORMAL
+            if (ringerMode == AudioManager.RINGER_MODE_NORMAL) {
+                if (isSuccess) {
+                    scope.launch(Dispatchers.IO) {
+                        val played = playCompletionMelody()
+                        if (!played) {
+                            try {
+                                val uri = RingtoneManager.getDefaultUri(RingtoneManager.TYPE_NOTIFICATION)
+                                RingtoneManager.getRingtone(context, uri)?.play()
+                            } catch (_: Exception) {
+                            }
+                        }
+                    }
+                } else {
+                    try {
+                        val uri = RingtoneManager.getDefaultUri(RingtoneManager.TYPE_NOTIFICATION)
+                        RingtoneManager.getRingtone(context, uri)?.play()
+                    } catch (_: Exception) {
+                    }
+                }
             }
         }
         if (vibrate) {
@@ -1019,6 +1101,110 @@ class DownloadEngine(
                     }
                 }
             } catch (_: Exception) {
+            }
+        }
+    }
+
+    private suspend fun playCompletionMelody(): Boolean {
+        return try {
+            val sampleRate = 44100
+            val totalDurationSec = 1.15
+            val totalSamples = (sampleRate * totalDurationSec).toInt()
+            val pcm = ShortArray(totalSamples)
+
+            // Pleasant 4-note ascending chime: C5 -> E5 -> G5 -> C6
+            val notes = listOf(
+                Triple(523.25, 0.00, 0.24),
+                Triple(659.25, 0.13, 0.26),
+                Triple(783.99, 0.26, 0.28),
+                Triple(1046.50, 0.39, 0.72)
+            )
+            for ((freq, startSec, durSec) in notes) {
+                val startIdx = (startSec * sampleRate).toInt()
+                val noteLen = (durSec * sampleRate).toInt()
+                val endIdx = minOf(totalSamples, startIdx + noteLen)
+                val attackSamples = (0.008 * sampleRate).toInt().coerceAtLeast(1)
+                for (i in startIdx until endIdx) {
+                    val localIdx = i - startIdx
+                    val t = localIdx.toDouble() / sampleRate
+                    val attack = if (localIdx < attackSamples) localIdx.toDouble() / attackSamples else 1.0
+                    val decay = exp(-4.8 * (t / durSec))
+                    val fundamental = sin(2.0 * PI * freq * t)
+                    val overtone = 0.28 * sin(2.0 * PI * (freq * 2.0) * t)
+                    val sampleVal = (fundamental + overtone) * attack * decay * 0.35
+                    val mixed = pcm[i] + (sampleVal * Short.MAX_VALUE).toInt()
+                    pcm[i] = mixed.coerceIn(Short.MIN_VALUE.toInt(), Short.MAX_VALUE.toInt()).toShort()
+                }
+            }
+
+            val track = AudioTrack.Builder()
+                .setAudioAttributes(
+                    AudioAttributes.Builder()
+                        .setUsage(AudioAttributes.USAGE_NOTIFICATION)
+                        .setContentType(AudioAttributes.CONTENT_TYPE_SONIFICATION)
+                        .build()
+                )
+                .setAudioFormat(
+                    AudioFormat.Builder()
+                        .setEncoding(AudioFormat.ENCODING_PCM_16BIT)
+                        .setSampleRate(sampleRate)
+                        .setChannelMask(AudioFormat.CHANNEL_OUT_MONO)
+                        .build()
+                )
+                .setBufferSizeInBytes(pcm.size * 2)
+                .setTransferMode(AudioTrack.MODE_STATIC)
+                .build()
+
+            try {
+                track.write(pcm, 0, pcm.size)
+                track.play()
+                delay(1250L)
+                true
+            } finally {
+                runCatching { track.stop() }
+                runCatching { track.release() }
+            }
+        } catch (_: Throwable) {
+            false
+        }
+    }
+
+    private inner class MuxProgressReporter(
+        private val taskId: Long,
+        private val title: String,
+        private val isAudio: Boolean
+    ) {
+        private val tracker = ProgressEtaTracker(initialBytes = 0L, initialUnits = 0L, totalUnits = 10_000L)
+        private val lastUiUpdateMs = AtomicLong(0L)
+
+        fun start() {
+            updateLiveStats(taskId, DownloadLiveStats(bytesPerSecond = 0L, etaSeconds = null, muxProgressPercent = 0))
+            val stageLabel = if (isAudio) "Audio" else "MP4"
+            DownloadForegroundService.updateProgress(context, title, 95, "$stageLabel 0%")
+        }
+
+        fun report(overallFraction: Float) {
+            val clamped = overallFraction.coerceIn(0f, 1f)
+            val units = (clamped * 10_000f).toLong().coerceIn(0L, 10_000L)
+            val now = System.currentTimeMillis()
+            val prev = lastUiUpdateMs.get()
+            if ((now - prev >= 350L && lastUiUpdateMs.compareAndSet(prev, now)) || units >= 10_000L) {
+                val muxPct = (clamped * 100f).toInt().coerceIn(0, 100)
+                val barPct = (95 + (clamped * 4f).toInt()).coerceIn(95, 99)
+                val stats = tracker.sample(units, units, now)
+                val muxStats = DownloadLiveStats(
+                    bytesPerSecond = 0L,
+                    etaSeconds = stats.etaSeconds,
+                    muxProgressPercent = muxPct
+                )
+                updateLiveStats(taskId, muxStats)
+                val etaText = stats.etaSeconds?.let { MediaStoreSaver.formatRemainingDuration(it) }.orEmpty()
+                val stageLabel = if (isAudio) "Audio" else "MP4"
+                val notifDetail = buildString {
+                    append("$stageLabel $muxPct%")
+                    if (etaText.isNotEmpty()) append(" • $etaText")
+                }
+                DownloadForegroundService.updateProgress(context, title, barPct, notifDetail)
             }
         }
     }

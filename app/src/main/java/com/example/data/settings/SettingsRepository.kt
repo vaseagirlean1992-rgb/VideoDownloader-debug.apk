@@ -19,7 +19,7 @@ data class DownloaderSettings(
     val audioFolderName: String = "Music",
     val autoCloseBrowserOnDetect: Boolean = true,
     val maxConnections: Int = 8,
-    val soundNotificationEnabled: Boolean = false,
+    val soundNotificationEnabled: Boolean = true,
     val vibrateNotificationEnabled: Boolean = true,
     val customTreeUri: String? = null
 )
@@ -44,7 +44,7 @@ class SettingsRepository(private val context: Context) {
             audioFolderName = prefs[Keys.AUDIO_FOLDER] ?: "Music",
             autoCloseBrowserOnDetect = prefs[Keys.AUTO_CLOSE_BROWSER] ?: true,
             maxConnections = (prefs[Keys.MAX_CONNECTIONS] ?: 8).coerceIn(1, 16),
-            soundNotificationEnabled = prefs[Keys.SOUND_NOTIFY] ?: false,
+            soundNotificationEnabled = prefs[Keys.SOUND_NOTIFY] ?: true,
             vibrateNotificationEnabled = prefs[Keys.VIBRATE_NOTIFY] ?: true,
             customTreeUri = prefs[Keys.CUSTOM_TREE_URI]
         )

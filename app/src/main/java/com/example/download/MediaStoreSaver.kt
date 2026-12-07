@@ -106,7 +106,8 @@ object MediaStoreSaver {
         title: String,
         extension: String,
         isAudio: Boolean,
-        folderName: String
+        folderName: String,
+        onProgress: ((Float) -> Unit)? = null
     ): SavedMediaResult {
         val cleanBase = sanitizeFileName(title).removeSuffix(".$extension")
         val fileName = "$cleanBase.$extension"
@@ -120,7 +121,7 @@ object MediaStoreSaver {
             else -> if (isAudio) "audio/mpeg" else "video/mp4"
         }
 
-        val sourceSize = sourceFile.length()
+        val sourceSize = sourceFile.length().coerceAtLeast(1L)
         var insertedUri: Uri? = null
         var mediaStoreWriteSucceeded = false
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
@@ -149,12 +150,22 @@ object MediaStoreSaver {
                 insertedUri = resolver.insert(collection, values)
                 if (insertedUri != null) {
                     val buf = ByteArray(256 * 1024)
+                    var copied = 0L
+                    var lastReportMs = 0L
                     resolver.openOutputStream(insertedUri)?.use { out ->
                         sourceFile.inputStream().use { input ->
                             while (true) {
                                 val read = input.read(buf)
                                 if (read <= 0) break
                                 out.write(buf, 0, read)
+                                copied += read
+                                if (onProgress != null) {
+                                    val now = System.currentTimeMillis()
+                                    if (now - lastReportMs >= 300L) {
+                                        lastReportMs = now
+                                        onProgress((copied.toFloat() / sourceSize).coerceIn(0f, 1f))
+                                    }
+                                }
                             }
                         }
                         out.flush()
@@ -162,6 +173,7 @@ object MediaStoreSaver {
                     values.clear()
                     values.put(MediaStore.MediaColumns.IS_PENDING, 0)
                     resolver.update(insertedUri, values, null, null)
+                    onProgress?.invoke(1f)
                     mediaStoreWriteSucceeded = true
                 }
             } catch (_: Exception) {
@@ -175,7 +187,7 @@ object MediaStoreSaver {
                 displayName = fileName,
                 localFilePath = null,
                 mediaStoreUri = insertedUri.toString(),
-                sizeBytes = sourceSize
+                sizeBytes = sourceFile.length()
             )
         }
 
@@ -186,15 +198,26 @@ object MediaStoreSaver {
         ).apply { mkdirs() }
         val appCopy = File(appMediaRoot, fileName)
         val copyBuf = ByteArray(256 * 1024)
+        var copiedFallback = 0L
+        var lastFallbackMs = 0L
         sourceFile.inputStream().use { input ->
             appCopy.outputStream().use { out ->
                 while (true) {
                     val read = input.read(copyBuf)
                     if (read <= 0) break
                     out.write(copyBuf, 0, read)
+                    copiedFallback += read
+                    if (onProgress != null) {
+                        val now = System.currentTimeMillis()
+                        if (now - lastFallbackMs >= 300L) {
+                            lastFallbackMs = now
+                            onProgress((copiedFallback.toFloat() / sourceSize).coerceIn(0f, 1f))
+                        }
+                    }
                 }
             }
         }
+        onProgress?.invoke(1f)
 
         return SavedMediaResult(
             displayName = fileName,
