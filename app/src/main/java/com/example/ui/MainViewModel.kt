@@ -129,15 +129,29 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     private fun findPairedAudioUrl(stream: DetectedStream): String? {
         if (!stream.pairedAudioUrl.isNullOrBlank()) return stream.pairedAudioUrl
         if (stream.isAudioOnly || stream.audioBitrateKbps > 0) return null
-        val samePageAudio = _detectedStreams.value.filter {
+        val exactPageAudio = _detectedStreams.value.filter {
             it.isAudioOnly && it.refererUrl == stream.refererUrl && it.url != stream.url
         }
-        if (samePageAudio.isEmpty()) return null
-        // Prefer MP4/AAC/MP3 audio tracks so MediaMuxer can mux cleanly into MP4
-        val muxerFriendly = samePageAudio.filter {
-            it.formatTag.lowercase() in setOf("m4a", "aac", "mp4", "mp3")
+        val candidatesPool = if (exactPageAudio.isNotEmpty()) {
+            exactPageAudio
+        } else {
+            val host = stream.refererUrl?.let { runCatching { Uri.parse(it).host }.getOrNull() }
+            if (!host.isNullOrBlank()) {
+                _detectedStreams.value.filter { candidate ->
+                    candidate.isAudioOnly &&
+                        candidate.url != stream.url &&
+                        candidate.refererUrl?.let { r -> runCatching { Uri.parse(r).host }.getOrNull() } == host
+                }
+            } else {
+                emptyList()
+            }
         }
-        val candidates = muxerFriendly.ifEmpty { samePageAudio }
+        if (candidatesPool.isEmpty()) return null
+        // Prefer MP4/AAC/MP3/M3U8 audio tracks so MediaMuxer can mux cleanly into MP4
+        val muxerFriendly = candidatesPool.filter {
+            it.formatTag.lowercase() in setOf("m4a", "aac", "mp4", "mp3", "m3u8")
+        }
+        val candidates = muxerFriendly.ifEmpty { candidatesPool }
         return candidates.maxByOrNull { it.audioBitrateKbps.toLong().coerceAtLeast(it.bandwidthBps) }?.url
     }
 
@@ -230,11 +244,31 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
 
     fun confirmQualityDownload(option: StreamQualityOption) {
         val state = _qualityPickerState.value
+        val fallbackPairedAudio = if (state.outputType == MediaOutputType.VIDEO &&
+            option.pairedAudioUrl.isNullOrBlank() &&
+            option.audioBitrateKbps == 0
+        ) {
+            val cleanOptUrl = MediaStreamParser.stripInternalFragments(option.targetUrl)
+            val matchedStream = _detectedStreams.value.firstOrNull {
+                !it.isAudioOnly && MediaStreamParser.stripInternalFragments(it.url) == cleanOptUrl
+            } ?: DetectedStream(
+                url = option.targetUrl,
+                title = state.title,
+                formatTag = option.formatTag,
+                height = option.height,
+                audioBitrateKbps = option.audioBitrateKbps,
+                isAudioOnly = false,
+                refererUrl = state.refererUrl,
+                userAgent = state.userAgent
+            )
+            findPairedAudioUrl(matchedStream)
+        } else null
+        val effectivePairedAudio = option.pairedAudioUrl ?: fallbackPairedAudio
         val targetStreamUrl = when {
-            state.outputType == MediaOutputType.AUDIO && !option.pairedAudioUrl.isNullOrBlank() ->
-                option.pairedAudioUrl
-            state.outputType == MediaOutputType.VIDEO && !option.pairedAudioUrl.isNullOrBlank() ->
-                MediaStreamParser.appendPairedAudioFragment(option.targetUrl, option.pairedAudioUrl)
+            state.outputType == MediaOutputType.AUDIO && !effectivePairedAudio.isNullOrBlank() ->
+                effectivePairedAudio
+            state.outputType == MediaOutputType.VIDEO && !effectivePairedAudio.isNullOrBlank() ->
+                MediaStreamParser.appendPairedAudioFragment(option.targetUrl, effectivePairedAudio)
             else -> option.targetUrl
         }
         engine.enqueueDownload(
@@ -439,7 +473,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
 
         val mapped = variantMetadataMap[resourceUrl]
         val inferredH = mapped?.height ?: if (isAudio) 0 else MediaStreamParser.inferHeightFromUrl(resourceUrl)
-        val inferredAudioKbps = mapped?.audioBitrateKbps ?: MediaStreamParser.inferAudioBitrateFromUrl(resourceUrl)
+        val inferredAudioKbps = mapped?.audioBitrateKbps ?: if (isAudio) MediaStreamParser.inferAudioBitrateFromUrl(resourceUrl) else 0
         val initialLabel = when {
             mapped != null -> mapped.titleLabel
             isAudio && inferredAudioKbps > 0 -> "$inferredAudioKbps kbps"
