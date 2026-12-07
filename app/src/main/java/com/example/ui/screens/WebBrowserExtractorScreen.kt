@@ -1,9 +1,12 @@
 package com.example.ui.screens
 
 import android.annotation.SuppressLint
+import android.content.Intent
 import android.graphics.Bitmap
 import android.net.Uri
 import android.net.http.SslError
+import android.os.Message
+import android.view.ViewGroup
 import android.webkit.CookieManager
 import android.webkit.ConsoleMessage
 import android.webkit.JavascriptInterface
@@ -26,6 +29,8 @@ import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.ExperimentalLayoutApi
+import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.WindowInsets
@@ -93,6 +98,8 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.compose.ui.viewinterop.AndroidView
+import androidx.webkit.WebSettingsCompat
+import androidx.webkit.WebViewFeature
 import com.example.data.local.MediaOutputType
 import com.example.download.DetectedStream
 import com.example.download.MediaStoreSaver
@@ -112,6 +119,7 @@ import com.example.ui.theme.VioletHeaderStart
 import com.example.ui.theme.VioletPrimary
 import kotlinx.coroutines.delay
 
+@OptIn(ExperimentalLayoutApi::class)
 @SuppressLint("SetJavaScriptEnabled", "JavascriptInterface")
 @Composable
 fun WebBrowserExtractorScreen(
@@ -151,13 +159,9 @@ fun WebBrowserExtractorScreen(
                 if (typeof window.Notification === 'undefined') {
                     var N = function() {};
                     N.permission = 'denied';
+                    N.maxActions = 0;
                     N.requestPermission = function() { return Promise.resolve('denied'); };
                     window.Notification = N;
-                }
-            } catch(e) {}
-            try {
-                if (typeof window.chrome === 'undefined') {
-                    window.chrome = { runtime: {} };
                 }
             } catch(e) {}
             try {
@@ -263,7 +267,7 @@ fun WebBrowserExtractorScreen(
             }
             function scanJsonText(txt) {
                 try {
-                    if (!txt || txt.length > 900000 || txt.indexOf('http') === -1) return;
+                    if (!txt || txt.length > 350000 || txt.indexOf('http') === -1) return;
                     if (txt.indexOf('"streamingData"') !== -1) {
                         try { scanYoutubePlayerData(JSON.parse(txt)); } catch(e) {}
                     }
@@ -301,25 +305,6 @@ fun WebBrowserExtractorScreen(
             if (!window.__vdSnifferInstalled) {
                 window.__vdSnifferInstalled = true;
                 try {
-                    var desc = Object.getOwnPropertyDescriptor(HTMLMediaElement.prototype, 'src');
-                    if (desc && desc.set) {
-                        Object.defineProperty(HTMLMediaElement.prototype, 'src', {
-                            configurable: true,
-                            enumerable: desc.enumerable,
-                            get: function() {
-                                return desc.get ? desc.get.call(this) : (this.getAttribute('src') || '');
-                            },
-                            set: function(val) {
-                                try {
-                                    var isAud = (this.tagName === 'AUDIO');
-                                    if (val) report(val, isAud);
-                                } catch(e) {}
-                                return desc.set.call(this, val);
-                            }
-                        });
-                    }
-                } catch(e) {}
-                try {
                     var origPlay = HTMLMediaElement.prototype.play;
                     HTMLMediaElement.prototype.play = function() {
                         try {
@@ -342,7 +327,7 @@ fun WebBrowserExtractorScreen(
                 if (window.fetch) {
                     var origFetch = window.fetch;
                     window.fetch = function() {
-                        var p = origFetch.apply(window, arguments);
+                        var p = origFetch.apply(this || window, arguments);
                         try {
                             p.then(function(resp) {
                                 try {
@@ -353,11 +338,15 @@ fun WebBrowserExtractorScreen(
                                     if (ct.indexOf('audio/') === 0 || ct.indexOf('video/') === 0 || ct.indexOf('mpegurl') !== -1 || ct.indexOf('dash+xml') !== -1) {
                                         report(rUrl, ct.indexOf('audio/') === 0);
                                     } else if (ct.indexOf('json') !== -1 && resp.ok && resp.type !== 'opaque' && !resp.bodyUsed &&
+                                        typeof resp.clone === 'function' &&
                                         rl.indexOf('/_next/') === -1 && rl.indexOf('yastatic') === -1 &&
                                         rl.indexOf('metrika') === -1 && rl.indexOf('mc.yandex') === -1 &&
                                         rl.indexOf('passport') === -1 && rl.indexOf('sso.') === -1 &&
-                                        rl.indexOf('sentry') === -1 && rl.indexOf('manifest') === -1) {
-                                        resp.clone().text().then(scanJsonText).catch(function(){});
+                                        rl.indexOf('clck') === -1 && rl.indexOf('sentry') === -1 && rl.indexOf('manifest') === -1) {
+                                        var cl = parseInt((resp.headers && resp.headers.get && resp.headers.get('content-length')) || '0', 10);
+                                        if (!(cl > 350000)) {
+                                            resp.clone().text().then(scanJsonText).catch(function(){});
+                                        }
                                     }
                                 } catch(e) {}
                             }).catch(function(){});
@@ -377,23 +366,25 @@ fun WebBrowserExtractorScreen(
                             try {
                                 var ct = (this.getResponseHeader('content-type') || '').toLowerCase();
                                 var rUrl = this.responseURL || this.__vdUrl || '';
+                                var rl = rUrl.toLowerCase();
                                 if (ct.indexOf('audio/') === 0 || ct.indexOf('video/') === 0 || ct.indexOf('mpegurl') !== -1 || ct.indexOf('dash+xml') !== -1) {
                                     report(rUrl, ct.indexOf('audio/') === 0);
-                                } else if (ct.indexOf('json') !== -1 || rUrl.indexOf('ok.ru') !== -1 || rUrl.indexOf('vk.') !== -1 || rUrl.indexOf('yandex') !== -1 || rUrl.indexOf('soundcloud') !== -1) {
+                                } else if (ct.indexOf('json') !== -1 || ct.indexOf('mpegurl') !== -1 || ct.indexOf('dash+xml') !== -1 ||
+                                    ((ct === '' || ct.indexOf('text') !== -1) && (rl.indexOf('ok.ru') !== -1 || rl.indexOf('vk.') !== -1 || rl.indexOf('soundcloud') !== -1))) {
                                     var txt = '';
                                     if (this.responseType === 'json') {
                                         if (this.response) txt = JSON.stringify(this.response);
                                     } else if (!this.responseType || this.responseType === 'text') {
                                         txt = this.responseText || '';
                                     }
-                                    if (txt) scanJsonText(txt);
+                                    if (txt && txt.length <= 350000) scanJsonText(txt);
                                 }
                             } catch(e) {}
                         });
                         return origSend.apply(this, arguments);
                     };
                 } catch(e) {}
-                setInterval(scanDomAndPerf, 1500);
+                setInterval(scanDomAndPerf, 2000);
             }
             scanDomAndPerf();
         })();
@@ -402,6 +393,12 @@ fun WebBrowserExtractorScreen(
 
     val webView = remember {
         WebView(context).apply {
+            layoutParams = ViewGroup.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.MATCH_PARENT
+            )
+            isFocusable = true
+            isFocusableInTouchMode = true
             CookieManager.getInstance().setAcceptCookie(true)
             CookieManager.getInstance().setAcceptThirdPartyCookies(this, true)
             val realSystemUa = settings.userAgentString
@@ -416,14 +413,24 @@ fun WebBrowserExtractorScreen(
                     cacheMode = WebSettings.LOAD_DEFAULT
                 }
             }
+            if (WebViewFeature.isFeatureSupported(WebViewFeature.REQUESTED_WITH_HEADER_ALLOW_LIST)) {
+                runCatching {
+                    WebSettingsCompat.setRequestedWithHeaderOriginAllowList(settings, emptySet())
+                }
+            }
+            if (WebViewFeature.isFeatureSupported(WebViewFeature.ALGORITHMIC_DARKENING)) {
+                runCatching {
+                    WebSettingsCompat.setAlgorithmicDarkeningAllowed(settings, false)
+                }
+            }
             settings.apply {
                 javaScriptEnabled = true
                 domStorageEnabled = true
                 databaseEnabled = true
                 allowContentAccess = true
                 allowFileAccess = true
-                javaScriptCanOpenWindowsAutomatically = false
-                setSupportMultipleWindows(false)
+                javaScriptCanOpenWindowsAutomatically = true
+                setSupportMultipleWindows(true)
                 mediaPlaybackRequiresUserGesture = false
                 mixedContentMode = WebSettings.MIXED_CONTENT_ALWAYS_ALLOW
                 cacheMode = WebSettings.LOAD_DEFAULT
@@ -473,7 +480,7 @@ fun WebBrowserExtractorScreen(
     }
     val desktopBrowserUa = remember(mobileBrowserUa) {
         val chromeVer = Regex("""Chrome/([0-9.]+)""").find(mobileBrowserUa)?.groupValues?.getOrNull(1) ?: "131.0.0.0"
-        "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/$chromeVer Safari/537.36"
+        "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/$chromeVer Safari/537.36"
     }
 
     val visibleUiCheckJs = remember {
@@ -485,10 +492,29 @@ fun WebBrowserExtractorScreen(
             var vh = window.innerHeight || document.documentElement.clientHeight || 640;
             function isVis(el) {
                 if (!el || el.nodeType !== 1) return false;
-                var st = window.getComputedStyle(el);
-                if (!st || st.display === 'none' || st.visibility === 'hidden' || parseFloat(st.opacity) <= 0.05) return false;
                 var r = el.getBoundingClientRect();
-                return r.width > 1 && r.height > 1 && r.bottom > 0 && r.top < vh && r.right > 0 && r.left < vw;
+                if (!(r.width > 1 && r.height > 1 && r.bottom > 0 && r.top < vh && r.right > 0 && r.left < vw)) return false;
+                var cur = el;
+                while (cur && cur.nodeType === 1) {
+                    var st = window.getComputedStyle(cur);
+                    if (!st || st.display === 'none' || st.visibility === 'hidden' || parseFloat(st.opacity) <= 0.05) return false;
+                    if (cur !== b && cur.tagName !== 'HTML' && st.overflow === 'hidden') {
+                        var cr = cur.getBoundingClientRect();
+                        if (cr.width <= 1 || cr.height <= 1) return false;
+                    }
+                    cur = cur.parentElement;
+                }
+                return true;
+            }
+            function isUnoccluded(el) {
+                try {
+                    var r = el.getBoundingClientRect();
+                    var cx = Math.min(vw - 2, Math.max(1, r.left + r.width / 2));
+                    var cy = Math.min(vh - 2, Math.max(1, r.top + r.height / 2));
+                    var hit = document.elementFromPoint(cx, cy);
+                    if (!hit) return true;
+                    return hit === el || el.contains(hit) || hit.contains(el);
+                } catch(e) { return true; }
             }
             var textChars = 0;
             try {
@@ -501,7 +527,7 @@ fun WebBrowserExtractorScreen(
                     if (!p) continue;
                     var tag = p.tagName;
                     if (tag === 'SCRIPT' || tag === 'STYLE' || tag === 'NOSCRIPT' || tag === 'TEMPLATE') continue;
-                    if (isVis(p)) {
+                    if (isVis(p) && isUnoccluded(p)) {
                         textChars += txt.length;
                         if (textChars >= 12) break;
                     }
@@ -509,11 +535,11 @@ fun WebBrowserExtractorScreen(
             } catch(e) {}
             var uiCount = 0;
             try {
-                var els = b.querySelectorAll('a,button,input,img,video,canvas,h1,h2,h3');
+                var els = b.querySelectorAll('a,button,input,img,video,h1,h2,h3');
                 for (var i = 0; i < els.length; i++) {
                     var el = els[i];
                     var r = el.getBoundingClientRect();
-                    if (r.width >= 16 && r.height >= 16 && isVis(el)) {
+                    if (r.width >= 16 && r.height >= 16 && (r.width < vw * 0.96 || r.height < vh * 0.96) && isVis(el) && isUnoccluded(el)) {
                         uiCount++;
                         if (uiCount >= 2) break;
                     }
@@ -522,6 +548,19 @@ fun WebBrowserExtractorScreen(
             return (textChars >= 12 || uiCount >= 2) ? 1 : 0;
         })()
         """.trimIndent()
+    }
+
+    fun openInExternalBrowser(url: String) {
+        val target = url.ifBlank { initialUrl }
+        val launched = runCatching {
+            val intent = Intent(Intent.ACTION_VIEW, Uri.parse(target)).apply {
+                addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+            }
+            context.startActivity(intent)
+        }.isSuccess
+        if (!launched) {
+            android.widget.Toast.makeText(context, target, android.widget.Toast.LENGTH_SHORT).show()
+        }
     }
 
     fun evaluateVisibleContent() {
@@ -554,6 +593,7 @@ fun WebBrowserExtractorScreen(
         lastJsError = null
         webView.clearCache(true)
         runCatching { WebStorage.getInstance().deleteAllData() }
+        runCatching { CookieManager.getInstance().flush() }
         webView.evaluateJavascript(
             "(function(){try{if(navigator.serviceWorker){navigator.serviceWorker.getRegistrations().then(function(rs){rs.forEach(function(r){r.unregister();});});}if(window.caches){caches.keys().then(function(ks){ks.forEach(function(k){caches.delete(k);});});}}catch(e){}})()"
         ) {
@@ -570,11 +610,11 @@ fun WebBrowserExtractorScreen(
 
     LaunchedEffect(pageScopeKey, pageErrorMessage) {
         if (pageErrorMessage == null) {
-            delay(5500L)
+            delay(4000L)
             if (pageErrorMessage == null) {
                 evaluateVisibleContent()
             }
-            delay(3500L)
+            delay(4000L)
             if (pageErrorMessage == null) {
                 evaluateVisibleContent()
             }
@@ -601,6 +641,7 @@ fun WebBrowserExtractorScreen(
     DisposableEffect(Unit) {
         onDispose {
             isWebViewDisposed = true
+            runCatching { (webView.parent as? ViewGroup)?.removeView(webView) }
             webView.stopLoading()
             webView.destroy()
         }
@@ -751,6 +792,50 @@ fun WebBrowserExtractorScreen(
                             override fun getDefaultVideoPoster(): Bitmap? {
                                 return Bitmap.createBitmap(1, 1, Bitmap.Config.ARGB_8888)
                             }
+
+                            override fun onCreateWindow(
+                                view: WebView?,
+                                isDialog: Boolean,
+                                isUserGesture: Boolean,
+                                resultMsg: Message?
+                            ): Boolean {
+                                val transport = resultMsg?.obj as? WebView.WebViewTransport ?: return false
+                                val mainView = view ?: webView
+                                val tempChild = WebView(context).apply {
+                                    webViewClient = object : WebViewClient() {
+                                        private fun forwardUrl(target: String?) {
+                                            if (!target.isNullOrBlank() &&
+                                                (target.startsWith("http://") || target.startsWith("https://"))
+                                            ) {
+                                                mainView.post { mainView.loadUrl(target) }
+                                            }
+                                            post {
+                                                stopLoading()
+                                                destroy()
+                                            }
+                                        }
+
+                                        override fun shouldOverrideUrlLoading(
+                                            childView: WebView?,
+                                            request: WebResourceRequest?
+                                        ): Boolean {
+                                            forwardUrl(request?.url?.toString())
+                                            return true
+                                        }
+
+                                        override fun onPageStarted(
+                                            childView: WebView?,
+                                            url: String?,
+                                            favicon: Bitmap?
+                                        ) {
+                                            forwardUrl(url)
+                                        }
+                                    }
+                                }
+                                transport.webView = tempChild
+                                resultMsg.sendToTarget()
+                                return true
+                            }
                         }
                         webViewClient = object : WebViewClient() {
                             override fun shouldOverrideUrlLoading(
@@ -771,7 +856,7 @@ fun WebBrowserExtractorScreen(
                                     if (!fallback.isNullOrBlank()) {
                                         val decoded = Uri.decode(fallback)
                                         if (decoded.startsWith("http://") || decoded.startsWith("https://")) {
-                                            view?.loadUrl(decoded)
+                                            view?.post { view.loadUrl(decoded) }
                                         }
                                     }
                                 }
@@ -823,6 +908,7 @@ fun WebBrowserExtractorScreen(
 
                             override fun onPageFinished(view: WebView?, url: String?) {
                                 super.onPageFinished(view, url)
+                                runCatching { CookieManager.getInstance().flush() }
                                 view?.evaluateJavascript(compatShimJs, null)
                                 view?.evaluateJavascript(snifferJs, null)
                             }
@@ -915,9 +1001,10 @@ fun WebBrowserExtractorScreen(
                             )
                         }
                         Spacer(Modifier.height(8.dp))
-                        Row(
+                        FlowRow(
                             modifier = Modifier.fillMaxWidth(),
-                            horizontalArrangement = Arrangement.spacedBy(8.dp)
+                            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                            verticalArrangement = Arrangement.spacedBy(6.dp)
                         ) {
                             if (!isDesktopMode) {
                                 FilledTonalButton(
@@ -932,6 +1019,12 @@ fun WebBrowserExtractorScreen(
                                 contentPadding = PaddingValues(horizontal = 10.dp, vertical = 6.dp)
                             ) {
                                 Text(strings.clearCacheReload, style = MaterialTheme.typography.labelMedium)
+                            }
+                            OutlinedButton(
+                                onClick = { openInExternalBrowser(currentPageUrl) },
+                                contentPadding = PaddingValues(horizontal = 10.dp, vertical = 6.dp)
+                            ) {
+                                Text(strings.openInBrowser, style = MaterialTheme.typography.labelMedium)
                             }
                         }
                         Row(
@@ -996,7 +1089,10 @@ fun WebBrowserExtractorScreen(
                                 textAlign = TextAlign.Center
                             )
                             Spacer(Modifier.height(16.dp))
-                            Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                            FlowRow(
+                                horizontalArrangement = Arrangement.spacedBy(10.dp),
+                                verticalArrangement = Arrangement.spacedBy(8.dp)
+                            ) {
                                 Button(
                                     onClick = {
                                         pageErrorMessage = null
@@ -1011,6 +1107,11 @@ fun WebBrowserExtractorScreen(
                                     ) {
                                         Text(strings.desktopMode)
                                     }
+                                }
+                                OutlinedButton(
+                                    onClick = { openInExternalBrowser(currentPageUrl) }
+                                ) {
+                                    Text(strings.openInBrowser)
                                 }
                             }
                             if (currentPageUrl.contains("music.yandex.ru", ignoreCase = true)) {
@@ -1112,6 +1213,10 @@ fun WebBrowserExtractorScreen(
                             val audioSizeText = MediaStoreSaver.formatCompactFileSize(audioSizeBytes)
 
                             val baseQualityText = when {
+                                stream.isAudioOnly && stream.audioLanguage.isNotBlank() && stream.audioBitrateKbps > 0 ->
+                                    "${stream.audioLanguage} • ${stream.audioBitrateKbps}k"
+                                stream.isAudioOnly && stream.audioLanguage.isNotBlank() ->
+                                    stream.audioLanguage
                                 stream.isAudioOnly && stream.audioBitrateKbps > 0 -> "${stream.audioBitrateKbps} kbps"
                                 else -> stream.qualityLabel.ifBlank { stream.formatTag.uppercase() }
                             }
@@ -1128,6 +1233,9 @@ fun WebBrowserExtractorScreen(
                             val metaParts = buildList {
                                 if (tierLabel.isNotEmpty()) add(tierLabel)
                                 add(stream.formatTag.uppercase())
+                                if (!stream.isAudioOnly && stream.availableAudioTracks.size > 1) {
+                                    add("${stream.availableAudioTracks.size} ${strings.audioLanguagesShort}")
+                                }
                                 if (!stream.isAudioOnly && stream.bandwidthBps > 0L) {
                                     val kbps = stream.bandwidthBps / 1000L
                                     if (kbps >= 1000L) {

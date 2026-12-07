@@ -476,8 +476,9 @@ private fun VideoDownloaderRoot(viewModel: MainViewModel) {
         QualityPickerDialog(
             state = qualityPickerState,
             onSelectOption = viewModel::selectQualityOption,
-            onConfirmOption = { option ->
-                viewModel.confirmQualityDownload(option)
+            onSelectAudioOption = viewModel::selectAudioOption,
+            onConfirmOption = { option, audioOption ->
+                viewModel.confirmQualityDownload(option, audioOption)
                 if (overlayRoute is OverlayRoute.WebBrowser && settings.autoCloseBrowserOnDetect) {
                     overlayRoute = OverlayRoute.None
                 }

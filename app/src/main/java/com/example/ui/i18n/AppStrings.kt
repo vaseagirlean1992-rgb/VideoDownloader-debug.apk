@@ -143,7 +143,10 @@ data class AppStrings(
     val pageLoadFailedTitle: String = "Page failed to load",
     val blankPageHint: String = "Page looks blank or blocked on mobile view.",
     val tryDesktopMode: String = "Try Desktop mode",
-    val clearCacheReload: String = "Clear cache & reload"
+    val clearCacheReload: String = "Clear cache & reload",
+    val openInBrowser: String = "Open in browser",
+    val audioLanguageLabel: String = "Audio language",
+    val audioLanguagesShort: String = "audio langs"
 ) {
     fun describeHeight(height: Int): String {
         return when {
@@ -313,7 +316,10 @@ object StringsProvider {
         pageLoadFailedTitle = "Pagina nu s-a putut încărca",
         blankPageHint = "Pagina pare goală sau blocată pe mobil.",
         tryDesktopMode = "Încearcă Mod Desktop",
-        clearCacheReload = "Șterge cache și reîncarcă"
+        clearCacheReload = "Șterge cache și reîncarcă",
+        openInBrowser = "Deschide în browser",
+        audioLanguageLabel = "Limbă audio",
+        audioLanguagesShort = "limbi audio"
     )
 
     private val russianStrings = AppStrings(
@@ -400,7 +406,10 @@ object StringsProvider {
         pageLoadFailedTitle = "Не удалось загрузить страницу",
         blankPageHint = "Страница пуста или заблокирована в мобильной версии.",
         tryDesktopMode = "Открыть ПК-версию",
-        clearCacheReload = "Очистить кэш и обновить"
+        clearCacheReload = "Очистить кэш и обновить",
+        openInBrowser = "Открыть в браузере",
+        audioLanguageLabel = "Язык аудио",
+        audioLanguagesShort = "язык(а) аудио"
     )
 
     private val ukrainianStrings = AppStrings(
@@ -434,7 +443,9 @@ object StringsProvider {
         close = "Закрити",
         save = "Зберегти",
         done = "Готово",
-        gotIt = "Зрозуміло"
+        gotIt = "Зрозуміло",
+        audioLanguageLabel = "Мова аудіо",
+        audioLanguagesShort = "мови аудіо"
     )
 
     private val spanishStrings = AppStrings(
