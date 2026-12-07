@@ -5,13 +5,17 @@ import android.graphics.Bitmap
 import android.net.Uri
 import android.net.http.SslError
 import android.webkit.CookieManager
+import android.webkit.ConsoleMessage
 import android.webkit.JavascriptInterface
+import android.webkit.PermissionRequest
+import android.webkit.RenderProcessGoneDetail
 import android.webkit.SslErrorHandler
 import android.webkit.WebChromeClient
 import android.webkit.WebResourceError
 import android.webkit.WebResourceRequest
 import android.webkit.WebResourceResponse
 import android.webkit.WebSettings
+import android.webkit.WebStorage
 import android.webkit.WebView
 import android.webkit.WebViewClient
 import androidx.activity.compose.BackHandler
@@ -129,6 +133,7 @@ fun WebBrowserExtractorScreen(
     var isDesktopMode by remember { mutableStateOf(false) }
     var pageErrorMessage by remember { mutableStateOf<String?>(null) }
     var isBlankPageHintVisible by remember { mutableStateOf(false) }
+    var lastJsError by remember { mutableStateOf<String?>(null) }
 
     val latestOnResourceSeen by rememberUpdatedState(onResourceSeen)
     val latestOnPageTitleChanged by rememberUpdatedState(onPageTitleChanged)
@@ -253,15 +258,6 @@ fun WebBrowserExtractorScreen(
             }
             if (!window.__vdSnifferInstalled) {
                 window.__vdSnifferInstalled = true;
-                var OrigAudio = window.Audio;
-                if (OrigAudio) {
-                    window.Audio = function(src) {
-                        if (src) report(src, true);
-                        return arguments.length ? new OrigAudio(src) : new OrigAudio();
-                    };
-                    window.Audio.prototype = OrigAudio.prototype;
-                    try { Object.setPrototypeOf(window.Audio, OrigAudio); } catch(e) {}
-                }
                 try {
                     var desc = Object.getOwnPropertyDescriptor(HTMLMediaElement.prototype, 'src');
                     if (desc && desc.set) {
@@ -270,7 +266,7 @@ fun WebBrowserExtractorScreen(
                             enumerable: desc.enumerable,
                             get: function() { return desc.get.call(this); },
                             set: function(val) {
-                                var isAud = (this.tagName === 'AUDIO') || (OrigAudio && (this instanceof OrigAudio));
+                                var isAud = (this.tagName === 'AUDIO');
                                 if (val) report(val, isAud);
                                 return desc.set.call(this, val);
                             }
@@ -281,14 +277,14 @@ fun WebBrowserExtractorScreen(
                     var origPlay = HTMLMediaElement.prototype.play;
                     HTMLMediaElement.prototype.play = function() {
                         var u = this.currentSrc || this.src;
-                        var isAud = (this.tagName === 'AUDIO') || (OrigAudio && (this instanceof OrigAudio));
+                        var isAud = (this.tagName === 'AUDIO');
                         if (u) report(u, isAud);
                         return origPlay.apply(this, arguments);
                     };
                     var origLoad = HTMLMediaElement.prototype.load;
                     HTMLMediaElement.prototype.load = function() {
                         var u = this.currentSrc || this.src;
-                        var isAud = (this.tagName === 'AUDIO') || (OrigAudio && (this instanceof OrigAudio));
+                        var isAud = (this.tagName === 'AUDIO');
                         if (u) report(u, isAud);
                         return origLoad.apply(this, arguments);
                     };
@@ -296,15 +292,17 @@ fun WebBrowserExtractorScreen(
                 if (window.fetch) {
                     var origFetch = window.fetch;
                     window.fetch = function() {
-                        var p = origFetch.apply(window, arguments);
+                        var p = origFetch.apply(this, arguments);
                         p.then(function(resp) {
                             try {
                                 if (!resp) return;
                                 var rUrl = resp.url || '';
+                                var rl = rUrl.toLowerCase();
                                 var ct = (resp.headers && resp.headers.get ? (resp.headers.get('content-type') || '') : '').toLowerCase();
                                 if (ct.indexOf('audio/') === 0 || ct.indexOf('video/') === 0 || ct.indexOf('mpegurl') !== -1 || ct.indexOf('dash+xml') !== -1) {
                                     report(rUrl, ct.indexOf('audio/') === 0);
-                                } else if (ct.indexOf('json') !== -1 && !resp.bodyUsed) {
+                                } else if (ct.indexOf('json') !== -1 && resp.ok && resp.type !== 'opaque' && !resp.bodyUsed &&
+                                    rl.indexOf('/_next/static') === -1 && rl.indexOf('metrika') === -1 && rl.indexOf('mc.yandex') === -1 && rl.indexOf('sentry') === -1) {
                                     resp.clone().text().then(scanJsonText).catch(function(){});
                                 }
                             } catch(e) {}
@@ -366,6 +364,9 @@ fun WebBrowserExtractorScreen(
                 mediaPlaybackRequiresUserGesture = false
                 mixedContentMode = WebSettings.MIXED_CONTENT_ALWAYS_ALLOW
                 cacheMode = WebSettings.LOAD_DEFAULT
+                loadsImagesAutomatically = true
+                blockNetworkLoads = false
+                setNeedInitialFocus(true)
                 loadWithOverviewMode = true
                 useWideViewPort = true
                 userAgentString = realSystemUa
@@ -405,20 +406,34 @@ fun WebBrowserExtractorScreen(
         isDesktopMode = enableDesktop
         pageErrorMessage = null
         isBlankPageHintVisible = false
+        lastJsError = null
         webView.settings.userAgentString = if (enableDesktop) desktopBrowserUa else mobileBrowserUa
         webView.settings.useWideViewPort = true
         webView.settings.loadWithOverviewMode = true
         webView.reload()
     }
 
+    fun clearSiteDataAndReload() {
+        pageErrorMessage = null
+        isBlankPageHintVisible = false
+        lastJsError = null
+        webView.clearCache(true)
+        runCatching { WebStorage.getInstance().deleteAllData() }
+        webView.evaluateJavascript(
+            "(function(){try{if(navigator.serviceWorker){navigator.serviceWorker.getRegistrations().then(function(rs){rs.forEach(function(r){r.unregister();});});}if(window.caches){caches.keys().then(function(ks){ks.forEach(function(k){caches.delete(k);});});}}catch(e){}})()"
+        ) {
+            webView.loadUrl(currentPageUrl.ifBlank { initialUrl })
+        }
+    }
+
     LaunchedEffect(currentPageUrl, loadProgress, pageErrorMessage) {
         if (loadProgress == 100 && pageErrorMessage == null) {
             delay(3500L)
             webView.evaluateJavascript(
-                "(function(){ var b = document.body; if(!b) return 0; var t = (b.innerText || '').trim().length; var e = b.querySelectorAll('video,audio,canvas,button,a,input,img').length; return t + e; })()"
+                "(function(){ var b = document.body; if(!b) return 0; var t = (b.innerText || '').trim().length; var m = b.querySelectorAll('video,audio').length; return (t >= 15 || m > 0) ? 1 : 0; })()"
             ) { result ->
-                val count = result?.trim()?.toIntOrNull() ?: 1
-                if (count == 0 && pageErrorMessage == null) {
+                val hasContent = result?.trim()?.toIntOrNull() ?: 1
+                if (hasContent == 0 && pageErrorMessage == null) {
                     isBlankPageHintVisible = true
                 }
             }
@@ -561,6 +576,30 @@ fun WebBrowserExtractorScreen(
                                     latestOnPageTitleChanged(title)
                                 }
                             }
+
+                            override fun onPermissionRequest(request: PermissionRequest?) {
+                                val res = request?.resources ?: return
+                                val allowed = res.filter { it == PermissionRequest.RESOURCE_PROTECTED_MEDIA_ID }.toTypedArray()
+                                if (allowed.isNotEmpty()) {
+                                    request.grant(allowed)
+                                } else {
+                                    request.deny()
+                                }
+                            }
+
+                            override fun onConsoleMessage(consoleMessage: ConsoleMessage?): Boolean {
+                                if (consoleMessage?.messageLevel() == ConsoleMessage.MessageLevel.ERROR) {
+                                    val msg = consoleMessage.message().orEmpty().take(140)
+                                    if (msg.isNotBlank() && lastJsError == null) {
+                                        lastJsError = msg
+                                    }
+                                }
+                                return super.onConsoleMessage(consoleMessage)
+                            }
+
+                            override fun getDefaultVideoPoster(): Bitmap? {
+                                return Bitmap.createBitmap(1, 1, Bitmap.Config.ARGB_8888)
+                            }
                         }
                         webViewClient = object : WebViewClient() {
                             override fun shouldOverrideUrlLoading(
@@ -655,6 +694,28 @@ fun WebBrowserExtractorScreen(
                                     pageErrorMessage = "SSL error (${error?.url ?: currentPageUrl})"
                                 }
                             }
+
+                            override fun onReceivedHttpError(
+                                view: WebView?,
+                                request: WebResourceRequest?,
+                                errorResponse: WebResourceResponse?
+                            ) {
+                                super.onReceivedHttpError(view, request, errorResponse)
+                                if (request?.isForMainFrame == true) {
+                                    val status = errorResponse?.statusCode ?: 0
+                                    if (status >= 400) {
+                                        pageErrorMessage = "HTTP $status (${request.url?.host ?: currentPageUrl})"
+                                    }
+                                }
+                            }
+
+                            override fun onRenderProcessGone(
+                                view: WebView?,
+                                detail: RenderProcessGoneDetail?
+                            ): Boolean {
+                                pageErrorMessage = "Renderer stopped — tap Retry"
+                                return true
+                            }
                         }
                         loadUrl(initialUrl)
                     }
@@ -677,23 +738,47 @@ fun WebBrowserExtractorScreen(
                             style = MaterialTheme.typography.bodySmall,
                             color = Color.White
                         )
+                        if (!lastJsError.isNullOrBlank()) {
+                            Spacer(Modifier.height(4.dp))
+                            Text(
+                                text = lastJsError.orEmpty(),
+                                style = MaterialTheme.typography.labelSmall,
+                                fontFamily = JetBrainsMono,
+                                color = TextSecondary,
+                                maxLines = 2,
+                                overflow = TextOverflow.Ellipsis
+                            )
+                        }
                         Spacer(Modifier.height(8.dp))
-                        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.spacedBy(8.dp)
+                        ) {
                             if (!isDesktopMode) {
                                 FilledTonalButton(
                                     onClick = { applyDesktopModeAndReload(true) },
-                                    contentPadding = PaddingValues(horizontal = 12.dp, vertical = 6.dp)
+                                    contentPadding = PaddingValues(horizontal = 10.dp, vertical = 6.dp)
                                 ) {
                                     Text(strings.tryDesktopMode, style = MaterialTheme.typography.labelMedium)
                                 }
                             }
+                            OutlinedButton(
+                                onClick = { clearSiteDataAndReload() },
+                                contentPadding = PaddingValues(horizontal = 10.dp, vertical = 6.dp)
+                            ) {
+                                Text(strings.clearCacheReload, style = MaterialTheme.typography.labelMedium)
+                            }
+                        }
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.spacedBy(8.dp)
+                        ) {
                             if (currentPageUrl.contains("music.yandex.ru", ignoreCase = true)) {
-                                OutlinedButton(
+                                TextButton(
                                     onClick = {
                                         isBlankPageHintVisible = false
                                         webView.loadUrl("https://music.yandex.com")
-                                    },
-                                    contentPadding = PaddingValues(horizontal = 12.dp, vertical = 6.dp)
+                                    }
                                 ) {
                                     Text("music.yandex.com", style = MaterialTheme.typography.labelMedium)
                                 }

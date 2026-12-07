@@ -337,7 +337,14 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             lower.contains("/stream/hls") ||
             lower.contains("/stream/progressive")
 
-        val needsContentTypeDiscovery = !hasDirectMediaHint && (
+        val isIgnoredYandexAsset = lower.contains("yastatic.net") ||
+            lower.contains("avatars.mds.yandex.net") ||
+            lower.contains("mc.yandex.") ||
+            lower.contains("passport.yandex.") ||
+            lower.contains("sso.yandex.") ||
+            lower.contains("/_next/static")
+
+        val needsContentTypeDiscovery = !hasDirectMediaHint && !isIgnoredYandexAsset && (
             lower.contains("mycdn.me") ||
                 lower.contains("okcdn") ||
                 lower.contains("yandex.net") ||

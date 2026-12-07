@@ -142,7 +142,8 @@ data class AppStrings(
     val mobileMode: String = "Mobile mode",
     val pageLoadFailedTitle: String = "Page failed to load",
     val blankPageHint: String = "Page looks blank or blocked on mobile view.",
-    val tryDesktopMode: String = "Try Desktop mode"
+    val tryDesktopMode: String = "Try Desktop mode",
+    val clearCacheReload: String = "Clear cache & reload"
 ) {
     fun describeHeight(height: Int): String {
         return when {
@@ -311,7 +312,8 @@ object StringsProvider {
         mobileMode = "Mod Mobil",
         pageLoadFailedTitle = "Pagina nu s-a putut încărca",
         blankPageHint = "Pagina pare goală sau blocată pe mobil.",
-        tryDesktopMode = "Încearcă Mod Desktop"
+        tryDesktopMode = "Încearcă Mod Desktop",
+        clearCacheReload = "Șterge cache și reîncarcă"
     )
 
     private val russianStrings = AppStrings(
@@ -397,7 +399,8 @@ object StringsProvider {
         mobileMode = "Мобильная версия",
         pageLoadFailedTitle = "Не удалось загрузить страницу",
         blankPageHint = "Страница пуста или заблокирована в мобильной версии.",
-        tryDesktopMode = "Открыть ПК-версию"
+        tryDesktopMode = "Открыть ПК-версию",
+        clearCacheReload = "Очистить кэш и обновить"
     )
 
     private val ukrainianStrings = AppStrings(

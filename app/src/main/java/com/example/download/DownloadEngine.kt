@@ -739,7 +739,7 @@ class DownloadEngine(
         maxConnections: Int
     ): File? {
         return try {
-            val cleanAudio = MediaStreamParser.stripInternalFragments(audioUrl)
+            val cleanAudio = audioUrl.replace(Regex("""#vd_aud=[^#]*"""), "")
             when (val parsed = parser.parseStreamPlaylist(cleanAudio, refererUrl, userAgent, preferAudio = true)) {
                 is ParsedPlaylist.DirectMedia -> {
                     val out = File(workDir, "paired_audio.${parsed.formatTag}")
