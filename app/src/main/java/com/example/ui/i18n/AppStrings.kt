@@ -137,7 +137,12 @@ data class AppStrings(
     val qualityLow: String = "Low",
     val qualityOriginal: String = "Original quality",
     val downloadNow: String = "Download",
-    val probingQuality: String = "Checking quality…"
+    val probingQuality: String = "Checking quality…",
+    val desktopMode: String = "Desktop mode",
+    val mobileMode: String = "Mobile mode",
+    val pageLoadFailedTitle: String = "Page failed to load",
+    val blankPageHint: String = "Page looks blank or blocked on mobile view.",
+    val tryDesktopMode: String = "Try Desktop mode"
 ) {
     fun describeHeight(height: Int): String {
         return when {
@@ -301,7 +306,12 @@ object StringsProvider {
         qualityLow = "Joasă",
         qualityOriginal = "Calitate originală",
         downloadNow = "Descarcă",
-        probingQuality = "Se verifică calitatea…"
+        probingQuality = "Se verifică calitatea…",
+        desktopMode = "Mod Desktop",
+        mobileMode = "Mod Mobil",
+        pageLoadFailedTitle = "Pagina nu s-a putut încărca",
+        blankPageHint = "Pagina pare goală sau blocată pe mobil.",
+        tryDesktopMode = "Încearcă Mod Desktop"
     )
 
     private val russianStrings = AppStrings(
@@ -382,7 +392,12 @@ object StringsProvider {
         qualityLow = "Низкое",
         qualityOriginal = "Оригинальное качество",
         downloadNow = "Скачать",
-        probingQuality = "Проверка качества…"
+        probingQuality = "Проверка качества…",
+        desktopMode = "ПК-версия",
+        mobileMode = "Мобильная версия",
+        pageLoadFailedTitle = "Не удалось загрузить страницу",
+        blankPageHint = "Страница пуста или заблокирована в мобильной версии.",
+        tryDesktopMode = "Открыть ПК-версию"
     )
 
     private val ukrainianStrings = AppStrings(

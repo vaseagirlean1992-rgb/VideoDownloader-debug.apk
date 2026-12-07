@@ -2,9 +2,13 @@ package com.example.ui.screens
 
 import android.annotation.SuppressLint
 import android.graphics.Bitmap
+import android.net.Uri
+import android.net.http.SslError
 import android.webkit.CookieManager
 import android.webkit.JavascriptInterface
+import android.webkit.SslErrorHandler
 import android.webkit.WebChromeClient
+import android.webkit.WebResourceError
 import android.webkit.WebResourceRequest
 import android.webkit.WebResourceResponse
 import android.webkit.WebSettings
@@ -40,11 +44,15 @@ import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.ArrowBack
 import androidx.compose.material.icons.filled.AudioFile
+import androidx.compose.material.icons.filled.Computer
 import androidx.compose.material.icons.filled.ExpandLess
 import androidx.compose.material.icons.filled.ExpandMore
 import androidx.compose.material.icons.filled.Refresh
+import androidx.compose.material.icons.filled.Smartphone
 import androidx.compose.material.icons.filled.VideoFile
+import androidx.compose.material.icons.filled.Warning
 import androidx.compose.material3.Badge
+import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.FilledTonalButton
@@ -53,10 +61,13 @@ import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
@@ -72,6 +83,7 @@ import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.ImeAction
+import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
@@ -93,6 +105,7 @@ import com.example.ui.theme.VioletBright
 import com.example.ui.theme.VioletHeaderEnd
 import com.example.ui.theme.VioletHeaderStart
 import com.example.ui.theme.VioletPrimary
+import kotlinx.coroutines.delay
 
 @SuppressLint("SetJavaScriptEnabled", "JavascriptInterface")
 @Composable
@@ -113,6 +126,9 @@ fun WebBrowserExtractorScreen(
     var currentPageTitle by remember { mutableStateOf("") }
     var loadProgress by remember { mutableIntStateOf(0) }
     var isPanelExpanded by remember { mutableStateOf(true) }
+    var isDesktopMode by remember { mutableStateOf(false) }
+    var pageErrorMessage by remember { mutableStateOf<String?>(null) }
+    var isBlankPageHintVisible by remember { mutableStateOf(false) }
 
     val latestOnResourceSeen by rememberUpdatedState(onResourceSeen)
     val latestOnPageTitleChanged by rememberUpdatedState(onPageTitleChanged)
@@ -163,6 +179,7 @@ fun WebBrowserExtractorScreen(
                     || l.indexOf('mycdn.me') !== -1
                     || l.indexOf('okcdn') !== -1
                     || l.indexOf('strm.yandex') !== -1
+                    || l.indexOf('mds.yandex.net') !== -1
                     || l.indexOf('userapi.com') !== -1
                     || l.indexOf('mime=audio') !== -1
                     || l.indexOf('mime%3daudio') !== -1;
@@ -175,6 +192,7 @@ fun WebBrowserExtractorScreen(
                     || l.indexOf('mp3-preview') !== -1
                     || l.indexOf('get-mp3') !== -1
                     || l.indexOf('vkuseraudio') !== -1
+                    || l.indexOf('mds.yandex.net') !== -1
                     || l.indexOf('bcbits.com/stream') !== -1
                     || l.indexOf('dzcdn.net/stream') !== -1
                     || (l.indexOf('audio') !== -1 && (l.indexOf('mycdn.me') !== -1 || l.indexOf('okcdn') !== -1 || l.indexOf('sndcdn') !== -1));
@@ -242,6 +260,7 @@ fun WebBrowserExtractorScreen(
                         return arguments.length ? new OrigAudio(src) : new OrigAudio();
                     };
                     window.Audio.prototype = OrigAudio.prototype;
+                    try { Object.setPrototypeOf(window.Audio, OrigAudio); } catch(e) {}
                 }
                 try {
                     var desc = Object.getOwnPropertyDescriptor(HTMLMediaElement.prototype, 'src');
@@ -277,14 +296,15 @@ fun WebBrowserExtractorScreen(
                 if (window.fetch) {
                     var origFetch = window.fetch;
                     window.fetch = function() {
-                        var p = origFetch.apply(this, arguments);
+                        var p = origFetch.apply(window, arguments);
                         p.then(function(resp) {
                             try {
+                                if (!resp) return;
                                 var rUrl = resp.url || '';
                                 var ct = (resp.headers && resp.headers.get ? (resp.headers.get('content-type') || '') : '').toLowerCase();
                                 if (ct.indexOf('audio/') === 0 || ct.indexOf('video/') === 0 || ct.indexOf('mpegurl') !== -1 || ct.indexOf('dash+xml') !== -1) {
                                     report(rUrl, ct.indexOf('audio/') === 0);
-                                } else if (ct.indexOf('json') !== -1 || ct.indexOf('javascript') !== -1 || ct.indexOf('text/plain') !== -1) {
+                                } else if (ct.indexOf('json') !== -1 && !resp.bodyUsed) {
                                     resp.clone().text().then(scanJsonText).catch(function(){});
                                 }
                             } catch(e) {}
@@ -306,10 +326,14 @@ fun WebBrowserExtractorScreen(
                                 var rUrl = this.responseURL || this.__vdUrl || '';
                                 if (ct.indexOf('audio/') === 0 || ct.indexOf('video/') === 0 || ct.indexOf('mpegurl') !== -1 || ct.indexOf('dash+xml') !== -1) {
                                     report(rUrl, ct.indexOf('audio/') === 0);
-                                } else if ((!this.responseType || this.responseType === 'text' || this.responseType === 'json') &&
-                                    (ct.indexOf('json') !== -1 || rUrl.indexOf('ok.ru') !== -1 || rUrl.indexOf('vk.') !== -1 || rUrl.indexOf('yandex') !== -1 || rUrl.indexOf('soundcloud') !== -1)) {
-                                    var txt = typeof this.responseText === 'string' ? this.responseText : (this.response ? JSON.stringify(this.response) : '');
-                                    scanJsonText(txt);
+                                } else if (ct.indexOf('json') !== -1 || rUrl.indexOf('ok.ru') !== -1 || rUrl.indexOf('vk.') !== -1 || rUrl.indexOf('yandex') !== -1 || rUrl.indexOf('soundcloud') !== -1) {
+                                    var txt = '';
+                                    if (this.responseType === 'json') {
+                                        if (this.response) txt = JSON.stringify(this.response);
+                                    } else if (!this.responseType || this.responseType === 'text') {
+                                        txt = this.responseText || '';
+                                    }
+                                    if (txt) scanJsonText(txt);
                                 }
                             } catch(e) {}
                         });
@@ -327,15 +351,24 @@ fun WebBrowserExtractorScreen(
         WebView(context).apply {
             CookieManager.getInstance().setAcceptCookie(true)
             CookieManager.getInstance().setAcceptThirdPartyCookies(this, true)
+            val realSystemUa = settings.userAgentString
+                .replace("; wv", "")
+                .replace("Version/4.0 ", "")
+                .ifBlank { MediaStreamParser.DEFAULT_USER_AGENT }
             settings.apply {
                 javaScriptEnabled = true
                 domStorageEnabled = true
                 databaseEnabled = true
+                allowContentAccess = true
+                allowFileAccess = true
+                javaScriptCanOpenWindowsAutomatically = true
+                setSupportMultipleWindows(false)
                 mediaPlaybackRequiresUserGesture = false
-                mixedContentMode = WebSettings.MIXED_CONTENT_COMPATIBILITY_MODE
+                mixedContentMode = WebSettings.MIXED_CONTENT_ALWAYS_ALLOW
+                cacheMode = WebSettings.LOAD_DEFAULT
                 loadWithOverviewMode = true
                 useWideViewPort = true
-                userAgentString = MediaStreamParser.DEFAULT_USER_AGENT
+                userAgentString = realSystemUa
             }
             addJavascriptInterface(
                 object {
@@ -343,11 +376,13 @@ fun WebBrowserExtractorScreen(
                     fun onMediaFound(url: String?, trackTitle: String?, isAudioHint: Boolean) {
                         if (!url.isNullOrBlank() && url.startsWith("http")) {
                             val title = trackTitle?.takeIf { it.isNotBlank() } ?: latestPageTitle
+                            val currentUa = runCatching { settings.userAgentString }.getOrNull()
+                                ?: MediaStreamParser.DEFAULT_USER_AGENT
                             latestOnResourceSeen(
                                 url,
                                 latestPageUrl,
                                 title,
-                                MediaStreamParser.DEFAULT_USER_AGENT,
+                                currentUa,
                                 isAudioHint
                             )
                         }
@@ -355,6 +390,38 @@ fun WebBrowserExtractorScreen(
                 },
                 "AndroidMediaBridge"
             )
+        }
+    }
+
+    val mobileBrowserUa = remember(webView) {
+        webView.settings.userAgentString
+    }
+    val desktopBrowserUa = remember(mobileBrowserUa) {
+        val chromeVer = Regex("""Chrome/([0-9.]+)""").find(mobileBrowserUa)?.groupValues?.getOrNull(1) ?: "131.0.0.0"
+        "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/$chromeVer Safari/537.36"
+    }
+
+    fun applyDesktopModeAndReload(enableDesktop: Boolean) {
+        isDesktopMode = enableDesktop
+        pageErrorMessage = null
+        isBlankPageHintVisible = false
+        webView.settings.userAgentString = if (enableDesktop) desktopBrowserUa else mobileBrowserUa
+        webView.settings.useWideViewPort = true
+        webView.settings.loadWithOverviewMode = true
+        webView.reload()
+    }
+
+    LaunchedEffect(currentPageUrl, loadProgress, pageErrorMessage) {
+        if (loadProgress == 100 && pageErrorMessage == null) {
+            delay(3500L)
+            webView.evaluateJavascript(
+                "(function(){ var b = document.body; if(!b) return 0; var t = (b.innerText || '').trim().length; var e = b.querySelectorAll('video,audio,canvas,button,a,input,img').length; return t + e; })()"
+            ) { result ->
+                val count = result?.trim()?.toIntOrNull() ?: 1
+                if (count == 0 && pageErrorMessage == null) {
+                    isBlankPageHintVisible = true
+                }
+            }
         }
     }
 
@@ -428,6 +495,8 @@ fun WebBrowserExtractorScreen(
                             keyboardActions = KeyboardActions(
                                 onGo = {
                                     val target = if (addressText.startsWith("http")) addressText else "https://$addressText"
+                                    pageErrorMessage = null
+                                    isBlankPageHintVisible = false
                                     webView.loadUrl(target)
                                 }
                             ),
@@ -437,7 +506,22 @@ fun WebBrowserExtractorScreen(
                 }
 
                 IconButton(
-                    onClick = { webView.reload() },
+                    onClick = { applyDesktopModeAndReload(!isDesktopMode) },
+                    modifier = Modifier.testTag("browser_desktop_mode_button")
+                ) {
+                    Icon(
+                        imageVector = if (isDesktopMode) Icons.Filled.Computer else Icons.Filled.Smartphone,
+                        contentDescription = if (isDesktopMode) strings.desktopMode else strings.mobileMode,
+                        tint = if (isDesktopMode) CyanAccent else Color.White
+                    )
+                }
+
+                IconButton(
+                    onClick = {
+                        pageErrorMessage = null
+                        isBlankPageHintVisible = false
+                        webView.reload()
+                    },
                     modifier = Modifier.testTag("browser_reload_button")
                 ) {
                     Icon(
@@ -479,11 +563,40 @@ fun WebBrowserExtractorScreen(
                             }
                         }
                         webViewClient = object : WebViewClient() {
+                            override fun shouldOverrideUrlLoading(
+                                view: WebView?,
+                                request: WebResourceRequest?
+                            ): Boolean {
+                                val uri = request?.url ?: return false
+                                val scheme = uri.scheme?.lowercase().orEmpty()
+                                if (scheme == "http" || scheme == "https") {
+                                    return false
+                                }
+                                if (scheme == "intent") {
+                                    val raw = uri.toString()
+                                    val fallback = Regex("""S\.browser_fallback_url=([^;]+)""")
+                                        .find(raw)?.groupValues?.getOrNull(1)
+                                    if (!fallback.isNullOrBlank()) {
+                                        val decoded = Uri.decode(fallback)
+                                        if (decoded.startsWith("http://") || decoded.startsWith("https://")) {
+                                            view?.loadUrl(decoded)
+                                        }
+                                    }
+                                }
+                                return true
+                            }
+
                             override fun onPageStarted(view: WebView?, url: String?, favicon: Bitmap?) {
                                 if (url != null) {
                                     currentPageUrl = url
                                     addressText = url
+                                    pageErrorMessage = null
+                                    isBlankPageHintVisible = false
                                 }
+                            }
+
+                            override fun onPageCommitVisible(view: WebView?, url: String?) {
+                                super.onPageCommitVisible(view, url)
                                 view?.evaluateJavascript(snifferJs, null)
                             }
 
@@ -504,7 +617,7 @@ fun WebBrowserExtractorScreen(
                                 val isPost = request?.method?.equals("POST", ignoreCase = true) == true
                                 if (resUrl != null && !isPost) {
                                     val ua = request.requestHeaders?.get("User-Agent")
-                                        ?: MediaStreamParser.DEFAULT_USER_AGENT
+                                        ?: mobileBrowserUa
                                     latestOnResourceSeen(resUrl, latestPageUrl, latestPageTitle, ua, false)
                                 }
                                 return super.shouldInterceptRequest(view, request)
@@ -514,11 +627,157 @@ fun WebBrowserExtractorScreen(
                                 super.onPageFinished(view, url)
                                 view?.evaluateJavascript(snifferJs, null)
                             }
+
+                            override fun onReceivedError(
+                                view: WebView?,
+                                request: WebResourceRequest?,
+                                error: WebResourceError?
+                            ) {
+                                super.onReceivedError(view, request, error)
+                                if (request?.isForMainFrame == true) {
+                                    val code = error?.errorCode ?: 0
+                                    if (code != ERROR_UNSUPPORTED_SCHEME) {
+                                        val desc = error?.description?.toString().orEmpty().ifBlank { "Network error" }
+                                        pageErrorMessage = "$desc ($code)"
+                                    }
+                                }
+                            }
+
+                            override fun onReceivedSslError(
+                                view: WebView?,
+                                handler: SslErrorHandler?,
+                                error: SslError?
+                            ) {
+                                handler?.cancel()
+                                val errHost = runCatching { Uri.parse(error?.url.orEmpty()).host }.getOrNull()
+                                val curHost = runCatching { Uri.parse(currentPageUrl).host }.getOrNull()
+                                if (errHost == null || errHost == curHost) {
+                                    pageErrorMessage = "SSL error (${error?.url ?: currentPageUrl})"
+                                }
+                            }
                         }
                         loadUrl(initialUrl)
                     }
                 }
             )
+
+            if (isBlankPageHintVisible && pageErrorMessage == null) {
+                Surface(
+                    color = DarkSurface.copy(alpha = 0.94f),
+                    shape = RoundedCornerShape(14.dp),
+                    tonalElevation = 6.dp,
+                    modifier = Modifier
+                        .align(Alignment.TopCenter)
+                        .padding(12.dp)
+                        .fillMaxWidth()
+                ) {
+                    Column(modifier = Modifier.padding(12.dp)) {
+                        Text(
+                            text = strings.blankPageHint,
+                            style = MaterialTheme.typography.bodySmall,
+                            color = Color.White
+                        )
+                        Spacer(Modifier.height(8.dp))
+                        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                            if (!isDesktopMode) {
+                                FilledTonalButton(
+                                    onClick = { applyDesktopModeAndReload(true) },
+                                    contentPadding = PaddingValues(horizontal = 12.dp, vertical = 6.dp)
+                                ) {
+                                    Text(strings.tryDesktopMode, style = MaterialTheme.typography.labelMedium)
+                                }
+                            }
+                            if (currentPageUrl.contains("music.yandex.ru", ignoreCase = true)) {
+                                OutlinedButton(
+                                    onClick = {
+                                        isBlankPageHintVisible = false
+                                        webView.loadUrl("https://music.yandex.com")
+                                    },
+                                    contentPadding = PaddingValues(horizontal = 12.dp, vertical = 6.dp)
+                                ) {
+                                    Text("music.yandex.com", style = MaterialTheme.typography.labelMedium)
+                                }
+                            }
+                            TextButton(onClick = { isBlankPageHintVisible = false }) {
+                                Text(strings.close, style = MaterialTheme.typography.labelMedium)
+                            }
+                        }
+                    }
+                }
+            }
+
+            if (pageErrorMessage != null) {
+                Box(
+                    modifier = Modifier
+                        .fillMaxSize()
+                        .background(DarkBackground.copy(alpha = 0.96f))
+                        .padding(24.dp),
+                    contentAlignment = Alignment.Center
+                ) {
+                    Surface(
+                        color = DarkSurfaceElevated,
+                        shape = RoundedCornerShape(16.dp),
+                        modifier = Modifier.fillMaxWidth()
+                    ) {
+                        Column(
+                            modifier = Modifier.padding(20.dp),
+                            horizontalAlignment = Alignment.CenterHorizontally
+                        ) {
+                            Icon(
+                                imageVector = Icons.Filled.Warning,
+                                contentDescription = null,
+                                tint = VioletBright,
+                                modifier = Modifier.size(36.dp)
+                            )
+                            Spacer(Modifier.height(10.dp))
+                            Text(
+                                text = strings.pageLoadFailedTitle,
+                                style = MaterialTheme.typography.titleMedium,
+                                fontWeight = FontWeight.SemiBold,
+                                color = Color.White,
+                                textAlign = TextAlign.Center
+                            )
+                            Spacer(Modifier.height(6.dp))
+                            Text(
+                                text = pageErrorMessage.orEmpty(),
+                                style = MaterialTheme.typography.bodySmall,
+                                fontFamily = JetBrainsMono,
+                                color = TextSecondary,
+                                textAlign = TextAlign.Center
+                            )
+                            Spacer(Modifier.height(16.dp))
+                            Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                                Button(
+                                    onClick = {
+                                        pageErrorMessage = null
+                                        webView.reload()
+                                    }
+                                ) {
+                                    Text(strings.retry)
+                                }
+                                if (!isDesktopMode) {
+                                    OutlinedButton(
+                                        onClick = { applyDesktopModeAndReload(true) }
+                                    ) {
+                                        Text(strings.desktopMode)
+                                    }
+                                }
+                            }
+                            if (currentPageUrl.contains("music.yandex.ru", ignoreCase = true)) {
+                                Spacer(Modifier.height(8.dp))
+                                TextButton(
+                                    onClick = {
+                                        pageErrorMessage = null
+                                        webView.loadUrl("https://music.yandex.com")
+                                    }
+                                ) {
+                                    Text("Open music.yandex.com")
+                                }
+                            }
+                        }
+                    }
+                }
+            }
         }
 
         // Captured Media Bottom Bar / Drawer

@@ -184,7 +184,7 @@ object MediaMuxerHelper {
             muxer = MediaMuxer(outputFile.absolutePath, MediaMuxer.OutputFormat.MUXER_OUTPUT_MPEG_4)
             val videoTrackMap = mutableMapOf<Int, Int>()
             val audioTrackMap = mutableMapOf<Int, Int>()
-            var maxInputSize = 2 * 1024 * 1024
+            var maxInputSize = 4 * 1024 * 1024
 
             audioExtractor?.let { aExt ->
                 for (i in 0 until aExt.trackCount) {
@@ -257,6 +257,7 @@ object MediaMuxerHelper {
                     continue
                 }
 
+                buffer.clear()
                 val sampleSize = activeExtractor.readSampleData(buffer, 0)
                 if (sampleSize < 0) {
                     if (pickVideo) videoMore = false else audioMore = false
@@ -264,7 +265,7 @@ object MediaMuxerHelper {
                 }
 
                 val muxTrack = activeMap[sampleTrack]
-                if (muxTrack != null) {
+                if (muxTrack != null && sampleSize > 0) {
                     var pts = maxOf(0L, activeExtractor.sampleTime)
                     val prevPts = lastPtsPerTrack[muxTrack] ?: -1L
                     if (pts <= prevPts) {
@@ -276,8 +277,16 @@ object MediaMuxerHelper {
                     bufferInfo.size = sampleSize
                     bufferInfo.presentationTimeUs = pts
                     @Suppress("DEPRECATION")
-                    bufferInfo.flags = activeExtractor.sampleFlags
-                    muxer.writeSampleData(muxTrack, buffer, bufferInfo)
+                    val rawFlags = activeExtractor.sampleFlags
+                    bufferInfo.flags = if (pickVideo) {
+                        rawFlags and MediaCodec.BUFFER_FLAG_KEY_FRAME
+                    } else {
+                        0
+                    }
+                    try {
+                        muxer.writeSampleData(muxTrack, buffer, bufferInfo)
+                    } catch (_: Exception) {
+                    }
                 }
 
                 val advanced = activeExtractor.advance()

@@ -196,6 +196,7 @@ class MediaStreamParser(private val client: OkHttpClient) {
                 l.contains("mp3-preview") ||
                 l.contains("get-mp3") ||
                 l.contains("vkuseraudio") ||
+                l.contains("mds.yandex.net") ||
                 l.contains("bcbits.com/stream") ||
                 l.contains("dzcdn.net/stream")
         }
@@ -1310,14 +1311,33 @@ class MediaStreamParser(private val client: OkHttpClient) {
         )
     }
 
+    private fun isDashAudioTrack(mime: String, contentType: String, codecs: String, height: Int): Boolean {
+        if (mime.startsWith("audio") || contentType.equals("audio", ignoreCase = true)) return true
+        if (mime.startsWith("video") || contentType.equals("video", ignoreCase = true) || height > 0) return false
+        val c = codecs.lowercase()
+        return c.contains("mp4a") || c.contains("ec-3") || c.contains("ac-3") || c.contains("ac-4") ||
+            c.contains("opus") || c.contains("vorbis") || c.contains("flac") || c.contains("mp3")
+    }
+
+    private fun isMuxerFriendlyAudioCodec(codecs: String): Boolean {
+        val c = codecs.lowercase()
+        if (c.isBlank()) return true
+        return c.contains("mp4a") || c.contains("aac") || c.contains("mp3")
+    }
+
     private fun probeDashQualities(mpdUrl: String, xmlContent: String, preferAudio: Boolean): List<StreamQualityOption> {
         val parser = Xml.newPullParser()
         parser.setInput(StringReader(xmlContent))
         var periodDurationSec = 0.0
         var inSet = false
-        var currentMime = ""
-        var currentSetProtected = false
+        var inRep = false
+        var setMime = ""
+        var setContentType = ""
+        var setCodecs = ""
+        var setProtected = false
+        var repProtected = false
         val results = mutableListOf<StreamQualityOption>()
+        val muxerFriendlyAudioResults = mutableListOf<StreamQualityOption>()
 
         var event = parser.eventType
         while (event != XmlPullParser.END_DOCUMENT) {
@@ -1329,23 +1349,31 @@ class MediaStreamParser(private val client: OkHttpClient) {
                     }
                     "AdaptationSet" -> {
                         inSet = true
-                        currentMime = parser.getAttributeValue(null, "mimeType")?.lowercase().orEmpty()
-                        currentSetProtected = false
+                        inRep = false
+                        setMime = parser.getAttributeValue(null, "mimeType")?.lowercase().orEmpty()
+                        setContentType = parser.getAttributeValue(null, "contentType")?.lowercase().orEmpty()
+                        setCodecs = parser.getAttributeValue(null, "codecs")?.lowercase().orEmpty()
+                        setProtected = false
+                        repProtected = false
                     }
                     "ContentProtection" -> {
                         val scheme = parser.getAttributeValue(null, "schemeIdUri")?.lowercase().orEmpty()
                         if (scheme.contains("edef8ba9") || scheme.contains("widevine") || scheme.contains("playready") || scheme.contains("mp4protection")) {
-                            if (inSet) currentSetProtected = true
+                            if (inRep) repProtected = true else if (inSet) setProtected = true
                         }
                     }
                     "Representation" -> {
-                        if (inSet && !currentSetProtected) {
+                        if (inSet) {
+                            inRep = true
+                            repProtected = setProtected
                             val repId = parser.getAttributeValue(null, "id").orEmpty()
                             val bw = parser.getAttributeValue(null, "bandwidth")?.toLongOrNull() ?: 0L
                             val h = parser.getAttributeValue(null, "height")?.toIntOrNull() ?: 0
-                            val repMime = parser.getAttributeValue(null, "mimeType")?.lowercase() ?: currentMime
-                            val isAudio = repMime.startsWith("audio")
-                            if (preferAudio == isAudio && repId.isNotEmpty()) {
+                            val repMime = parser.getAttributeValue(null, "mimeType")?.takeIf { it.isNotBlank() }?.lowercase() ?: setMime
+                            val repContentType = parser.getAttributeValue(null, "contentType")?.takeIf { it.isNotBlank() }?.lowercase() ?: setContentType
+                            val repCodecs = parser.getAttributeValue(null, "codecs")?.takeIf { it.isNotBlank() }?.lowercase() ?: setCodecs
+                            val isAudio = isDashAudioTrack(repMime, repContentType, repCodecs, h)
+                            if (!repProtected && preferAudio == isAudio && repId.isNotEmpty()) {
                                 val audioKbps = if (isAudio && bw > 0) normalizeAudioBitrateKbps((bw / 1000).toInt()) else 0
                                 val label = when {
                                     isAudio -> if (audioKbps > 0) "$audioKbps kbps" else "Audio"
@@ -1356,33 +1384,41 @@ class MediaStreamParser(private val client: OkHttpClient) {
                                 val estBytes = if (bw > 0L && periodDurationSec > 0.0) {
                                     ((bw * periodDurationSec) / 8.0).toLong()
                                 } else 0L
-                                results.add(
-                                    StreamQualityOption(
-                                        height = h,
-                                        titleLabel = label,
-                                        bandwidthBps = bw,
-                                        targetUrl = "${mpdUrl.substringBefore("#vd_rep=")}#vd_rep=$repId",
-                                        formatTag = when {
-                                            isAudio && audioKbps > 0 -> "${audioKbps}k • mp3"
-                                            h > 0 -> "${h}p • mpd"
-                                            else -> "mpd"
-                                        },
-                                        audioBitrateKbps = audioKbps,
-                                        contentLengthBytes = estBytes,
-                                        durationSec = periodDurationSec
-                                    )
+                                val opt = StreamQualityOption(
+                                    height = h,
+                                    titleLabel = label,
+                                    bandwidthBps = bw,
+                                    targetUrl = "${mpdUrl.substringBefore("#vd_rep=")}#vd_rep=$repId",
+                                    formatTag = when {
+                                        isAudio && audioKbps > 0 -> "${audioKbps}k • mp3"
+                                        h > 0 -> "${h}p • mpd"
+                                        else -> "mpd"
+                                    },
+                                    audioBitrateKbps = audioKbps,
+                                    contentLengthBytes = estBytes,
+                                    durationSec = periodDurationSec
                                 )
+                                results.add(opt)
+                                if (isAudio && isMuxerFriendlyAudioCodec(repCodecs)) {
+                                    muxerFriendlyAudioResults.add(opt)
+                                }
                             }
                         }
                     }
                 }
-                XmlPullParser.END_TAG -> if (parser.name == "AdaptationSet") inSet = false
+                XmlPullParser.END_TAG -> when (parser.name) {
+                    "Representation" -> inRep = false
+                    "AdaptationSet" -> {
+                        inSet = false
+                        inRep = false
+                    }
+                }
             }
             event = parser.next()
         }
 
         val sorted = if (preferAudio) {
-            filterAndSortAudioOptions(results)
+            filterAndSortAudioOptions(muxerFriendlyAudioResults.ifEmpty { results })
         } else {
             results
                 .distinctBy { it.titleLabel }
@@ -1643,19 +1679,44 @@ class MediaStreamParser(private val client: OkHttpClient) {
         var hasDrmProtection = false
 
         var inAdaptationSet = false
-        var currentMime = ""
-        var currentRepId = ""
-        var currentBandwidth = 0L
-        var currentTemplateMedia: String? = null
-        var currentTemplateInit: String? = null
-        var currentTimescale = 1L
-        var currentDuration = 0L
-        var currentStartNumber = 1
-        var currentBaseInRep: String? = null
-        val timelineTimes = mutableListOf<Long>()
+        var inRepresentation = false
+
+        // AdaptationSet-level defaults
+        var setMime = ""
+        var setContentType = ""
+        var setCodecs = ""
+        var setProtected = false
+        var setBaseUrl: String? = null
+        var setTemplateMedia: String? = null
+        var setTemplateInit: String? = null
+        var setTimescale = 1L
+        var setDuration = 0L
+        var setStartNumber = 1
+        val setTimelineTimes = mutableListOf<Long>()
+        var setTimelineNextTime = 0L
+        val setSegmentListUrls = mutableListOf<String>()
+
+        // Representation-level overrides
+        var repId = ""
+        var repBandwidth = 0L
+        var repHeight = 0
+        var repMime = ""
+        var repContentType = ""
+        var repCodecs = ""
+        var repProtected = false
+        var repBaseUrl: String? = null
+        var repTemplateMedia: String? = null
+        var repTemplateInit: String? = null
+        var repTimescale: Long? = null
+        var repDuration: Long? = null
+        var repStartNumber: Int? = null
+        val repTimelineTimes = mutableListOf<Long>()
+        var repTimelineNextTime = 0L
+        val repSegmentListUrls = mutableListOf<String>()
 
         data class DashCandidate(
             val isAudio: Boolean,
+            val codecs: String,
             val bandwidth: Long,
             val baseUrl: String?,
             val initTemplate: String?,
@@ -1665,12 +1726,11 @@ class MediaStreamParser(private val client: OkHttpClient) {
             val segDuration: Long,
             val startNumber: Int,
             val timeline: List<Long>,
+            val segmentListUrls: List<String>,
             val isProtected: Boolean
         )
 
         val candidates = mutableListOf<DashCandidate>()
-        var currentSetProtected = false
-        var currentSetBaseUrl: String? = null
 
         var event = parser.eventType
         while (event != XmlPullParser.END_DOCUMENT) {
@@ -1690,56 +1750,114 @@ class MediaStreamParser(private val client: OkHttpClient) {
                                 scheme.contains("playready")
                             ) {
                                 hasDrmProtection = true
-                                if (inAdaptationSet) currentSetProtected = true
+                                if (inRepresentation) {
+                                    repProtected = true
+                                } else if (inAdaptationSet) {
+                                    setProtected = true
+                                }
                             }
                         }
                         "AdaptationSet" -> {
                             inAdaptationSet = true
-                            currentMime = parser.getAttributeValue(null, "mimeType")?.lowercase().orEmpty()
-                            currentSetProtected = false
-                            currentSetBaseUrl = null
-                            currentTemplateMedia = null
-                            currentTemplateInit = null
-                            currentTimescale = 1L
-                            currentDuration = 0L
-                            currentStartNumber = 1
-                            timelineTimes.clear()
+                            inRepresentation = false
+                            setMime = parser.getAttributeValue(null, "mimeType")?.lowercase().orEmpty()
+                            setContentType = parser.getAttributeValue(null, "contentType")?.lowercase().orEmpty()
+                            setCodecs = parser.getAttributeValue(null, "codecs")?.lowercase().orEmpty()
+                            setProtected = false
+                            setBaseUrl = null
+                            setTemplateMedia = null
+                            setTemplateInit = null
+                            setTimescale = 1L
+                            setDuration = 0L
+                            setStartNumber = 1
+                            setTimelineTimes.clear()
+                            setTimelineNextTime = 0L
+                            setSegmentListUrls.clear()
                         }
                         "Representation" -> {
-                            currentRepId = parser.getAttributeValue(null, "id").orEmpty()
-                            currentBandwidth = parser.getAttributeValue(null, "bandwidth")?.toLongOrNull() ?: 0L
-                            val repMime = parser.getAttributeValue(null, "mimeType")?.lowercase()
-                            if (!repMime.isNullOrBlank()) currentMime = repMime
-                            currentBaseInRep = null
+                            inRepresentation = true
+                            repId = parser.getAttributeValue(null, "id").orEmpty()
+                            repBandwidth = parser.getAttributeValue(null, "bandwidth")?.toLongOrNull() ?: 0L
+                            repHeight = parser.getAttributeValue(null, "height")?.toIntOrNull() ?: 0
+                            repMime = parser.getAttributeValue(null, "mimeType")?.takeIf { it.isNotBlank() }?.lowercase() ?: setMime
+                            repContentType = parser.getAttributeValue(null, "contentType")?.takeIf { it.isNotBlank() }?.lowercase() ?: setContentType
+                            repCodecs = parser.getAttributeValue(null, "codecs")?.takeIf { it.isNotBlank() }?.lowercase() ?: setCodecs
+                            repProtected = setProtected
+                            repBaseUrl = null
+                            repTemplateMedia = null
+                            repTemplateInit = null
+                            repTimescale = null
+                            repDuration = null
+                            repStartNumber = null
+                            repTimelineTimes.clear()
+                            repTimelineNextTime = 0L
+                            repSegmentListUrls.clear()
                         }
                         "SegmentTemplate" -> {
-                            parser.getAttributeValue(null, "media")?.let { currentTemplateMedia = it }
-                            parser.getAttributeValue(null, "initialization")?.let { currentTemplateInit = it }
-                            parser.getAttributeValue(null, "timescale")?.toLongOrNull()?.let { currentTimescale = it }
-                            parser.getAttributeValue(null, "duration")?.toLongOrNull()?.let { currentDuration = it }
-                            parser.getAttributeValue(null, "startNumber")?.toIntOrNull()?.let { currentStartNumber = it }
+                            val mediaAttr = parser.getAttributeValue(null, "media")
+                            val initAttr = parser.getAttributeValue(null, "initialization")
+                            val tsAttr = parser.getAttributeValue(null, "timescale")?.toLongOrNull()
+                            val durAttr = parser.getAttributeValue(null, "duration")?.toLongOrNull()
+                            val startAttr = parser.getAttributeValue(null, "startNumber")?.toIntOrNull()
+                            if (inRepresentation) {
+                                mediaAttr?.let { repTemplateMedia = it }
+                                initAttr?.let { repTemplateInit = it }
+                                tsAttr?.let { repTimescale = it }
+                                durAttr?.let { repDuration = it }
+                                startAttr?.let { repStartNumber = it }
+                            } else if (inAdaptationSet) {
+                                mediaAttr?.let { setTemplateMedia = it }
+                                initAttr?.let { setTemplateInit = it }
+                                tsAttr?.let { setTimescale = it }
+                                durAttr?.let { setDuration = it }
+                                startAttr?.let { setStartNumber = it }
+                            }
+                        }
+                        "Initialization" -> {
+                            val srcUrl = parser.getAttributeValue(null, "sourceURL")
+                            if (!srcUrl.isNullOrBlank()) {
+                                if (inRepresentation) repTemplateInit = srcUrl else if (inAdaptationSet) setTemplateInit = srcUrl
+                            }
+                        }
+                        "SegmentURL" -> {
+                            val mediaUrl = parser.getAttributeValue(null, "media")
+                            if (!mediaUrl.isNullOrBlank()) {
+                                if (inRepresentation) repSegmentListUrls.add(mediaUrl) else if (inAdaptationSet) setSegmentListUrls.add(mediaUrl)
+                            }
                         }
                         "S" -> {
+                            val targetTimeline = if (inRepresentation) repTimelineTimes else setTimelineTimes
                             val t = parser.getAttributeValue(null, "t")?.toLongOrNull()
                             val d = parser.getAttributeValue(null, "d")?.toLongOrNull() ?: 0L
                             val r = parser.getAttributeValue(null, "r")?.toIntOrNull() ?: 0
-                            var cursor = t ?: (timelineTimes.lastOrNull()?.plus(d) ?: 0L)
-                            for (repeatIdx in 0..r) {
-                                timelineTimes.add(cursor)
+                            var cursor = t ?: if (inRepresentation) repTimelineNextTime else setTimelineNextTime
+                            val repeatCount = if (r >= 0) r else 0
+                            for (repeatIdx in 0..repeatCount) {
+                                targetTimeline.add(cursor)
                                 cursor += d
+                            }
+                            if (inRepresentation) {
+                                repTimelineNextTime = cursor
+                            } else {
+                                setTimelineNextTime = cursor
                             }
                         }
                         "BaseURL" -> {
                             val text = parser.nextText().trim()
                             if (text.isNotEmpty()) {
-                                val resolved = resolveUrl(mpdBaseUrl, text)
+                                val anchor = when {
+                                    !inAdaptationSet -> mpdBaseUrl
+                                    inRepresentation -> setBaseUrl ?: mpdBaseUrl
+                                    else -> mpdBaseUrl
+                                }
+                                val resolved = resolveUrl(anchor, text)
                                 baseUrls.add(resolved)
                                 if (!inAdaptationSet) {
                                     mpdBaseUrl = resolved
-                                } else if (currentRepId.isNotEmpty()) {
-                                    currentBaseInRep = resolved
+                                } else if (inRepresentation) {
+                                    repBaseUrl = resolved
                                 } else {
-                                    currentSetBaseUrl = resolved
+                                    setBaseUrl = resolved
                                 }
                             }
                         }
@@ -1749,26 +1867,31 @@ class MediaStreamParser(private val client: OkHttpClient) {
                     when (parser.name) {
                         "Representation" -> {
                             if (inAdaptationSet) {
+                                val effectiveIsAudio = isDashAudioTrack(repMime, repContentType, repCodecs, repHeight)
                                 candidates.add(
                                     DashCandidate(
-                                        isAudio = currentMime.startsWith("audio"),
-                                        bandwidth = currentBandwidth,
-                                        baseUrl = currentBaseInRep ?: currentSetBaseUrl,
-                                        initTemplate = currentTemplateInit,
-                                        mediaTemplate = currentTemplateMedia,
-                                        repId = currentRepId,
-                                        timescale = currentTimescale,
-                                        segDuration = currentDuration,
-                                        startNumber = currentStartNumber,
-                                        timeline = timelineTimes.toList(),
-                                        isProtected = currentSetProtected
+                                        isAudio = effectiveIsAudio,
+                                        codecs = repCodecs,
+                                        bandwidth = repBandwidth,
+                                        baseUrl = repBaseUrl ?: setBaseUrl,
+                                        initTemplate = repTemplateInit ?: setTemplateInit,
+                                        mediaTemplate = repTemplateMedia ?: setTemplateMedia,
+                                        repId = repId,
+                                        timescale = repTimescale ?: setTimescale,
+                                        segDuration = repDuration ?: setDuration,
+                                        startNumber = repStartNumber ?: setStartNumber,
+                                        timeline = if (repTimelineTimes.isNotEmpty()) repTimelineTimes.toList() else setTimelineTimes.toList(),
+                                        segmentListUrls = if (repSegmentListUrls.isNotEmpty()) repSegmentListUrls.toList() else setSegmentListUrls.toList(),
+                                        isProtected = repProtected
                                     )
                                 )
                             }
-                            currentRepId = ""
+                            inRepresentation = false
+                            repId = ""
                         }
                         "AdaptationSet" -> {
                             inAdaptationSet = false
+                            inRepresentation = false
                         }
                     }
                 }
@@ -1776,28 +1899,65 @@ class MediaStreamParser(private val client: OkHttpClient) {
             event = parser.next()
         }
 
+        fun expandDashTemplate(
+            template: String,
+            repIdVal: String,
+            bandwidthVal: Long,
+            numberVal: Int? = null,
+            timeVal: Long? = null
+        ): String {
+            var out = template
+                .replace("\$RepresentationID\$", repIdVal)
+                .replace("\$Bandwidth\$", bandwidthVal.toString())
+            if (numberVal != null) {
+                out = out.replace("\$Number\$", numberVal.toString())
+                out = Regex("\\\$Number%0(\\d+)d\\\$").replace(out) { m ->
+                    val width = m.groupValues[1].toIntOrNull() ?: 1
+                    numberVal.toString().padStart(width, '0')
+                }
+                out = out.replace("\$Number%d\$", numberVal.toString())
+            }
+            if (timeVal != null) {
+                out = out.replace("\$Time\$", timeVal.toString())
+                out = Regex("\\\$Time%0(\\d+)d\\\$").replace(out) { m ->
+                    val width = m.groupValues[1].toIntOrNull() ?: 1
+                    timeVal.toString().padStart(width, '0')
+                }
+                out = out.replace("\$Time%d\$", timeVal.toString())
+            }
+            return out
+        }
+
         fun buildCandidateUrls(cand: DashCandidate): Pair<String?, List<String>> {
             val base = cand.baseUrl ?: mpdBaseUrl
             val initUrl = cand.initTemplate
-                ?.replace("\$RepresentationID\$", cand.repId)
+                ?.let { expandDashTemplate(it, cand.repId, cand.bandwidth) }
                 ?.let { resolveUrl(base, it) }
-            val segUrls = if (cand.mediaTemplate == null) {
+            val segUrls = if (cand.segmentListUrls.isNotEmpty()) {
+                cand.segmentListUrls.map { resolveUrl(base, it) }
+            } else if (cand.mediaTemplate == null) {
                 emptyList()
             } else if (cand.timeline.isNotEmpty()) {
                 cand.timeline.mapIndexed { idx, timeVal ->
-                    val rel = cand.mediaTemplate
-                        .replace("\$RepresentationID\$", cand.repId)
-                        .replace("\$Time\$", timeVal.toString())
-                        .replace("\$Number\$", (cand.startNumber + idx).toString())
+                    val rel = expandDashTemplate(
+                        template = cand.mediaTemplate,
+                        repIdVal = cand.repId,
+                        bandwidthVal = cand.bandwidth,
+                        numberVal = cand.startNumber + idx,
+                        timeVal = timeVal
+                    )
                     resolveUrl(base, rel)
                 }
             } else if (cand.segDuration > 0 && periodDurationSec > 0) {
                 val segSec = cand.segDuration.toDouble() / cand.timescale.coerceAtLeast(1L)
                 val count = kotlin.math.ceil(periodDurationSec / segSec).toInt().coerceIn(1, 5000)
                 (0 until count).map { idx ->
-                    val rel = cand.mediaTemplate
-                        .replace("\$RepresentationID\$", cand.repId)
-                        .replace("\$Number\$", (cand.startNumber + idx).toString())
+                    val rel = expandDashTemplate(
+                        template = cand.mediaTemplate,
+                        repIdVal = cand.repId,
+                        bandwidthVal = cand.bandwidth,
+                        numberVal = cand.startNumber + idx
+                    )
                     resolveUrl(base, rel)
                 }
             } else {
@@ -1812,7 +1972,8 @@ class MediaStreamParser(private val client: OkHttpClient) {
             pool.firstOrNull { it.repId == preferredRepId }
         } else null
         val targetPool = if (preferAudio) {
-            pool.filter { it.isAudio }.ifEmpty { pool }
+            val audioAll = pool.filter { it.isAudio }.ifEmpty { pool }
+            audioAll.filter { isMuxerFriendlyAudioCodec(it.codecs) }.ifEmpty { audioAll }
         } else {
             pool.filter { !it.isAudio }.ifEmpty { pool }
         }
@@ -1820,7 +1981,9 @@ class MediaStreamParser(private val client: OkHttpClient) {
 
         if (best != null && !best.isProtected) {
             val bestAudio = if (!preferAudio && !best.isAudio) {
-                pool.filter { it.isAudio && !it.isProtected }.maxByOrNull { it.bandwidth }
+                val audioPool = pool.filter { it.isAudio && !it.isProtected }
+                val aacPool = audioPool.filter { isMuxerFriendlyAudioCodec(it.codecs) }
+                (aacPool.ifEmpty { audioPool }).maxByOrNull { it.bandwidth }
             } else null
 
             val (audioInitUrl, audioSegUrls) = if (bestAudio != null) {
@@ -1832,18 +1995,16 @@ class MediaStreamParser(private val client: OkHttpClient) {
                 bestAudio.baseUrl
             } else null
 
-            if (best.mediaTemplate != null) {
-                val (initUrl, segUrls) = buildCandidateUrls(best)
-                if (segUrls.isNotEmpty()) {
-                    return ParsedPlaylist.DashMedia(
-                        initUrl = initUrl,
-                        segmentUrls = segUrls,
-                        isAudio = best.isAudio,
-                        pairedAudioInitUrl = audioInitUrl,
-                        pairedAudioSegmentUrls = audioSegUrls,
-                        pairedAudioDirectUrl = audioDirectUrl
-                    )
-                }
+            val (initUrl, segUrls) = buildCandidateUrls(best)
+            if (segUrls.isNotEmpty()) {
+                return ParsedPlaylist.DashMedia(
+                    initUrl = initUrl,
+                    segmentUrls = segUrls,
+                    isAudio = best.isAudio,
+                    pairedAudioInitUrl = audioInitUrl,
+                    pairedAudioSegmentUrls = audioSegUrls,
+                    pairedAudioDirectUrl = audioDirectUrl
+                )
             }
 
             if (best.baseUrl != null && best.baseUrl != mpdUrl) {
