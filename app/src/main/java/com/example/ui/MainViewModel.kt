@@ -328,6 +328,19 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             return
         }
 
+        val isIgnoredYandexAsset = lower.contains("yastatic.net") ||
+            lower.contains("avatars.mds.yandex.net") ||
+            lower.contains("mc.yandex.") ||
+            lower.contains("passport.yandex.") ||
+            lower.contains("sso.yandex.") ||
+            lower.contains("log.strm.yandex.") ||
+            lower.contains("an.yandex.") ||
+            lower.contains("yandex.ru/clck") ||
+            lower.contains("/_next/static") ||
+            lower.contains("/manifest.json")
+
+        if (isIgnoredYandexAsset) return
+
         val hasDirectMediaHint = hintIsAudio ||
             MediaStreamParser.hasExplicitMediaExtension(normalizedUrl) ||
             MediaStreamParser.isAudioUrlHint(normalizedUrl) ||
@@ -337,14 +350,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             lower.contains("/stream/hls") ||
             lower.contains("/stream/progressive")
 
-        val isIgnoredYandexAsset = lower.contains("yastatic.net") ||
-            lower.contains("avatars.mds.yandex.net") ||
-            lower.contains("mc.yandex.") ||
-            lower.contains("passport.yandex.") ||
-            lower.contains("sso.yandex.") ||
-            lower.contains("/_next/static")
-
-        val needsContentTypeDiscovery = !hasDirectMediaHint && !isIgnoredYandexAsset && (
+        val needsContentTypeDiscovery = !hasDirectMediaHint && (
             lower.contains("mycdn.me") ||
                 lower.contains("okcdn") ||
                 lower.contains("yandex.net") ||
@@ -691,6 +697,12 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                                     } else item
                                 }
                             )
+                        }
+                    }
+
+                    is StreamInspectionResult.NotMedia -> {
+                        _detectedStreams.update { current ->
+                            current.filterNot { it.url == resourceUrl }
                         }
                     }
                 }

@@ -54,6 +54,8 @@ sealed class StreamInspectionResult {
         val isAudioOnly: Boolean = false,
         val isDrmProtected: Boolean = false
     ) : StreamInspectionResult()
+
+    data object NotMedia : StreamInspectionResult()
 }
 
 data class StreamQualityOption(
@@ -196,7 +198,8 @@ class MediaStreamParser(private val client: OkHttpClient) {
                 l.contains("mp3-preview") ||
                 l.contains("get-mp3") ||
                 l.contains("vkuseraudio") ||
-                l.contains("mds.yandex.net") ||
+                (!l.contains("avatars.mds.yandex.net") && l.contains("mds.yandex.net") &&
+                    (l.contains("get-mp3") || l.contains("/audio") || l.contains("/music") || l.contains("codec="))) ||
                 l.contains("bcbits.com/stream") ||
                 l.contains("dzcdn.net/stream")
         }
@@ -494,6 +497,9 @@ class MediaStreamParser(private val client: OkHttpClient) {
                     ProbedMediaType(ct, "webm", isAudio = false, isMedia = true, isHtml = false)
                 ct.startsWith("video/") ->
                     ProbedMediaType(ct, "mp4", isAudio = false, isMedia = true, isHtml = false)
+                ct.startsWith("image/") || ct.startsWith("font/") || ct.contains("javascript") ||
+                    ct == "text/css" || ct.contains("application/json") || ct.startsWith("text/") ->
+                    ProbedMediaType(ct, "other", isAudio = false, isMedia = false, isHtml = false)
                 else -> null
             }
         }
@@ -535,7 +541,10 @@ class MediaStreamParser(private val client: OkHttpClient) {
         var audioOnly = isAudioFormat(format) || isAudioUrlHint(cleanStreamUrl)
         if (!hasExplicitMediaExtension(cleanStreamUrl)) {
             val probedType = probeContentTypeInfo(cleanStreamUrl, referer, userAgent)
-            if (probedType != null && probedType.isMedia) {
+            if (probedType != null) {
+                if (!probedType.isMedia) {
+                    return StreamInspectionResult.NotMedia
+                }
                 format = probedType.formatTag
                 audioOnly = probedType.isAudio || audioOnly
             }

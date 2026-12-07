@@ -9,6 +9,7 @@ import android.webkit.ConsoleMessage
 import android.webkit.JavascriptInterface
 import android.webkit.PermissionRequest
 import android.webkit.RenderProcessGoneDetail
+import android.webkit.ServiceWorkerController
 import android.webkit.SslErrorHandler
 import android.webkit.WebChromeClient
 import android.webkit.WebResourceError
@@ -134,11 +135,49 @@ fun WebBrowserExtractorScreen(
     var pageErrorMessage by remember { mutableStateOf<String?>(null) }
     var isBlankPageHintVisible by remember { mutableStateOf(false) }
     var lastJsError by remember { mutableStateOf<String?>(null) }
+    var isWebViewDisposed by remember { mutableStateOf(false) }
 
     val latestOnResourceSeen by rememberUpdatedState(onResourceSeen)
     val latestOnPageTitleChanged by rememberUpdatedState(onPageTitleChanged)
     val latestPageUrl by rememberUpdatedState(currentPageUrl)
     val latestPageTitle by rememberUpdatedState(currentPageTitle)
+
+    val compatShimJs = remember {
+        """
+        (function() {
+            if (window.__vdCompatInstalled) return;
+            window.__vdCompatInstalled = true;
+            try {
+                if (typeof window.Notification === 'undefined') {
+                    var N = function() {};
+                    N.permission = 'denied';
+                    N.requestPermission = function() { return Promise.resolve('denied'); };
+                    window.Notification = N;
+                }
+            } catch(e) {}
+            try {
+                if (typeof window.chrome === 'undefined') {
+                    window.chrome = { runtime: {} };
+                }
+            } catch(e) {}
+            try {
+                function reportJsErr(msg) {
+                    if (!msg) return;
+                    if (window.AndroidMediaBridge && AndroidMediaBridge.onJsError) {
+                        AndroidMediaBridge.onJsError(String(msg).slice(0, 160));
+                    }
+                }
+                window.addEventListener('error', function(ev) {
+                    if (ev && ev.message) reportJsErr(ev.message);
+                });
+                window.addEventListener('unhandledrejection', function(ev) {
+                    var r = ev && ev.reason;
+                    if (r) reportJsErr(r.message || String(r));
+                });
+            } catch(e) {}
+        })();
+        """.trimIndent()
+    }
 
     val snifferJs = remember {
         """
@@ -172,6 +211,7 @@ fun WebBrowserExtractorScreen(
                 if (!u || typeof u !== 'string') return false;
                 var l = u.toLowerCase();
                 if (l.indexOf('http') !== 0) return false;
+                if (l.indexOf('avatars.mds.yandex.net') !== -1 || l.indexOf('yastatic.net') !== -1) return false;
                 if (/\.(js|css|png|jpg|jpeg|gif|webp|svg|woff2?|ttf|ico)(\?|${'$'})/i.test(l)) return false;
                 return /\.(m3u8|mpd|mp4|mp3|m4a|webm|aac|ogg|opus|flac|wav)(\?|${'$'}|#)/i.test(l)
                     || l.indexOf('videoplayback') !== -1
@@ -184,23 +224,24 @@ fun WebBrowserExtractorScreen(
                     || l.indexOf('mycdn.me') !== -1
                     || l.indexOf('okcdn') !== -1
                     || l.indexOf('strm.yandex') !== -1
-                    || l.indexOf('mds.yandex.net') !== -1
+                    || (l.indexOf('mds.yandex.net') !== -1 && (l.indexOf('get-mp3') !== -1 || l.indexOf('/audio') !== -1))
                     || l.indexOf('userapi.com') !== -1
                     || l.indexOf('mime=audio') !== -1
                     || l.indexOf('mime%3daudio') !== -1;
             }
             function isAudioUrlHint(u) {
                 var l = (u || '').toLowerCase();
+                if (l.indexOf('avatars.mds.yandex.net') !== -1) return false;
                 return /\.(mp3|m4a|aac|ogg|opus|flac|wav)(\?|${'$'})/i.test(l)
                     || l.indexOf('mime=audio') !== -1
                     || l.indexOf('mime%3daudio') !== -1
                     || l.indexOf('mp3-preview') !== -1
                     || l.indexOf('get-mp3') !== -1
                     || l.indexOf('vkuseraudio') !== -1
-                    || l.indexOf('mds.yandex.net') !== -1
+                    || (l.indexOf('mds.yandex.net') !== -1 && (l.indexOf('get-mp3') !== -1 || l.indexOf('/audio') !== -1))
                     || l.indexOf('bcbits.com/stream') !== -1
                     || l.indexOf('dzcdn.net/stream') !== -1
-                    || (l.indexOf('audio') !== -1 && (l.indexOf('mycdn.me') !== -1 || l.indexOf('okcdn') !== -1 || l.indexOf('sndcdn') !== -1));
+                    || (l.indexOf('audio') !== -1 && (l.indexOf('mycdn.me') !== -1 || l.indexOf('okcdn') !== -1 || l.indexOf('sndcdn.com') !== -1));
             }
             function scanYoutubePlayerData(obj) {
                 try {
@@ -256,6 +297,7 @@ fun WebBrowserExtractorScreen(
                     }
                 } catch(e) {}
             }
+            window.__vdSnifferScan = scanDomAndPerf;
             if (!window.__vdSnifferInstalled) {
                 window.__vdSnifferInstalled = true;
                 try {
@@ -264,10 +306,14 @@ fun WebBrowserExtractorScreen(
                         Object.defineProperty(HTMLMediaElement.prototype, 'src', {
                             configurable: true,
                             enumerable: desc.enumerable,
-                            get: function() { return desc.get.call(this); },
+                            get: function() {
+                                return desc.get ? desc.get.call(this) : (this.getAttribute('src') || '');
+                            },
                             set: function(val) {
-                                var isAud = (this.tagName === 'AUDIO');
-                                if (val) report(val, isAud);
+                                try {
+                                    var isAud = (this.tagName === 'AUDIO');
+                                    if (val) report(val, isAud);
+                                } catch(e) {}
                                 return desc.set.call(this, val);
                             }
                         });
@@ -276,37 +322,46 @@ fun WebBrowserExtractorScreen(
                 try {
                     var origPlay = HTMLMediaElement.prototype.play;
                     HTMLMediaElement.prototype.play = function() {
-                        var u = this.currentSrc || this.src;
-                        var isAud = (this.tagName === 'AUDIO');
-                        if (u) report(u, isAud);
+                        try {
+                            var u = this.currentSrc || this.src;
+                            var isAud = (this.tagName === 'AUDIO');
+                            if (u) report(u, isAud);
+                        } catch(e) {}
                         return origPlay.apply(this, arguments);
                     };
                     var origLoad = HTMLMediaElement.prototype.load;
                     HTMLMediaElement.prototype.load = function() {
-                        var u = this.currentSrc || this.src;
-                        var isAud = (this.tagName === 'AUDIO');
-                        if (u) report(u, isAud);
+                        try {
+                            var u = this.currentSrc || this.src;
+                            var isAud = (this.tagName === 'AUDIO');
+                            if (u) report(u, isAud);
+                        } catch(e) {}
                         return origLoad.apply(this, arguments);
                     };
                 } catch(e) {}
                 if (window.fetch) {
                     var origFetch = window.fetch;
                     window.fetch = function() {
-                        var p = origFetch.apply(this, arguments);
-                        p.then(function(resp) {
-                            try {
-                                if (!resp) return;
-                                var rUrl = resp.url || '';
-                                var rl = rUrl.toLowerCase();
-                                var ct = (resp.headers && resp.headers.get ? (resp.headers.get('content-type') || '') : '').toLowerCase();
-                                if (ct.indexOf('audio/') === 0 || ct.indexOf('video/') === 0 || ct.indexOf('mpegurl') !== -1 || ct.indexOf('dash+xml') !== -1) {
-                                    report(rUrl, ct.indexOf('audio/') === 0);
-                                } else if (ct.indexOf('json') !== -1 && resp.ok && resp.type !== 'opaque' && !resp.bodyUsed &&
-                                    rl.indexOf('/_next/static') === -1 && rl.indexOf('metrika') === -1 && rl.indexOf('mc.yandex') === -1 && rl.indexOf('sentry') === -1) {
-                                    resp.clone().text().then(scanJsonText).catch(function(){});
-                                }
-                            } catch(e) {}
-                        }).catch(function(){});
+                        var p = origFetch.apply(window, arguments);
+                        try {
+                            p.then(function(resp) {
+                                try {
+                                    if (!resp) return;
+                                    var rUrl = resp.url || '';
+                                    var rl = rUrl.toLowerCase();
+                                    var ct = (resp.headers && resp.headers.get ? (resp.headers.get('content-type') || '') : '').toLowerCase();
+                                    if (ct.indexOf('audio/') === 0 || ct.indexOf('video/') === 0 || ct.indexOf('mpegurl') !== -1 || ct.indexOf('dash+xml') !== -1) {
+                                        report(rUrl, ct.indexOf('audio/') === 0);
+                                    } else if (ct.indexOf('json') !== -1 && resp.ok && resp.type !== 'opaque' && !resp.bodyUsed &&
+                                        rl.indexOf('/_next/') === -1 && rl.indexOf('yastatic') === -1 &&
+                                        rl.indexOf('metrika') === -1 && rl.indexOf('mc.yandex') === -1 &&
+                                        rl.indexOf('passport') === -1 && rl.indexOf('sso.') === -1 &&
+                                        rl.indexOf('sentry') === -1 && rl.indexOf('manifest') === -1) {
+                                        resp.clone().text().then(scanJsonText).catch(function(){});
+                                    }
+                                } catch(e) {}
+                            }).catch(function(){});
+                        } catch(e) {}
                         return p;
                     };
                 }
@@ -353,13 +408,21 @@ fun WebBrowserExtractorScreen(
                 .replace("; wv", "")
                 .replace("Version/4.0 ", "")
                 .ifBlank { MediaStreamParser.DEFAULT_USER_AGENT }
+            runCatching {
+                ServiceWorkerController.getInstance().serviceWorkerWebSettings.apply {
+                    allowContentAccess = true
+                    allowFileAccess = true
+                    blockNetworkLoads = false
+                    cacheMode = WebSettings.LOAD_DEFAULT
+                }
+            }
             settings.apply {
                 javaScriptEnabled = true
                 domStorageEnabled = true
                 databaseEnabled = true
                 allowContentAccess = true
                 allowFileAccess = true
-                javaScriptCanOpenWindowsAutomatically = true
+                javaScriptCanOpenWindowsAutomatically = false
                 setSupportMultipleWindows(false)
                 mediaPlaybackRequiresUserGesture = false
                 mixedContentMode = WebSettings.MIXED_CONTENT_ALWAYS_ALLOW
@@ -367,6 +430,9 @@ fun WebBrowserExtractorScreen(
                 loadsImagesAutomatically = true
                 blockNetworkLoads = false
                 setNeedInitialFocus(true)
+                setSupportZoom(true)
+                builtInZoomControls = true
+                displayZoomControls = false
                 loadWithOverviewMode = true
                 useWideViewPort = true
                 userAgentString = realSystemUa
@@ -388,6 +454,14 @@ fun WebBrowserExtractorScreen(
                             )
                         }
                     }
+
+                    @JavascriptInterface
+                    fun onJsError(message: String?) {
+                        val clean = message?.trim()?.take(140)
+                        if (!clean.isNullOrBlank() && lastJsError == null) {
+                            lastJsError = clean
+                        }
+                    }
                 },
                 "AndroidMediaBridge"
             )
@@ -400,6 +474,67 @@ fun WebBrowserExtractorScreen(
     val desktopBrowserUa = remember(mobileBrowserUa) {
         val chromeVer = Regex("""Chrome/([0-9.]+)""").find(mobileBrowserUa)?.groupValues?.getOrNull(1) ?: "131.0.0.0"
         "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/$chromeVer Safari/537.36"
+    }
+
+    val visibleUiCheckJs = remember {
+        """
+        (function(){
+            var b = document.body;
+            if (!b) return 0;
+            var vw = window.innerWidth || document.documentElement.clientWidth || 360;
+            var vh = window.innerHeight || document.documentElement.clientHeight || 640;
+            function isVis(el) {
+                if (!el || el.nodeType !== 1) return false;
+                var st = window.getComputedStyle(el);
+                if (!st || st.display === 'none' || st.visibility === 'hidden' || parseFloat(st.opacity) <= 0.05) return false;
+                var r = el.getBoundingClientRect();
+                return r.width > 1 && r.height > 1 && r.bottom > 0 && r.top < vh && r.right > 0 && r.left < vw;
+            }
+            var textChars = 0;
+            try {
+                var w = document.createTreeWalker(b, NodeFilter.SHOW_TEXT, null, false);
+                var n;
+                while ((n = w.nextNode())) {
+                    var txt = (n.nodeValue || '').trim();
+                    if (!txt) continue;
+                    var p = n.parentElement;
+                    if (!p) continue;
+                    var tag = p.tagName;
+                    if (tag === 'SCRIPT' || tag === 'STYLE' || tag === 'NOSCRIPT' || tag === 'TEMPLATE') continue;
+                    if (isVis(p)) {
+                        textChars += txt.length;
+                        if (textChars >= 12) break;
+                    }
+                }
+            } catch(e) {}
+            var uiCount = 0;
+            try {
+                var els = b.querySelectorAll('a,button,input,img,video,canvas,h1,h2,h3');
+                for (var i = 0; i < els.length; i++) {
+                    var el = els[i];
+                    var r = el.getBoundingClientRect();
+                    if (r.width >= 16 && r.height >= 16 && isVis(el)) {
+                        uiCount++;
+                        if (uiCount >= 2) break;
+                    }
+                }
+            } catch(e) {}
+            return (textChars >= 12 || uiCount >= 2) ? 1 : 0;
+        })()
+        """.trimIndent()
+    }
+
+    fun evaluateVisibleContent() {
+        if (isWebViewDisposed) return
+        runCatching {
+            webView.evaluateJavascript(visibleUiCheckJs) { result ->
+                if (isWebViewDisposed) return@evaluateJavascript
+                val hasContent = result?.trim()?.toIntOrNull() ?: 1
+                if (pageErrorMessage == null) {
+                    isBlankPageHintVisible = hasContent == 0
+                }
+            }
+        }
     }
 
     fun applyDesktopModeAndReload(enableDesktop: Boolean) {
@@ -426,16 +561,31 @@ fun WebBrowserExtractorScreen(
         }
     }
 
-    LaunchedEffect(currentPageUrl, loadProgress, pageErrorMessage) {
-        if (loadProgress == 100 && pageErrorMessage == null) {
+    val pageScopeKey = remember(currentPageUrl) {
+        runCatching {
+            val u = Uri.parse(currentPageUrl)
+            "${u.host.orEmpty()}${u.path.orEmpty()}"
+        }.getOrDefault(currentPageUrl)
+    }
+
+    LaunchedEffect(pageScopeKey, pageErrorMessage) {
+        if (pageErrorMessage == null) {
+            delay(5500L)
+            if (pageErrorMessage == null) {
+                evaluateVisibleContent()
+            }
             delay(3500L)
-            webView.evaluateJavascript(
-                "(function(){ var b = document.body; if(!b) return 0; var t = (b.innerText || '').trim().length; var m = b.querySelectorAll('video,audio').length; return (t >= 15 || m > 0) ? 1 : 0; })()"
-            ) { result ->
-                val hasContent = result?.trim()?.toIntOrNull() ?: 1
-                if (hasContent == 0 && pageErrorMessage == null) {
-                    isBlankPageHintVisible = true
-                }
+            if (pageErrorMessage == null) {
+                evaluateVisibleContent()
+            }
+        }
+    }
+
+    LaunchedEffect(loadProgress, pageErrorMessage) {
+        if (loadProgress == 100 && pageErrorMessage == null) {
+            delay(2500L)
+            if (pageErrorMessage == null) {
+                evaluateVisibleContent()
             }
         }
     }
@@ -450,6 +600,7 @@ fun WebBrowserExtractorScreen(
 
     DisposableEffect(Unit) {
         onDispose {
+            isWebViewDisposed = true
             webView.stopLoading()
             webView.destroy()
         }
@@ -608,7 +759,9 @@ fun WebBrowserExtractorScreen(
                             ): Boolean {
                                 val uri = request?.url ?: return false
                                 val scheme = uri.scheme?.lowercase().orEmpty()
-                                if (scheme == "http" || scheme == "https") {
+                                if (scheme == "http" || scheme == "https" || scheme == "about" ||
+                                    scheme == "data" || scheme == "blob" || scheme == "javascript"
+                                ) {
                                     return false
                                 }
                                 if (scheme == "intent") {
@@ -631,11 +784,14 @@ fun WebBrowserExtractorScreen(
                                     addressText = url
                                     pageErrorMessage = null
                                     isBlankPageHintVisible = false
+                                    lastJsError = null
                                 }
+                                view?.evaluateJavascript(compatShimJs, null)
                             }
 
                             override fun onPageCommitVisible(view: WebView?, url: String?) {
                                 super.onPageCommitVisible(view, url)
+                                view?.evaluateJavascript(compatShimJs, null)
                                 view?.evaluateJavascript(snifferJs, null)
                             }
 
@@ -645,7 +801,10 @@ fun WebBrowserExtractorScreen(
                                     currentPageUrl = url
                                     addressText = url
                                 }
-                                view?.evaluateJavascript(snifferJs, null)
+                                view?.evaluateJavascript(
+                                    "if(window.__vdSnifferScan){window.__vdSnifferScan();}",
+                                    null
+                                )
                             }
 
                             override fun shouldInterceptRequest(
@@ -656,7 +815,7 @@ fun WebBrowserExtractorScreen(
                                 val isPost = request?.method?.equals("POST", ignoreCase = true) == true
                                 if (resUrl != null && !isPost) {
                                     val ua = request.requestHeaders?.get("User-Agent")
-                                        ?: mobileBrowserUa
+                                        ?: if (isDesktopMode) desktopBrowserUa else mobileBrowserUa
                                     latestOnResourceSeen(resUrl, latestPageUrl, latestPageTitle, ua, false)
                                 }
                                 return super.shouldInterceptRequest(view, request)
@@ -664,6 +823,7 @@ fun WebBrowserExtractorScreen(
 
                             override fun onPageFinished(view: WebView?, url: String?) {
                                 super.onPageFinished(view, url)
+                                view?.evaluateJavascript(compatShimJs, null)
                                 view?.evaluateJavascript(snifferJs, null)
                             }
 
@@ -701,10 +861,15 @@ fun WebBrowserExtractorScreen(
                                 errorResponse: WebResourceResponse?
                             ) {
                                 super.onReceivedHttpError(view, request, errorResponse)
+                                val status = errorResponse?.statusCode ?: 0
                                 if (request?.isForMainFrame == true) {
-                                    val status = errorResponse?.statusCode ?: 0
                                     if (status >= 400) {
                                         pageErrorMessage = "HTTP $status (${request.url?.host ?: currentPageUrl})"
+                                    }
+                                } else if (status >= 400 && lastJsError == null) {
+                                    val host = request?.url?.host.orEmpty().lowercase()
+                                    if (host.isNotBlank() && !host.contains("mc.yandex") && !host.contains("google-analytics")) {
+                                        lastJsError = "HTTP $status ($host)"
                                     }
                                 }
                             }
