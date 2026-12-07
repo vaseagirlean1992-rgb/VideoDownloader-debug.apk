@@ -326,12 +326,46 @@ class MediaStreamParser(private val client: OkHttpClient) {
             "ell" to ("EL" to "Ελληνικά")
         )
 
-        fun normalizeLanguageCode(rawLang: String?): String {
+        fun inferLanguageFromFreeText(rawText: String?): Pair<String, String>? {
+            val clean = rawText.orEmpty().trim()
+            if (clean.isBlank()) return null
+            val lower = clean.lowercase()
+            ISO_LANGUAGE_MAP[lower]?.let { (code, name) ->
+                return code.lowercase() to "$code • $name"
+            }
+            return when {
+                lower.contains("рус") || lower.contains("russian") || lower == "ru" ->
+                    "ru" to "RU • $clean"
+                lower.contains("angl") || lower.contains("english") || lower == "en" ->
+                    "en" to "EN • $clean"
+                lower.contains("român") || lower.contains("roman") || lower == "ro" ->
+                    "ro" to "RO • $clean"
+                lower.contains("укра") || lower.contains("ukrain") || lower == "uk" ->
+                    "uk" to "UK • $clean"
+                lower.contains("исп") || lower.contains("espan") || lower.contains("spanish") ->
+                    "es" to "ES • $clean"
+                lower.contains("фран") || lower.contains("franç") || lower.contains("french") ->
+                    "fr" to "FR • $clean"
+                lower.contains("нем") || lower.contains("deutsch") || lower.contains("german") ->
+                    "de" to "DE • $clean"
+                lower.contains("итал") || lower.contains("italian") ->
+                    "it" to "IT • $clean"
+                lower.contains("туре") || lower.contains("türk") || lower.contains("turk") ->
+                    "tr" to "TR • $clean"
+                lower.contains("пол") || lower.contains("polsk") || lower.contains("polish") ->
+                    "pl" to "PL • $clean"
+                else -> null
+            }
+        }
+
+        fun normalizeLanguageCode(rawLang: String?, rawName: String? = null): String {
             val base = rawLang.orEmpty().trim().lowercase()
                 .substringBefore('-')
                 .substringBefore('_')
-            if (base.isBlank() || base == "und" || base == "unk") return ""
-            return ISO_LANGUAGE_MAP[base]?.first?.lowercase() ?: base.take(3)
+            if (base.isNotBlank() && base != "und" && base != "unk") {
+                return ISO_LANGUAGE_MAP[base]?.first?.lowercase() ?: base.take(3)
+            }
+            return inferLanguageFromFreeText(rawName)?.first ?: ""
         }
 
         fun formatAudioLanguageTag(
@@ -351,11 +385,16 @@ class MediaStreamParser(private val client: OkHttpClient) {
                 else -> ""
             }
             val known = ISO_LANGUAGE_MAP[langBase]
-            val codeUpper = known?.first ?: if (langBase.isNotBlank() && langBase != "und" && langBase != "unk") {
-                langBase.uppercase().take(3)
-            } else {
-                ""
-            }
+            val inferred = if (known == null && (langBase.isBlank() || langBase == "und" || langBase == "unk")) {
+                inferLanguageFromFreeText(cleanName)
+            } else null
+            val codeUpper = known?.first
+                ?: inferred?.first?.uppercase()
+                ?: if (langBase.isNotBlank() && langBase != "und" && langBase != "unk") {
+                    langBase.uppercase().take(3)
+                } else {
+                    ""
+                }
             val displayName = when {
                 cleanName.isNotBlank() -> cleanName
                 known != null -> known.second
@@ -376,7 +415,7 @@ class MediaStreamParser(private val client: OkHttpClient) {
         }
 
         fun inferAudioLanguageFromUrl(url: String): Pair<String, String> {
-            val qMatch = Regex("""[?&](?:lang|language|audio_lang|alang)=([a-zA-Z]{2,3})(?:[&-]|$)""", RegexOption.IGNORE_CASE)
+            val qMatch = Regex("""[?&](?:lang|language|audio_lang|alang|audio)=([a-zA-Z]{2,3})(?:[&-]|$)""", RegexOption.IGNORE_CASE)
                 .find(url)?.groupValues?.getOrNull(1)
             if (!qMatch.isNullOrBlank()) {
                 val code = normalizeLanguageCode(qMatch)
@@ -1217,7 +1256,7 @@ class MediaStreamParser(private val client: OkHttpClient) {
                     else -> 0
                 }
                 val (inferredCode, inferredLabel) = inferAudioLanguageFromUrl(resolved)
-                val normCode = normalizeLanguageCode(lang).ifBlank { inferredCode }
+                val normCode = normalizeLanguageCode(lang, name).ifBlank { inferredCode }
                 val roleHint = if (characteristics.contains("describes-video", ignoreCase = true)) "description" else null
                 val langLabel = formatAudioLanguageTag(lang.ifBlank { normCode }, name, roleHint).ifBlank { inferredLabel }
                 entries.add(
@@ -1396,7 +1435,9 @@ class MediaStreamParser(private val client: OkHttpClient) {
                             targetUrl = resolved,
                             formatTag = if (h > 0) "${h}p • m3u8" else "m3u8",
                             audioBitrateKbps = matchedAudio?.kbps ?: 0,
-                            pairedAudioUrl = matchedAudio?.url
+                            pairedAudioUrl = matchedAudio?.url,
+                            audioLanguageLabel = matchedAudio?.languageLabel.orEmpty(),
+                            languageCode = matchedAudio?.languageCode.orEmpty()
                         )
                     )
                 }
@@ -1624,7 +1665,7 @@ class MediaStreamParser(private val client: OkHttpClient) {
                             val isAudio = isDashAudioTrack(repMime, repContentType, repCodecs, h) || (setHasAudioConfig && h == 0 && !repMime.startsWith("video"))
                             if (!repProtected && preferAudio == isAudio && repId.isNotEmpty()) {
                                 val audioKbps = if (isAudio && bw > 0) normalizeAudioBitrateKbps((bw / 1000).toInt()) else 0
-                                val langCode = if (isAudio) normalizeLanguageCode(repLang) else ""
+                                val langCode = if (isAudio) normalizeLanguageCode(repLang, setLabel) else ""
                                 val langLabel = if (isAudio) formatAudioLanguageTag(repLang, setLabel, setRole) else ""
                                 val label = when {
                                     isAudio && langLabel.isNotBlank() && audioKbps > 0 -> "$langLabel • $audioKbps kbps"

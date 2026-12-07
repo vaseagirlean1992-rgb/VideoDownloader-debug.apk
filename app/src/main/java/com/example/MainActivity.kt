@@ -176,8 +176,8 @@ private fun VideoDownloaderRoot(viewModel: MainViewModel) {
                 preferredOutputType = selectedOutputType,
                 detectedStreams = detectedStreams,
                 autoCloseOnDetect = settings.autoCloseBrowserOnDetect,
-                onResourceSeen = { resUrl, pageUrl, pageTitle, ua, hintIsAudio ->
-                    viewModel.onWebResourceSeen(resUrl, pageUrl, pageTitle, ua, hintIsAudio)
+                onResourceSeen = { resUrl, pageUrl, pageTitle, ua, hintIsAudio, hintLang ->
+                    viewModel.onWebResourceSeen(resUrl, pageUrl, pageTitle, ua, hintIsAudio, hintLang)
                 },
                 onPageTitleChanged = { viewModel.updateBrowserPageTitle(it) },
                 onDownloadStream = { stream, outType ->

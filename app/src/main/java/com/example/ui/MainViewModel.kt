@@ -451,7 +451,8 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         pageUrl: String,
         pageTitle: String,
         userAgent: String?,
-        hintIsAudio: Boolean = false
+        hintIsAudio: Boolean = false,
+        hintLanguage: String? = null
     ) {
         val rawLower = resourceUrl.lowercase()
         if (!rawLower.startsWith("http://") && !rawLower.startsWith("https://")) return
@@ -537,18 +538,30 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         val cleanTitle = pageTitle.ifBlank { _browserTitle.value }
             .ifBlank { Uri.parse(pageUrl).host ?: "Captured Media" }
 
+        val resolvedHintCode = MediaStreamParser.normalizeLanguageCode(hintLanguage, hintLanguage)
+        val resolvedHintLabel = if (!hintLanguage.isNullOrBlank()) {
+            MediaStreamParser.formatAudioLanguageTag(
+                if (resolvedHintCode.isNotBlank()) resolvedHintCode else hintLanguage,
+                if (hintLanguage.length > 3) hintLanguage else null
+            )
+        } else ""
+
         if (expandedMasterUrls.contains(normalizedUrl)) return
         if (!seenStreamUrls.add(normalizedUrl)) {
-            // Refresh track title from mediaSession or promote audio hint if JS Audio hook arrives slightly after shouldInterceptRequest
+            // Refresh track title from mediaSession, audio hint, or newly discovered language hint
             _detectedStreams.update { cur ->
                 cur.map { item ->
                     if (item.url == normalizedUrl) {
                         val updatedTitle = if (cleanTitle.contains(" - ") && !item.title.contains(" - ")) cleanTitle else item.title
                         val promotedAudio = hintIsAudio && !item.isAudioOnly && item.height == 0
+                        val nextLangLabel = item.audioLanguage.ifBlank { resolvedHintLabel }
+                        val nextLangCode = item.languageCode.ifBlank { resolvedHintCode }
                         item.copy(
                             title = updatedTitle,
                             isAudioOnly = item.isAudioOnly || promotedAudio,
-                            formatTag = if (promotedAudio && item.formatTag == "mp4") "mp3" else item.formatTag
+                            formatTag = if (promotedAudio && item.formatTag == "mp4") "mp3" else item.formatTag,
+                            audioLanguage = nextLangLabel,
+                            languageCode = nextLangCode
                         )
                     } else item
                 }
@@ -570,7 +583,9 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                     cleanTitle = cleanTitle,
                     userAgent = userAgent,
                     forcedFormat = probedType.formatTag,
-                    forcedAudioOnly = probedType.isAudio
+                    forcedAudioOnly = probedType.isAudio,
+                    hintLangLabel = resolvedHintLabel,
+                    hintLangCode = resolvedHintCode
                 )
             }
             return
@@ -582,7 +597,9 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             cleanTitle = cleanTitle,
             userAgent = userAgent,
             forcedFormat = null,
-            forcedAudioOnly = hintIsAudio
+            forcedAudioOnly = hintIsAudio,
+            hintLangLabel = resolvedHintLabel,
+            hintLangCode = resolvedHintCode
         )
     }
 
@@ -592,7 +609,9 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         cleanTitle: String,
         userAgent: String?,
         forcedFormat: String?,
-        forcedAudioOnly: Boolean
+        forcedAudioOnly: Boolean,
+        hintLangLabel: String = "",
+        hintLangCode: String = ""
     ) {
         val fmt = forcedFormat ?: MediaStreamParser.detectFormatFromUrl(resourceUrl)
         val isAudio = forcedAudioOnly || MediaStreamParser.isAudioFormat(fmt) || MediaStreamParser.isAudioUrlHint(resourceUrl)
@@ -600,9 +619,13 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         val mapped = variantMetadataMap[resourceUrl]
         val inferredH = mapped?.height ?: if (isAudio) 0 else MediaStreamParser.inferHeightFromUrl(resourceUrl)
         val inferredAudioKbps = mapped?.audioBitrateKbps ?: if (isAudio) MediaStreamParser.inferAudioBitrateFromUrl(resourceUrl) else 0
-        val (urlLangCode, urlLangLabel) = if (isAudio) MediaStreamParser.inferAudioLanguageFromUrl(resourceUrl) else ("" to "")
-        val resolvedLangLabel = mapped?.audioLanguageLabel?.takeIf { it.isNotBlank() } ?: urlLangLabel
-        val resolvedLangCode = mapped?.languageCode?.takeIf { it.isNotBlank() } ?: urlLangCode
+        val (urlLangCode, urlLangLabel) = MediaStreamParser.inferAudioLanguageFromUrl(resourceUrl)
+        val resolvedLangLabel = mapped?.audioLanguageLabel?.takeIf { it.isNotBlank() }
+            ?: hintLangLabel.takeIf { it.isNotBlank() }
+            ?: urlLangLabel
+        val resolvedLangCode = mapped?.languageCode?.takeIf { it.isNotBlank() }
+            ?: hintLangCode.takeIf { it.isNotBlank() }
+            ?: urlLangCode
         val initialLabel = when {
             mapped != null -> mapped.titleLabel
             isAudio && resolvedLangLabel.isNotBlank() && inferredAudioKbps > 0 -> "$resolvedLangLabel • $inferredAudioKbps kbps"
@@ -700,6 +723,12 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                                     if ((resolvedAudioKbps == 0 && pairedAudio.isNullOrBlank()) || variant.contentLengthBytes == 0L) {
                                         variantsToProbeAudio.add(variant.targetUrl to variant.bandwidthBps)
                                     }
+                                    val masterParentLang = current.firstOrNull { it.url == resourceUrl }?.audioLanguage.orEmpty()
+                                    val masterParentCode = current.firstOrNull { it.url == resourceUrl }?.languageCode.orEmpty()
+                                    val singleTrackLang = if (distinctAudioTracks.size == 1) distinctAudioTracks.first().audioLanguageLabel else ""
+                                    val singleTrackCode = if (distinctAudioTracks.size == 1) distinctAudioTracks.first().languageCode else ""
+                                    val resolvedVariantLang = variant.audioLanguageLabel.ifBlank { singleTrackLang }.ifBlank { masterParentLang }
+                                    val resolvedVariantCode = variant.languageCode.ifBlank { singleTrackCode }.ifBlank { masterParentCode }
                                     val updatedStream = DetectedStream(
                                         url = variant.targetUrl,
                                         title = cleanTitle,
@@ -713,6 +742,8 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                                         isProbing = false,
                                         isMultiVariant = false,
                                         isAudioOnly = isAudio,
+                                        audioLanguage = resolvedVariantLang,
+                                        languageCode = resolvedVariantCode,
                                         availableAudioTracks = distinctAudioTracks,
                                         pairedAudioUrl = pairedAudio,
                                         refererUrl = pageUrl,
@@ -844,6 +875,8 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                                                 sizeBytes = only?.contentLengthBytes?.takeIf { it > 0L } ?: item.sizeBytes,
                                                 durationSec = only?.durationSec?.takeIf { it > 0.0 } ?: item.durationSec,
                                                 qualityLabel = only?.titleLabel ?: item.qualityLabel,
+                                                audioLanguage = only?.audioLanguageLabel?.ifBlank { bestAudioOption?.audioLanguageLabel.orEmpty() }?.ifBlank { item.audioLanguage } ?: item.audioLanguage,
+                                                languageCode = only?.languageCode?.ifBlank { bestAudioOption?.languageCode.orEmpty() }?.ifBlank { item.languageCode } ?: item.languageCode,
                                                 availableAudioTracks = distinctAudioTracks,
                                                 pairedAudioUrl = only?.pairedAudioUrl ?: bestAudioOption?.targetUrl,
                                                 isProbing = false

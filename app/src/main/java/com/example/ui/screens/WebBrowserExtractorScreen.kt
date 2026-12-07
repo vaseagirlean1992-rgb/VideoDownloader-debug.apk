@@ -127,7 +127,7 @@ fun WebBrowserExtractorScreen(
     preferredOutputType: MediaOutputType,
     detectedStreams: List<DetectedStream>,
     autoCloseOnDetect: Boolean,
-    onResourceSeen: (resourceUrl: String, pageUrl: String, pageTitle: String, userAgent: String?, hintIsAudio: Boolean) -> Unit,
+    onResourceSeen: (resourceUrl: String, pageUrl: String, pageTitle: String, userAgent: String?, hintIsAudio: Boolean, hintLanguage: String?) -> Unit,
     onPageTitleChanged: (String) -> Unit,
     onDownloadStream: (DetectedStream, MediaOutputType) -> Unit,
     onClose: () -> Unit
@@ -201,13 +201,13 @@ fun WebBrowserExtractorScreen(
             function toAbs(u) {
                 try { return new URL(u, window.location.href).href; } catch(e) { return u; }
             }
-            function report(url, isAudio) {
+            function report(url, isAudio, langHint) {
                 try {
                     if (!url || typeof url !== 'string') return;
                     var abs = toAbs(url);
                     if (abs.indexOf('http://') !== 0 && abs.indexOf('https://') !== 0) return;
                     if (window.AndroidMediaBridge && AndroidMediaBridge.onMediaFound) {
-                        AndroidMediaBridge.onMediaFound(abs, bestTitle(), !!isAudio);
+                        AndroidMediaBridge.onMediaFound(abs, bestTitle(), !!isAudio, langHint ? String(langHint).slice(0, 48) : '');
                     }
                 } catch(e) {}
             }
@@ -265,19 +265,30 @@ fun WebBrowserExtractorScreen(
                     }
                 } catch(e) {}
             }
+            function extractNearbyLangHint(normalizedTxt, url) {
+                try {
+                    var idx = normalizedTxt.indexOf(url);
+                    if (idx === -1) return '';
+                    var win = normalizedTxt.slice(Math.max(0, idx - 180), Math.min(normalizedTxt.length, idx + url.length + 180));
+                    var m = win.match(/"(?:audio_lang|audioLang|lang|language|lang_iso|iso|dub|dubbing|voice|audio_name|audioName|track_name)"\s*:\s*"([^"]{2,40})"/i);
+                    return (m && m[1]) ? m[1] : '';
+                } catch(e) { return ''; }
+            }
             function scanJsonText(txt) {
                 try {
                     if (!txt || txt.length > 350000 || txt.indexOf('http') === -1) return;
                     if (txt.indexOf('"streamingData"') !== -1) {
                         try { scanYoutubePlayerData(JSON.parse(txt)); } catch(e) {}
                     }
-                    var matches = txt.replace(/\\\//g, '/').match(/https?:\/\/[^"'\\\s<>]+/g);
+                    var normTxt = txt.replace(/\\\//g, '/');
+                    var matches = normTxt.match(/https?:\/\/[^"'\\\s<>]+/g);
                     if (!matches) return;
                     for (var i = 0; i < matches.length; i++) {
                         var u = matches[i];
                         var audHint = isAudioUrlHint(u);
                         if (looksLikeMediaUrl(u) || audHint) {
-                            report(u, audHint);
+                            var lHint = extractNearbyLangHint(normTxt, u);
+                            report(u, audHint, lHint);
                         }
                     }
                 } catch(e) {}
@@ -447,7 +458,7 @@ fun WebBrowserExtractorScreen(
             addJavascriptInterface(
                 object {
                     @JavascriptInterface
-                    fun onMediaFound(url: String?, trackTitle: String?, isAudioHint: Boolean) {
+                    fun onMediaFound(url: String?, trackTitle: String?, isAudioHint: Boolean, langHint: String? = null) {
                         if (!url.isNullOrBlank() && url.startsWith("http")) {
                             val title = trackTitle?.takeIf { it.isNotBlank() } ?: latestPageTitle
                             val currentUa = runCatching { settings.userAgentString }.getOrNull()
@@ -457,7 +468,8 @@ fun WebBrowserExtractorScreen(
                                 latestPageUrl,
                                 title,
                                 currentUa,
-                                isAudioHint
+                                isAudioHint,
+                                langHint?.takeIf { it.isNotBlank() }
                             )
                         }
                     }
@@ -901,7 +913,7 @@ fun WebBrowserExtractorScreen(
                                 if (resUrl != null && !isPost) {
                                     val ua = request.requestHeaders?.get("User-Agent")
                                         ?: if (isDesktopMode) desktopBrowserUa else mobileBrowserUa
-                                    latestOnResourceSeen(resUrl, latestPageUrl, latestPageTitle, ua, false)
+                                    latestOnResourceSeen(resUrl, latestPageUrl, latestPageTitle, ua, false, null)
                                 }
                                 return super.shouldInterceptRequest(view, request)
                             }
@@ -1234,7 +1246,14 @@ fun WebBrowserExtractorScreen(
                                 if (tierLabel.isNotEmpty()) add(tierLabel)
                                 add(stream.formatTag.uppercase())
                                 if (!stream.isAudioOnly && stream.availableAudioTracks.size > 1) {
-                                    add("${stream.availableAudioTracks.size} ${strings.audioLanguagesShort}")
+                                    val codes = stream.availableAudioTracks
+                                        .mapNotNull { it.languageCode.uppercase().takeIf { c -> c.isNotBlank() } ?: it.audioLanguageLabel.takeIf { l -> l.isNotBlank() } }
+                                        .distinct()
+                                        .take(4)
+                                    val codesSuffix = if (codes.isNotEmpty()) " (${codes.joinToString(", ")})" else ""
+                                    add("${stream.availableAudioTracks.size} ${strings.audioLanguagesShort}$codesSuffix")
+                                } else if (!stream.isAudioOnly && stream.audioLanguage.isNotBlank()) {
+                                    add(stream.audioLanguage)
                                 }
                                 if (!stream.isAudioOnly && stream.bandwidthBps > 0L) {
                                     val kbps = stream.bandwidthBps / 1000L
