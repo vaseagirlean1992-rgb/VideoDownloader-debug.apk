@@ -21,10 +21,14 @@ import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.async
 import kotlinx.coroutines.awaitAll
 import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
-import kotlinx.coroutines.sync.Semaphore
-import kotlinx.coroutines.sync.withPermit
+import okhttp3.ConnectionPool
+import okhttp3.Dispatcher
 import okhttp3.OkHttpClient
 import okhttp3.Request
 import java.io.File
@@ -34,14 +38,26 @@ import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicInteger
 import java.util.concurrent.atomic.AtomicLong
 
+data class DownloadLiveStats(
+    val bytesPerSecond: Long = 0L,
+    val etaSeconds: Long? = null
+)
+
 class DownloadEngine(
     private val context: Context,
     private val dao: DownloadDao,
     private val settingsRepository: SettingsRepository
 ) {
     val okHttpClient: OkHttpClient = OkHttpClient.Builder()
-        .connectTimeout(25, TimeUnit.SECONDS)
-        .readTimeout(45, TimeUnit.SECONDS)
+        .dispatcher(
+            Dispatcher().apply {
+                maxRequests = 64
+                maxRequestsPerHost = 24
+            }
+        )
+        .connectionPool(ConnectionPool(24, 5, TimeUnit.MINUTES))
+        .connectTimeout(15, TimeUnit.SECONDS)
+        .readTimeout(30, TimeUnit.SECONDS)
         .followRedirects(true)
         .followSslRedirects(true)
         .build()
@@ -50,6 +66,8 @@ class DownloadEngine(
 
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private val activeJobs = ConcurrentHashMap<Long, Job>()
+    private val _liveStats = MutableStateFlow<Map<Long, DownloadLiveStats>>(emptyMap())
+    val liveStats: StateFlow<Map<Long, DownloadLiveStats>> = _liveStats.asStateFlow()
 
     init {
         scope.launch {
@@ -98,6 +116,7 @@ class DownloadEngine(
         activeJobs[taskId] = job
         job.invokeOnCompletion {
             activeJobs.remove(taskId)
+            clearLiveStats(taskId)
             scope.launch {
                 if (activeJobs.isEmpty()) {
                     DownloadForegroundService.stopService(context)
@@ -106,8 +125,17 @@ class DownloadEngine(
         }
     }
 
+    private fun updateLiveStats(taskId: Long, stats: DownloadLiveStats) {
+        _liveStats.update { cur -> cur + (taskId to stats) }
+    }
+
+    private fun clearLiveStats(taskId: Long) {
+        _liveStats.update { cur -> if (cur.containsKey(taskId)) cur - taskId else cur }
+    }
+
     fun pauseTask(taskId: Long) {
         activeJobs[taskId]?.cancel(PauseException())
+        clearLiveStats(taskId)
         scope.launch {
             dao.getTaskById(taskId)?.let { task ->
                 if (task.status != DownloadStatus.COMPLETED.name && task.status != DownloadStatus.CANCELLED.name) {
@@ -293,74 +321,71 @@ class DownloadEngine(
                 )
                 dao.updateTask(task)
 
-                val semaphore = Semaphore(settings.maxConnections.coerceIn(1, 8))
+                val effectiveConns = (if (totalSegs >= 100) maxOf(settings.maxConnections, 10) else settings.maxConnections)
+                    .coerceIn(1, 16)
+                val originHeader = MediaStreamParser.originFromUrl(task.refererUrl)
+                val cachedCookie = (videoSegUrls.firstOrNull() ?: audioSegUrls.firstOrNull())?.let {
+                    MediaStreamParser.safeCookieFor(it)
+                }
                 val lastDbUpdate = AtomicLong(0L)
+                val nextIndex = AtomicInteger(0)
+                val videoCount = videoSegUrls.size
+                val workerCount = effectiveConns.coerceAtMost(totalSegs.coerceAtLeast(1))
+                val etaTracker = ProgressEtaTracker(
+                    initialBytes = downloadedBytesCounter.get(),
+                    initialUnits = completedCounter.get().toLong(),
+                    totalUnits = totalSegs.toLong()
+                )
 
                 coroutineScope {
-                    val videoJobs = videoSegUrls.mapIndexed { idx, segUrl ->
+                    val workers = List(workerCount) {
                         async {
-                            val targetFile = segmentFiles[idx]
-                            if (!targetFile.exists() || targetFile.length() == 0L) {
-                                semaphore.withPermit {
-                                    val bytes = parser.fetchBytes(segUrl, task.refererUrl, task.userAgent)
-                                    targetFile.writeBytes(bytes)
-                                    val done = completedCounter.incrementAndGet()
-                                    val totalB = downloadedBytesCounter.addAndGet(bytes.size.toLong())
-                                    val now = System.currentTimeMillis()
-                                    if (now - lastDbUpdate.get() > 350L || done == totalSegs) {
-                                        lastDbUpdate.set(now)
-                                        val pct = ((done * 95f) / totalSegs).toInt().coerceIn(1, 95)
-                                        val updated = task.copy(
-                                            progressPercent = pct,
-                                            downloadedBytes = totalB,
-                                            completedSegments = done
-                                        )
-                                        task = updated
-                                        dao.updateTask(updated)
-                                        DownloadForegroundService.updateProgress(
-                                            context,
-                                            task.title,
-                                            pct,
-                                            "${MediaStoreSaver.formatFileSize(totalB)} • $done/$totalSegs segments"
-                                        )
-                                    }
+                            val copyBuf = ByteArray(64 * 1024)
+                            while (true) {
+                                val flatIdx = nextIndex.getAndIncrement()
+                                if (flatIdx >= totalSegs) break
+                                val isVideoSeg = flatIdx < videoCount
+                                val segUrl = if (isVideoSeg) videoSegUrls[flatIdx] else audioSegUrls[flatIdx - videoCount]
+                                val targetFile = if (isVideoSeg) segmentFiles[flatIdx] else audioSegmentFiles[flatIdx - videoCount]
+                                if (targetFile.exists() && targetFile.length() > 0L) continue
+
+                                val writtenBytes = downloadSegmentToFile(
+                                    url = segUrl,
+                                    targetFile = targetFile,
+                                    referer = task.refererUrl,
+                                    originHeader = originHeader,
+                                    userAgent = task.userAgent,
+                                    cachedCookie = cachedCookie,
+                                    copyBuf = copyBuf
+                                )
+                                val done = completedCounter.incrementAndGet()
+                                val totalB = downloadedBytesCounter.addAndGet(writtenBytes)
+                                val now = System.currentTimeMillis()
+                                val prev = lastDbUpdate.get()
+                                if ((now - prev > 500L && lastDbUpdate.compareAndSet(prev, now)) || done == totalSegs) {
+                                    val pct = ((done * 95f) / totalSegs).toInt().coerceIn(1, 95)
+                                    val stats = etaTracker.sample(totalB, done.toLong(), now)
+                                    updateLiveStats(taskId, stats)
+                                    val updated = task.copy(
+                                        progressPercent = pct,
+                                        downloadedBytes = totalB,
+                                        completedSegments = done
+                                    )
+                                    task = updated
+                                    dao.updateTask(updated)
+                                    DownloadForegroundService.updateProgress(
+                                        context,
+                                        task.title,
+                                        pct,
+                                        formatSegmentedNotificationDetail(totalB, done, totalSegs, stats)
+                                    )
                                 }
                             }
                         }
                     }
-                    val audioJobs = audioSegUrls.mapIndexed { idx, segUrl ->
-                        async {
-                            val targetFile = audioSegmentFiles[idx]
-                            if (!targetFile.exists() || targetFile.length() == 0L) {
-                                semaphore.withPermit {
-                                    val bytes = parser.fetchBytes(segUrl, task.refererUrl, task.userAgent)
-                                    targetFile.writeBytes(bytes)
-                                    val done = completedCounter.incrementAndGet()
-                                    val totalB = downloadedBytesCounter.addAndGet(bytes.size.toLong())
-                                    val now = System.currentTimeMillis()
-                                    if (now - lastDbUpdate.get() > 350L || done == totalSegs) {
-                                        lastDbUpdate.set(now)
-                                        val pct = ((done * 95f) / totalSegs).toInt().coerceIn(1, 95)
-                                        val updated = task.copy(
-                                            progressPercent = pct,
-                                            downloadedBytes = totalB,
-                                            completedSegments = done
-                                        )
-                                        task = updated
-                                        dao.updateTask(updated)
-                                        DownloadForegroundService.updateProgress(
-                                            context,
-                                            task.title,
-                                            pct,
-                                            "${MediaStoreSaver.formatFileSize(totalB)} • $done/$totalSegs segments"
-                                        )
-                                    }
-                                }
-                            }
-                        }
-                    }
-                    (videoJobs + audioJobs).awaitAll()
+                    workers.awaitAll()
                 }
+                clearLiveStats(taskId)
 
                 val directAudioFile = if (!useAudioOnlyTrack && audioSegUrls.isEmpty() && !parsed.pairedAudioDirectUrl.isNullOrBlank()) {
                     try {
@@ -444,86 +469,80 @@ class DownloadEngine(
                 )
                 dao.updateTask(task)
 
-                val semaphore = Semaphore(settings.maxConnections.coerceIn(1, 8))
+                val effectiveConns = (if (totalSegs >= 100) maxOf(settings.maxConnections, 10) else settings.maxConnections)
+                    .coerceIn(1, 16)
+                val originHeader = MediaStreamParser.originFromUrl(task.refererUrl)
+                val cachedCookie = (parsed.segments.firstOrNull()?.url ?: audioSegs.firstOrNull()?.url)?.let {
+                    MediaStreamParser.safeCookieFor(it)
+                }
                 val lastDbUpdate = AtomicLong(0L)
+                val nextIndex = AtomicInteger(0)
+                val videoCount = parsed.segments.size
+                val workerCount = effectiveConns.coerceAtMost(totalSegs.coerceAtLeast(1))
+                val etaTracker = ProgressEtaTracker(
+                    initialBytes = downloadedBytesCounter.get(),
+                    initialUnits = completedCounter.get().toLong(),
+                    totalUnits = totalSegs.toLong()
+                )
 
                 coroutineScope {
-                    val videoJobs = parsed.segments.mapIndexed { idx, segment ->
+                    val workers = List(workerCount) {
                         async {
-                            val targetFile = segmentFiles[idx]
-                            if (!targetFile.exists() || targetFile.length() == 0L) {
-                                semaphore.withPermit {
-                                    var bytes = parser.fetchBytes(segment.url, task.refererUrl, task.userAgent)
-                                    if (segment.keyUrl != null) {
-                                        val key = keyCache.getOrPut(segment.keyUrl) {
-                                            parser.fetchBytes(segment.keyUrl, task.refererUrl, task.userAgent)
-                                        }
-                                        bytes = parser.decryptAes128(bytes, key, segment.keyIvHex, idx)
+                            val copyBuf = ByteArray(64 * 1024)
+                            while (true) {
+                                val flatIdx = nextIndex.getAndIncrement()
+                                if (flatIdx >= totalSegs) break
+                                val isVideoSeg = flatIdx < videoCount
+                                val localIdx = if (isVideoSeg) flatIdx else flatIdx - videoCount
+                                val segment = if (isVideoSeg) parsed.segments[localIdx] else audioSegs[localIdx]
+                                val targetFile = if (isVideoSeg) segmentFiles[localIdx] else audioSegmentFiles[localIdx]
+                                if (targetFile.exists() && targetFile.length() > 0L) continue
+
+                                val keyBytes = segment.keyUrl?.let { kUrl ->
+                                    keyCache.getOrPut(kUrl) {
+                                        parser.fetchBytes(kUrl, task.refererUrl, task.userAgent)
                                     }
-                                    targetFile.writeBytes(bytes)
-                                    val done = completedCounter.incrementAndGet()
-                                    val totalB = downloadedBytesCounter.addAndGet(bytes.size.toLong())
-                                    val now = System.currentTimeMillis()
-                                    if (now - lastDbUpdate.get() > 350L || done == totalSegs) {
-                                        lastDbUpdate.set(now)
-                                        val pct = ((done * 95f) / totalSegs).toInt().coerceIn(1, 95)
-                                        val updated = task.copy(
-                                            progressPercent = pct,
-                                            downloadedBytes = totalB,
-                                            completedSegments = done
-                                        )
-                                        task = updated
-                                        dao.updateTask(updated)
-                                        DownloadForegroundService.updateProgress(
-                                            context,
-                                            task.title,
-                                            pct,
-                                            "${MediaStoreSaver.formatFileSize(totalB)} • $done/$totalSegs segments"
-                                        )
-                                    }
+                                }
+                                val writtenBytes = downloadSegmentToFile(
+                                    url = segment.url,
+                                    targetFile = targetFile,
+                                    referer = task.refererUrl,
+                                    originHeader = originHeader,
+                                    userAgent = task.userAgent,
+                                    cachedCookie = cachedCookie,
+                                    keyBytes = keyBytes,
+                                    keyIvHex = segment.keyIvHex,
+                                    segIndex = localIdx,
+                                    copyBuf = copyBuf
+                                )
+                                val done = completedCounter.incrementAndGet()
+                                val totalB = downloadedBytesCounter.addAndGet(writtenBytes)
+                                val now = System.currentTimeMillis()
+                                val prev = lastDbUpdate.get()
+                                if ((now - prev > 500L && lastDbUpdate.compareAndSet(prev, now)) || done == totalSegs) {
+                                    val pct = ((done * 95f) / totalSegs).toInt().coerceIn(1, 95)
+                                    val stats = etaTracker.sample(totalB, done.toLong(), now)
+                                    updateLiveStats(taskId, stats)
+                                    val updated = task.copy(
+                                        progressPercent = pct,
+                                        downloadedBytes = totalB,
+                                        completedSegments = done
+                                    )
+                                    task = updated
+                                    dao.updateTask(updated)
+                                    DownloadForegroundService.updateProgress(
+                                        context,
+                                        task.title,
+                                        pct,
+                                        formatSegmentedNotificationDetail(totalB, done, totalSegs, stats)
+                                    )
                                 }
                             }
                         }
                     }
-                    val audioJobs = audioSegs.mapIndexed { idx, segment ->
-                        async {
-                            val targetFile = audioSegmentFiles[idx]
-                            if (!targetFile.exists() || targetFile.length() == 0L) {
-                                semaphore.withPermit {
-                                    var bytes = parser.fetchBytes(segment.url, task.refererUrl, task.userAgent)
-                                    if (segment.keyUrl != null) {
-                                        val key = keyCache.getOrPut(segment.keyUrl) {
-                                            parser.fetchBytes(segment.keyUrl, task.refererUrl, task.userAgent)
-                                        }
-                                        bytes = parser.decryptAes128(bytes, key, segment.keyIvHex, idx)
-                                    }
-                                    targetFile.writeBytes(bytes)
-                                    val done = completedCounter.incrementAndGet()
-                                    val totalB = downloadedBytesCounter.addAndGet(bytes.size.toLong())
-                                    val now = System.currentTimeMillis()
-                                    if (now - lastDbUpdate.get() > 350L || done == totalSegs) {
-                                        lastDbUpdate.set(now)
-                                        val pct = ((done * 95f) / totalSegs).toInt().coerceIn(1, 95)
-                                        val updated = task.copy(
-                                            progressPercent = pct,
-                                            downloadedBytes = totalB,
-                                            completedSegments = done
-                                        )
-                                        task = updated
-                                        dao.updateTask(updated)
-                                        DownloadForegroundService.updateProgress(
-                                            context,
-                                            task.title,
-                                            pct,
-                                            "${MediaStoreSaver.formatFileSize(totalB)} • $done/$totalSegs segments"
-                                        )
-                                    }
-                                }
-                            }
-                        }
-                    }
-                    (videoJobs + audioJobs).awaitAll()
+                    workers.awaitAll()
                 }
+                clearLiveStats(taskId)
 
                 val directAudioFile = if (!wantAudio && audioSegs.isEmpty() && !parsed.pairedAudioDirectUrl.isNullOrBlank()) {
                     try {
@@ -598,7 +617,12 @@ class DownloadEngine(
 
                     var downloaded = if (append) existingBytes else 0L
                     var lastUpdate = 0L
-                    val buf = ByteArray(16 * 1024)
+                    val buf = ByteArray(128 * 1024)
+                    val etaTracker = ProgressEtaTracker(
+                        initialBytes = downloaded,
+                        initialUnits = downloaded,
+                        totalUnits = totalBytes
+                    )
 
                     body.byteStream().use { input ->
                         FileOutputStream(tempFile, append).use { out ->
@@ -608,11 +632,13 @@ class DownloadEngine(
                                 out.write(buf, 0, read)
                                 downloaded += read
                                 val now = System.currentTimeMillis()
-                                if (now - lastUpdate > 350L) {
+                                if (now - lastUpdate > 450L) {
                                     lastUpdate = now
                                     val pct = if (totalBytes > 0) {
                                         ((downloaded * 90f) / totalBytes).toInt().coerceIn(1, 90)
                                     } else 50
+                                    val stats = etaTracker.sample(downloaded, downloaded, now)
+                                    updateLiveStats(taskId, stats)
                                     task = task.copy(
                                         progressPercent = pct,
                                         downloadedBytes = downloaded
@@ -622,13 +648,13 @@ class DownloadEngine(
                                         context,
                                         task.title,
                                         pct,
-                                        MediaStoreSaver.formatFileSize(downloaded) +
-                                            if (totalBytes > 0) " / ${MediaStoreSaver.formatFileSize(totalBytes)}" else ""
+                                        formatDirectNotificationDetail(downloaded, totalBytes, stats)
                                     )
                                 }
                             }
                         }
                     }
+                    clearLiveStats(taskId)
                 }
 
                 // Guard against servers returning an #EXTM3U playlist, MPD XML, or HTML/JSON error instead of media bytes
@@ -699,6 +725,73 @@ class DownloadEngine(
         }
     }
 
+    private fun downloadSegmentToFile(
+        url: String,
+        targetFile: File,
+        referer: String?,
+        originHeader: String?,
+        userAgent: String?,
+        cachedCookie: String?,
+        keyBytes: ByteArray? = null,
+        keyIvHex: String? = null,
+        segIndex: Int = 0,
+        copyBuf: ByteArray = ByteArray(64 * 1024)
+    ): Long {
+        var lastError: Exception? = null
+        val partFile = File(targetFile.parentFile, "${targetFile.name}.part")
+        for (attempt in 0 until 3) {
+            try {
+                val reqBuilder = Request.Builder()
+                    .url(url)
+                    .header("User-Agent", userAgent ?: MediaStreamParser.DEFAULT_USER_AGENT)
+                    .header("Accept", "*/*")
+                if (!referer.isNullOrBlank()) {
+                    reqBuilder.header("Referer", referer)
+                }
+                if (!originHeader.isNullOrBlank()) {
+                    reqBuilder.header("Origin", originHeader)
+                }
+                if (!cachedCookie.isNullOrBlank()) {
+                    reqBuilder.header("Cookie", cachedCookie)
+                }
+                okHttpClient.newCall(reqBuilder.build()).execute().use { response ->
+                    if (!response.isSuccessful) {
+                        throw IllegalStateException("HTTP ${response.code} while downloading $url")
+                    }
+                    val body = response.body ?: throw IllegalStateException("Empty body while downloading $url")
+                    if (keyBytes != null) {
+                        val enc = body.bytes()
+                        val dec = parser.decryptAes128(enc, keyBytes, keyIvHex, segIndex)
+                        FileOutputStream(partFile).use { out -> out.write(dec) }
+                    } else {
+                        body.byteStream().use { input ->
+                            FileOutputStream(partFile).use { out ->
+                                while (true) {
+                                    val r = input.read(copyBuf)
+                                    if (r <= 0) break
+                                    out.write(copyBuf, 0, r)
+                                }
+                            }
+                        }
+                    }
+                }
+                if (targetFile.exists()) targetFile.delete()
+                if (!partFile.renameTo(targetFile)) {
+                    partFile.copyTo(targetFile, overwrite = true)
+                    partFile.delete()
+                }
+                return targetFile.length()
+            } catch (e: CancellationException) {
+                partFile.delete()
+                throw e
+            } catch (e: Exception) {
+                partFile.delete()
+                lastError = e
+            }
+        }
+        throw (lastError ?: IllegalStateException("Failed downloading segment $url"))
+    }
+
     private fun downloadDirectStreamToFile(
         url: String,
         targetFile: File,
@@ -723,9 +816,14 @@ class DownloadEngine(
                 throw IllegalStateException("HTTP ${response.code} downloading paired audio")
             }
             val body = response.body ?: throw IllegalStateException("Empty paired audio response")
+            val buf = ByteArray(128 * 1024)
             body.byteStream().use { input ->
                 FileOutputStream(targetFile).use { out ->
-                    input.copyTo(out)
+                    while (true) {
+                        val r = input.read(buf)
+                        if (r <= 0) break
+                        out.write(buf, 0, r)
+                    }
                 }
             }
         }
@@ -755,26 +853,40 @@ class DownloadEngine(
                         }
                     }
                     val keyCache = ConcurrentHashMap<String, ByteArray>()
-                    val semaphore = Semaphore(maxConnections.coerceIn(1, 8))
-                    val segFiles = ArrayList<File>(parsed.segments.size)
-                    for (idx in parsed.segments.indices) {
+                    val total = parsed.segments.size
+                    val effectiveConns = (if (total >= 100) maxOf(maxConnections, 10) else maxConnections).coerceIn(1, 16)
+                    val originHeader = MediaStreamParser.originFromUrl(refererUrl)
+                    val cachedCookie = parsed.segments.firstOrNull()?.url?.let { MediaStreamParser.safeCookieFor(it) }
+                    val segFiles = ArrayList<File>(total)
+                    for (idx in 0 until total) {
                         segFiles.add(File(workDir, "aud_seg_${idx.toString().padStart(5, '0')}.ts"))
                     }
+                    val nextIdx = AtomicInteger(0)
                     coroutineScope {
-                        parsed.segments.mapIndexed { idx, segment ->
+                        List(effectiveConns.coerceAtMost(total.coerceAtLeast(1))) {
                             async {
-                                val targetFile = segFiles[idx]
-                                if (!targetFile.exists() || targetFile.length() == 0L) {
-                                    semaphore.withPermit {
-                                        var bytes = parser.fetchBytes(segment.url, refererUrl, userAgent)
-                                        if (segment.keyUrl != null) {
-                                            val key = keyCache.getOrPut(segment.keyUrl) {
-                                                parser.fetchBytes(segment.keyUrl, refererUrl, userAgent)
-                                            }
-                                            bytes = parser.decryptAes128(bytes, key, segment.keyIvHex, idx)
-                                        }
-                                        targetFile.writeBytes(bytes)
+                                val buf = ByteArray(64 * 1024)
+                                while (true) {
+                                    val idx = nextIdx.getAndIncrement()
+                                    if (idx >= total) break
+                                    val targetFile = segFiles[idx]
+                                    if (targetFile.exists() && targetFile.length() > 0L) continue
+                                    val segment = parsed.segments[idx]
+                                    val key = segment.keyUrl?.let { kUrl ->
+                                        keyCache.getOrPut(kUrl) { parser.fetchBytes(kUrl, refererUrl, userAgent) }
                                     }
+                                    downloadSegmentToFile(
+                                        url = segment.url,
+                                        targetFile = targetFile,
+                                        referer = refererUrl,
+                                        originHeader = originHeader,
+                                        userAgent = userAgent,
+                                        cachedCookie = cachedCookie,
+                                        keyBytes = key,
+                                        keyIvHex = segment.keyIvHex,
+                                        segIndex = idx,
+                                        copyBuf = buf
+                                    )
                                 }
                             }
                         }.awaitAll()
@@ -793,19 +905,33 @@ class DownloadEngine(
                             if (!f.exists()) f.writeBytes(parser.fetchBytes(initUrl, refererUrl, userAgent))
                         }
                     }
-                    val semaphore = Semaphore(maxConnections.coerceIn(1, 8))
-                    val segFiles = ArrayList<File>(parsed.segmentUrls.size)
-                    for (idx in parsed.segmentUrls.indices) {
+                    val total = parsed.segmentUrls.size
+                    val effectiveConns = (if (total >= 100) maxOf(maxConnections, 10) else maxConnections).coerceIn(1, 16)
+                    val originHeader = MediaStreamParser.originFromUrl(refererUrl)
+                    val cachedCookie = parsed.segmentUrls.firstOrNull()?.let { MediaStreamParser.safeCookieFor(it) }
+                    val segFiles = ArrayList<File>(total)
+                    for (idx in 0 until total) {
                         segFiles.add(File(workDir, "aud_dash_${idx.toString().padStart(5, '0')}.m4s"))
                     }
+                    val nextIdx = AtomicInteger(0)
                     coroutineScope {
-                        parsed.segmentUrls.mapIndexed { idx, segUrl ->
+                        List(effectiveConns.coerceAtMost(total.coerceAtLeast(1))) {
                             async {
-                                val targetFile = segFiles[idx]
-                                if (!targetFile.exists() || targetFile.length() == 0L) {
-                                    semaphore.withPermit {
-                                        targetFile.writeBytes(parser.fetchBytes(segUrl, refererUrl, userAgent))
-                                    }
+                                val buf = ByteArray(64 * 1024)
+                                while (true) {
+                                    val idx = nextIdx.getAndIncrement()
+                                    if (idx >= total) break
+                                    val targetFile = segFiles[idx]
+                                    if (targetFile.exists() && targetFile.length() > 0L) continue
+                                    downloadSegmentToFile(
+                                        url = parsed.segmentUrls[idx],
+                                        targetFile = targetFile,
+                                        referer = refererUrl,
+                                        originHeader = originHeader,
+                                        userAgent = userAgent,
+                                        cachedCookie = cachedCookie,
+                                        copyBuf = buf
+                                    )
                                 }
                             }
                         }.awaitAll()
@@ -894,6 +1020,117 @@ class DownloadEngine(
                 }
             } catch (_: Exception) {
             }
+        }
+    }
+
+    private fun formatSegmentedNotificationDetail(
+        downloadedBytes: Long,
+        doneSegments: Int,
+        totalSegments: Int,
+        stats: DownloadLiveStats
+    ): String {
+        val sizeText = MediaStoreSaver.formatFileSize(downloadedBytes)
+        val etaText = stats.etaSeconds?.let { MediaStoreSaver.formatRemainingDuration(it) }.orEmpty()
+        val speedText = MediaStoreSaver.formatSpeed(stats.bytesPerSecond)
+        return buildString {
+            append("$sizeText • $doneSegments/$totalSegments")
+            if (etaText.isNotEmpty()) {
+                append(" • $etaText")
+            }
+            if (speedText.isNotEmpty()) {
+                append(" • $speedText")
+            }
+        }
+    }
+
+    private fun formatDirectNotificationDetail(
+        downloadedBytes: Long,
+        totalBytes: Long,
+        stats: DownloadLiveStats
+    ): String {
+        val downloadedText = MediaStoreSaver.formatFileSize(downloadedBytes)
+        val totalPart = if (totalBytes > 0L) " / ${MediaStoreSaver.formatFileSize(totalBytes)}" else ""
+        val etaText = stats.etaSeconds?.let { MediaStoreSaver.formatRemainingDuration(it) }.orEmpty()
+        val speedText = MediaStoreSaver.formatSpeed(stats.bytesPerSecond)
+        return buildString {
+            append(downloadedText)
+            append(totalPart)
+            if (etaText.isNotEmpty()) {
+                append(" • $etaText")
+            }
+            if (speedText.isNotEmpty()) {
+                append(" • $speedText")
+            }
+        }
+    }
+
+    private class ProgressEtaTracker(
+        private val initialBytes: Long,
+        private val initialUnits: Long = 0L,
+        private val totalUnits: Long = 0L
+    ) {
+        private val startMs = System.currentTimeMillis()
+        private var lastSampleMs = startMs
+        private var lastSampleBytes = initialBytes
+        private var lastSampleUnits = initialUnits
+        private var smoothedBytesPerSec = 0.0
+        private var smoothedUnitsPerSec = 0.0
+
+        @Synchronized
+        fun sample(currentBytes: Long, currentUnits: Long = 0L, nowMs: Long = System.currentTimeMillis()): DownloadLiveStats {
+            val elapsedMs = nowMs - startMs
+            val sessionBytes = (currentBytes - initialBytes).coerceAtLeast(0L)
+            val sessionUnits = (currentUnits - initialUnits).coerceAtLeast(0L)
+
+            val windowMs = nowMs - lastSampleMs
+            if (windowMs >= 400L) {
+                val dtSec = windowMs / 1000.0
+                val instBytesPerSec = ((currentBytes - lastSampleBytes).coerceAtLeast(0L)) / dtSec
+                val instUnitsPerSec = ((currentUnits - lastSampleUnits).coerceAtLeast(0L)) / dtSec
+                smoothedBytesPerSec = if (smoothedBytesPerSec <= 0.0) {
+                    if (elapsedMs > 0L) sessionBytes / (elapsedMs / 1000.0) else instBytesPerSec
+                } else {
+                    0.65 * smoothedBytesPerSec + 0.35 * instBytesPerSec
+                }
+                if (totalUnits > 0L) {
+                    smoothedUnitsPerSec = if (smoothedUnitsPerSec <= 0.0) {
+                        if (elapsedMs > 0L) sessionUnits / (elapsedMs / 1000.0) else instUnitsPerSec
+                    } else {
+                        0.65 * smoothedUnitsPerSec + 0.35 * instUnitsPerSec
+                    }
+                }
+                lastSampleMs = nowMs
+                lastSampleBytes = currentBytes
+                lastSampleUnits = currentUnits
+            }
+
+            val avgBytesPerSec = if (elapsedMs >= 1000L && sessionBytes > 0L) {
+                sessionBytes / (elapsedMs / 1000.0)
+            } else {
+                0.0
+            }
+            val effectiveBytesPerSec = when {
+                smoothedBytesPerSec > 0.0 -> smoothedBytesPerSec.toLong()
+                avgBytesPerSec > 0.0 -> avgBytesPerSec.toLong()
+                else -> 0L
+            }
+
+            val etaSec: Long? = if (totalUnits > 0L && elapsedMs >= 1500L) {
+                val remainingUnits = (totalUnits - currentUnits).coerceAtLeast(0L)
+                when {
+                    remainingUnits == 0L -> 0L
+                    sessionUnits >= 2L || sessionBytes >= 128L * 1024L -> {
+                        val avgUnitsPerSec = sessionUnits / (elapsedMs / 1000.0)
+                        val rate = if (smoothedUnitsPerSec > 0.0) smoothedUnitsPerSec else avgUnitsPerSec
+                        if (rate > 0.0001) {
+                            (remainingUnits / rate).toLong().coerceAtLeast(1L)
+                        } else null
+                    }
+                    else -> null
+                }
+            } else null
+
+            return DownloadLiveStats(bytesPerSecond = effectiveBytesPerSec, etaSeconds = etaSec)
         }
     }
 

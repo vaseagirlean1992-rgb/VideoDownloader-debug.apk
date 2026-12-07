@@ -12,6 +12,7 @@ import com.example.data.local.IgnoreRuleEntity
 import com.example.data.local.MediaOutputType
 import com.example.data.settings.DownloaderSettings
 import com.example.download.DetectedStream
+import com.example.download.DownloadLiveStats
 import com.example.download.MediaStoreSaver
 import com.example.download.MediaStreamParser
 import com.example.download.StreamInspectionResult
@@ -37,6 +38,8 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
 
     val activeTasks: StateFlow<List<DownloadTaskEntity>> = dao.observeActiveAndQueuedTasks()
         .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), emptyList())
+
+    val liveDownloadStats: StateFlow<Map<Long, DownloadLiveStats>> = engine.liveStats
 
     val completedMedia: StateFlow<List<DownloadTaskEntity>> = dao.observeCompletedDownloads()
         .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), emptyList())

@@ -125,6 +125,7 @@ class MainActivity : ComponentActivity() {
 private fun VideoDownloaderRoot(viewModel: MainViewModel) {
     val context = LocalContext.current
     val activeTasks by viewModel.activeTasks.collectAsStateWithLifecycle()
+    val liveDownloadStats by viewModel.liveDownloadStats.collectAsStateWithLifecycle()
     val completedMedia by viewModel.completedMedia.collectAsStateWithLifecycle()
     val ignoreRules by viewModel.ignoreRules.collectAsStateWithLifecycle()
     val settings by viewModel.settings.collectAsStateWithLifecycle()
@@ -442,6 +443,7 @@ private fun VideoDownloaderRoot(viewModel: MainViewModel) {
 
                         1 -> DownloadScreen(
                             tasks = activeTasks,
+                            liveStats = liveDownloadStats,
                             onPauseTask = viewModel::pauseTask,
                             onResumeTask = { id ->
                                 ensureNotificationPermission()

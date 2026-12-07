@@ -178,7 +178,7 @@ fun SettingsScreen(
 
                 SettingsClickItem(
                     title = strings.maxConnectionsTitle,
-                    subtitle = "${settings.maxConnections} (1–8)",
+                    subtitle = "${settings.maxConnections} (1–16)",
                     onClick = { showConnectionsDialog = true },
                     testTag = "settings_max_connections"
                 )
@@ -382,8 +382,8 @@ fun SettingsScreen(
                     Slider(
                         value = sliderVal,
                         onValueChange = { sliderVal = it },
-                        valueRange = 1f..8f,
-                        steps = 6
+                        valueRange = 1f..16f,
+                        steps = 14
                     )
                 }
             },

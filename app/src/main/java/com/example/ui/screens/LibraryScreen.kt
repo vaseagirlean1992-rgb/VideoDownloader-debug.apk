@@ -237,17 +237,22 @@ private fun LibraryMediaRow(
 ) {
     val strings = LocalAppStrings.current
     val isAudio = item.outputType == MediaOutputType.AUDIO.name
-    var thumbnail by remember(item.localFilePath) { mutableStateOf<Bitmap?>(null) }
+    val context = androidx.compose.ui.platform.LocalContext.current
+    var thumbnail by remember(item.localFilePath, item.mediaStoreUri) { mutableStateOf<Bitmap?>(null) }
     var menuExpanded by remember { mutableStateOf(false) }
 
-    LaunchedEffect(item.localFilePath, isAudio) {
-        if (!isAudio && !item.localFilePath.isNullOrBlank()) {
+    LaunchedEffect(item.localFilePath, item.mediaStoreUri, isAudio) {
+        if (!isAudio && (!item.localFilePath.isNullOrBlank() || !item.mediaStoreUri.isNullOrBlank())) {
             thumbnail = withContext(Dispatchers.IO) {
-                val file = File(item.localFilePath)
-                if (!file.exists()) return@withContext null
                 val retriever = MediaMetadataRetriever()
                 try {
-                    retriever.setDataSource(file.absolutePath)
+                    val filePath = item.localFilePath
+                    val localFile = filePath?.let { File(it) }?.takeIf { it.exists() }
+                    when {
+                        localFile != null -> retriever.setDataSource(localFile.absolutePath)
+                        !item.mediaStoreUri.isNullOrBlank() -> retriever.setDataSource(context, android.net.Uri.parse(item.mediaStoreUri))
+                        else -> return@withContext null
+                    }
                     retriever.getFrameAtTime(1_500_000L, MediaMetadataRetriever.OPTION_CLOSEST_SYNC)
                 } catch (_: Exception) {
                     null

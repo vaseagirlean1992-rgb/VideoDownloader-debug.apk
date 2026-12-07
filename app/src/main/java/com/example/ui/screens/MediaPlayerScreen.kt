@@ -79,6 +79,7 @@ fun MediaPlayerScreen(
 ) {
     BackHandler(onBack = onBack)
 
+    val context = androidx.compose.ui.platform.LocalContext.current
     val isAudio = media.outputType == MediaOutputType.AUDIO.name
     val player = remember(media.id) { MediaPlayer() }
     var isPrepared by remember { mutableStateOf(false) }
@@ -104,10 +105,14 @@ fun MediaPlayerScreen(
             if (media.totalBytes in 1L..2048L && media.durationMs == 0L) {
                 playerError = "Fișierul este corupt sau incomplet (${MediaStoreSaver.formatFileSize(media.totalBytes)}). Șterge-l și descarcă din nou după ce pornești redarea în browser."
             } else {
-                val source = media.localFilePath
-                    ?: media.mediaStoreUri
-                    ?: throw IllegalStateException("Media file path not found")
-                player.setDataSource(source)
+                val localPath = media.localFilePath?.takeIf { java.io.File(it).exists() }
+                if (localPath != null) {
+                    player.setDataSource(localPath)
+                } else if (!media.mediaStoreUri.isNullOrBlank()) {
+                    player.setDataSource(context, android.net.Uri.parse(media.mediaStoreUri))
+                } else {
+                    throw IllegalStateException("Media file path not found")
+                }
                 player.setOnPreparedListener { mp ->
                     isPrepared = true
                     durationMs = mp.duration.coerceAtLeast(1)

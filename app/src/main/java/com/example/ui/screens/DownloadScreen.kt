@@ -49,6 +49,7 @@ import androidx.compose.ui.unit.dp
 import com.example.data.local.DownloadStatus
 import com.example.data.local.DownloadTaskEntity
 import com.example.data.local.MediaOutputType
+import com.example.download.DownloadLiveStats
 import com.example.download.MediaStoreSaver
 import com.example.ui.i18n.LocalAppStrings
 import com.example.ui.theme.AmberOnPause
@@ -66,6 +67,7 @@ import com.example.ui.theme.WarningOrange
 @Composable
 fun DownloadScreen(
     tasks: List<DownloadTaskEntity>,
+    liveStats: Map<Long, DownloadLiveStats> = emptyMap(),
     onPauseTask: (Long) -> Unit,
     onResumeTask: (Long) -> Unit,
     onCancelTask: (Long) -> Unit,
@@ -191,6 +193,7 @@ fun DownloadScreen(
                     items(tasks, key = { it.id }) { task ->
                         DownloadTaskRow(
                             task = task,
+                            stats = liveStats[task.id],
                             onPause = { onPauseTask(task.id) },
                             onResume = { onResumeTask(task.id) },
                             onCancel = { onCancelTask(task.id) }
@@ -238,6 +241,7 @@ fun DownloadScreen(
 @Composable
 private fun DownloadTaskRow(
     task: DownloadTaskEntity,
+    stats: DownloadLiveStats?,
     onPause: () -> Unit,
     onResume: () -> Unit,
     onCancel: () -> Unit
@@ -317,17 +321,35 @@ private fun DownloadTaskRow(
 
         if (task.totalSegments > 0) {
             Text(
-                text = "Downloaded: ${MediaStoreSaver.formatFileSize(task.downloadedBytes)}, ${task.completedSegments}/${task.totalSegments} segments",
+                text = "${strings.downloadedLabel} ${MediaStoreSaver.formatFileSize(task.downloadedBytes)} • ${task.completedSegments}/${task.totalSegments} ${strings.segmentsLabel}",
                 style = MaterialTheme.typography.bodySmall,
                 color = TextSecondary
             )
         } else if (task.downloadedBytes > 0) {
             val totalPart = if (task.totalBytes > 0) " / ${MediaStoreSaver.formatFileSize(task.totalBytes)}" else ""
             Text(
-                text = "Downloaded: ${MediaStoreSaver.formatFileSize(task.downloadedBytes)}$totalPart",
+                text = "${strings.downloadedLabel} ${MediaStoreSaver.formatFileSize(task.downloadedBytes)}$totalPart",
                 style = MaterialTheme.typography.bodySmall,
                 color = TextSecondary
             )
+        }
+
+        if (task.status == DownloadStatus.DOWNLOADING.name && stats != null) {
+            val speedText = MediaStoreSaver.formatSpeed(stats.bytesPerSecond)
+            val etaText = stats.etaSeconds?.let { MediaStoreSaver.formatRemainingDuration(it) }.orEmpty()
+            val detailParts = buildList {
+                if (etaText.isNotEmpty()) add("${strings.remainingTimeLabel} $etaText")
+                if (speedText.isNotEmpty()) add(speedText)
+            }
+            if (detailParts.isNotEmpty()) {
+                Spacer(Modifier.height(2.dp))
+                Text(
+                    text = detailParts.joinToString(" • "),
+                    style = MaterialTheme.typography.bodySmall,
+                    color = VioletBright,
+                    fontWeight = FontWeight.Medium
+                )
+            }
         }
 
         if (!task.errorMessage.isNullOrBlank()) {

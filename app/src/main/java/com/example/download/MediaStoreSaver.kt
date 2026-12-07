@@ -75,6 +75,23 @@ object MediaStoreSaver {
         }
     }
 
+    fun formatSpeed(bytesPerSecond: Long): String {
+        if (bytesPerSecond <= 0L) return ""
+        return "${formatFileSize(bytesPerSecond)}/s"
+    }
+
+    fun formatRemainingDuration(seconds: Long): String {
+        if (seconds <= 0L) return ""
+        val hours = seconds / 3600L
+        val minutes = (seconds % 3600L) / 60L
+        val secs = seconds % 60L
+        return when {
+            hours > 0L -> "~${hours}h ${minutes}m"
+            minutes > 0L -> "~${minutes}m ${secs.toString().padStart(2, '0')}s"
+            else -> "~${secs}s"
+        }
+    }
+
     fun sanitizeFileName(raw: String): String {
         return raw.replace(Regex("""[\\/:*?"<>|]"""), "_")
             .replace(Regex("""\s+"""), " ")
@@ -103,15 +120,9 @@ object MediaStoreSaver {
             else -> if (isAudio) "audio/mpeg" else "video/mp4"
         }
 
-        // Also keep a readable copy in app-owned external media directory for guaranteed playback & offline access
-        val appMediaRoot = File(
-            context.getExternalFilesDir(if (isAudio) Environment.DIRECTORY_MUSIC else Environment.DIRECTORY_MOVIES),
-            "VideoDownloader"
-        ).apply { mkdirs() }
-        val appCopy = File(appMediaRoot, fileName)
-        sourceFile.copyTo(appCopy, overwrite = true)
-
+        val sourceSize = sourceFile.length()
         var insertedUri: Uri? = null
+        var mediaStoreWriteSucceeded = false
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
             val resolver = context.contentResolver
             val collection = if (isAudio) {
@@ -137,15 +148,51 @@ object MediaStoreSaver {
             try {
                 insertedUri = resolver.insert(collection, values)
                 if (insertedUri != null) {
+                    val buf = ByteArray(256 * 1024)
                     resolver.openOutputStream(insertedUri)?.use { out ->
-                        appCopy.inputStream().use { input -> input.copyTo(out) }
+                        sourceFile.inputStream().use { input ->
+                            while (true) {
+                                val read = input.read(buf)
+                                if (read <= 0) break
+                                out.write(buf, 0, read)
+                            }
+                        }
+                        out.flush()
                     }
                     values.clear()
                     values.put(MediaStore.MediaColumns.IS_PENDING, 0)
                     resolver.update(insertedUri, values, null, null)
+                    mediaStoreWriteSucceeded = true
                 }
             } catch (_: Exception) {
                 insertedUri = null
+                mediaStoreWriteSucceeded = false
+            }
+        }
+
+        if (mediaStoreWriteSucceeded && insertedUri != null) {
+            return SavedMediaResult(
+                displayName = fileName,
+                localFilePath = null,
+                mediaStoreUri = insertedUri.toString(),
+                sizeBytes = sourceSize
+            )
+        }
+
+        // Fallback for pre-Android 10 or failed MediaStore write: keep readable copy in app-owned directory
+        val appMediaRoot = File(
+            context.getExternalFilesDir(if (isAudio) Environment.DIRECTORY_MUSIC else Environment.DIRECTORY_MOVIES),
+            "VideoDownloader"
+        ).apply { mkdirs() }
+        val appCopy = File(appMediaRoot, fileName)
+        val copyBuf = ByteArray(256 * 1024)
+        sourceFile.inputStream().use { input ->
+            appCopy.outputStream().use { out ->
+                while (true) {
+                    val read = input.read(copyBuf)
+                    if (read <= 0) break
+                    out.write(copyBuf, 0, read)
+                }
             }
         }
 

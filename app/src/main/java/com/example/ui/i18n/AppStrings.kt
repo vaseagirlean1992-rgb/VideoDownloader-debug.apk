@@ -146,7 +146,10 @@ data class AppStrings(
     val clearCacheReload: String = "Clear cache & reload",
     val openInBrowser: String = "Open in browser",
     val audioLanguageLabel: String = "Audio language",
-    val audioLanguagesShort: String = "audio langs"
+    val audioLanguagesShort: String = "audio langs",
+    val remainingTimeLabel: String = "Remaining:",
+    val downloadedLabel: String = "Downloaded:",
+    val segmentsLabel: String = "segments"
 ) {
     fun describeHeight(height: Int): String {
         return when {
@@ -319,7 +322,10 @@ object StringsProvider {
         clearCacheReload = "Șterge cache și reîncarcă",
         openInBrowser = "Deschide în browser",
         audioLanguageLabel = "Limbă audio",
-        audioLanguagesShort = "limbi audio"
+        audioLanguagesShort = "limbi audio",
+        remainingTimeLabel = "Rămas:",
+        downloadedLabel = "Descărcat:",
+        segmentsLabel = "segmente"
     )
 
     private val russianStrings = AppStrings(
@@ -409,7 +415,10 @@ object StringsProvider {
         clearCacheReload = "Очистить кэш и обновить",
         openInBrowser = "Открыть в браузере",
         audioLanguageLabel = "Язык аудио",
-        audioLanguagesShort = "язык(а) аудио"
+        audioLanguagesShort = "язык(а) аудио",
+        remainingTimeLabel = "Осталось:",
+        downloadedLabel = "Загружено:",
+        segmentsLabel = "сегментов"
     )
 
     private val ukrainianStrings = AppStrings(
@@ -445,7 +454,10 @@ object StringsProvider {
         done = "Готово",
         gotIt = "Зрозуміло",
         audioLanguageLabel = "Мова аудіо",
-        audioLanguagesShort = "мови аудіо"
+        audioLanguagesShort = "мови аудіо",
+        remainingTimeLabel = "Залишилось:",
+        downloadedLabel = "Завантажено:",
+        segmentsLabel = "сегментів"
     )
 
     private val spanishStrings = AppStrings(
