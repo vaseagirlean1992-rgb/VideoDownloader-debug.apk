@@ -376,6 +376,9 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
      * Returns true if download started immediately without opening the modal picker.
      */
     fun startDetectedStreamDownload(stream: DetectedStream, outputType: MediaOutputType): Boolean {
+        if (stream.isDrmProtected) {
+            return false
+        }
         val groupKey = streamGroupKey(stream)
         val groupMembersRaw = _rawDetectedStreams.value
             .filter { streamGroupKey(it) == groupKey }
@@ -849,6 +852,10 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     private fun buildGroupedStreamsForDisplay(raw: List<DetectedStream>): List<DetectedStream> {
         if (raw.isEmpty()) return emptyList()
         val preferAudioFirst = _selectedOutputType.value == MediaOutputType.AUDIO
+        val nonDrmLongMovieReferers = raw
+            .filter { !it.isAudioOnly && !it.isDrmProtected && it.durationSec >= 1200.0 }
+            .mapNotNull { it.refererUrl?.substringBefore('#')?.trimEnd('/')?.lowercase()?.takeIf { r -> r.isNotBlank() } }
+            .toSet()
         val groupedCards = raw
             .groupBy { streamGroupKey(it) }
             .values
@@ -937,17 +944,26 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 val preferredTitle = members
                     .firstOrNull { !isGenericStreamTitle(cleanDisplayTitle(it.title), it.refererUrl) }
                     ?.title ?: rep.title
+                val allPoolDrm = pool.all { it.isDrmProtected }
                 rep.copy(
                     title = cleanDisplayTitle(preferredTitle),
+                    qualityLabel = if (allPoolDrm) "DRM" else rep.qualityLabel,
+                    height = if (allPoolDrm) 0 else rep.height,
+                    audioBitrateKbps = if (allPoolDrm) 0 else bestAudioKbps,
+                    bandwidthBps = if (allPoolDrm) 0L else rep.bandwidthBps,
                     durationSec = bestDuration,
-                    audioBitrateKbps = bestAudioKbps,
-                    sizeBytes = bestSizeBytes,
-                    availableAudioTracks = mergedAudioTracks,
-                    pairedAudioUrl = rep.pairedAudioUrl ?: bestAudioStream?.url,
-                    isMultiVariant = rep.isMultiVariant || hasMultiVariants,
+                    sizeBytes = if (allPoolDrm) 0L else bestSizeBytes,
+                    isDrmProtected = allPoolDrm,
+                    availableAudioTracks = if (allPoolDrm) emptyList() else mergedAudioTracks,
+                    pairedAudioUrl = if (allPoolDrm) null else (rep.pairedAudioUrl ?: bestAudioStream?.url),
+                    isMultiVariant = if (allPoolDrm) false else (rep.isMultiVariant || hasMultiVariants),
                     isProbing = rep.isProbing && pool.all { it.isProbing },
                     detectedAt = earliestDetectedAt
                 )
+            }
+            .filter { card ->
+                val refKey = card.refererUrl?.substringBefore('#')?.trimEnd('/')?.lowercase().orEmpty()
+                !(refKey in nonDrmLongMovieReferers && card.durationSec in 1.0..240.0)
             }
         return groupedCards.sortedWith(
             compareByDescending<DetectedStream> {
@@ -1248,6 +1264,31 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
 
                 when (result) {
                     is StreamInspectionResult.MasterVariants -> {
+                        if (result.isDrmProtected) {
+                            val drmDur = (result.variants + result.audioVariants)
+                                .maxOfOrNull { it.durationSec } ?: 0.0
+                            _rawDetectedStreams.update { current ->
+                                sortStreams(
+                                    current.map { item ->
+                                        if (item.url == resourceUrl) {
+                                            item.copy(
+                                                qualityLabel = "DRM",
+                                                height = 0,
+                                                audioBitrateKbps = 0,
+                                                bandwidthBps = 0L,
+                                                sizeBytes = 0L,
+                                                durationSec = if (drmDur > 0.0) drmDur else item.durationSec,
+                                                isMultiVariant = false,
+                                                isDrmProtected = true,
+                                                availableAudioTracks = emptyList(),
+                                                isProbing = false
+                                            )
+                                        } else item
+                                    }
+                                )
+                            }
+                            return@launch
+                        }
                         result.variants.forEach { variant ->
                             variantMetadataMap[variant.targetUrl] = variant
                         }
@@ -1455,35 +1496,52 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                             sortStreams(
                                 current.map { item ->
                                     if (item.url == resourceUrl) {
-                                        val finalHeight = if (result.height > 0) result.height else item.height
-                                        val finalAudioKbps = if (result.audioBitrateKbps > 0) result.audioBitrateKbps else item.audioBitrateKbps
-                                        val finalAudioOnly = result.isAudioOnly || item.isAudioOnly
-                                        val finalFmt = result.formatTag.ifBlank { item.formatTag }
-                                        val finalLabel = when {
-                                            finalAudioOnly && item.audioLanguage.isNotBlank() && finalAudioKbps > 0 ->
-                                                "${item.audioLanguage} • $finalAudioKbps kbps"
-                                            finalAudioOnly && item.audioLanguage.isNotBlank() ->
-                                                item.audioLanguage
-                                            result.label.isNotBlank() -> result.label
-                                            else -> item.qualityLabel
-                                        }
-                                        val finalAudioTracks = if (result.audioTracks.isNotEmpty()) {
-                                            MediaStreamParser.deduplicateAudioTracksByLanguage(result.audioTracks)
+                                        if (result.isDrmProtected) {
+                                            item.copy(
+                                                formatTag = result.formatTag.ifBlank { item.formatTag },
+                                                height = 0,
+                                                audioBitrateKbps = 0,
+                                                bandwidthBps = 0L,
+                                                sizeBytes = 0L,
+                                                durationSec = if (result.durationSec > 0.0) result.durationSec else item.durationSec,
+                                                qualityLabel = "DRM",
+                                                availableAudioTracks = emptyList(),
+                                                isMultiVariant = false,
+                                                isDrmProtected = true,
+                                                isProbing = false
+                                            )
                                         } else {
-                                            item.availableAudioTracks
+                                            val finalHeight = if (result.height > 0) result.height else item.height
+                                            val finalAudioKbps = if (result.audioBitrateKbps > 0) result.audioBitrateKbps else item.audioBitrateKbps
+                                            val finalAudioOnly = result.isAudioOnly || item.isAudioOnly
+                                            val finalFmt = result.formatTag.ifBlank { item.formatTag }
+                                            val finalLabel = when {
+                                                finalAudioOnly && item.audioLanguage.isNotBlank() && finalAudioKbps > 0 ->
+                                                    "${item.audioLanguage} • $finalAudioKbps kbps"
+                                                finalAudioOnly && item.audioLanguage.isNotBlank() ->
+                                                    item.audioLanguage
+                                                result.label.isNotBlank() -> result.label
+                                                else -> item.qualityLabel
+                                            }
+                                            val finalAudioTracks = if (result.audioTracks.isNotEmpty()) {
+                                                MediaStreamParser.deduplicateAudioTracksByLanguage(result.audioTracks)
+                                            } else {
+                                                item.availableAudioTracks
+                                            }
+                                            item.copy(
+                                                formatTag = finalFmt,
+                                                isAudioOnly = finalAudioOnly,
+                                                height = if (finalAudioOnly) 0 else finalHeight,
+                                                audioBitrateKbps = finalAudioKbps,
+                                                bandwidthBps = if (result.bandwidthBps > 0L) result.bandwidthBps else item.bandwidthBps,
+                                                sizeBytes = if (result.sizeBytes > 0L) result.sizeBytes else item.sizeBytes,
+                                                durationSec = if (result.durationSec > 0.0) result.durationSec else item.durationSec,
+                                                qualityLabel = finalLabel,
+                                                availableAudioTracks = finalAudioTracks,
+                                                isDrmProtected = false,
+                                                isProbing = false
+                                            )
                                         }
-                                        item.copy(
-                                            formatTag = finalFmt,
-                                            isAudioOnly = finalAudioOnly,
-                                            height = if (finalAudioOnly) 0 else finalHeight,
-                                            audioBitrateKbps = finalAudioKbps,
-                                            bandwidthBps = if (result.bandwidthBps > 0L) result.bandwidthBps else item.bandwidthBps,
-                                            sizeBytes = if (result.sizeBytes > 0L) result.sizeBytes else item.sizeBytes,
-                                            durationSec = if (result.durationSec > 0.0) result.durationSec else item.durationSec,
-                                            qualityLabel = finalLabel,
-                                            availableAudioTracks = finalAudioTracks,
-                                            isProbing = false
-                                        )
                                     } else item
                                 }
                             )

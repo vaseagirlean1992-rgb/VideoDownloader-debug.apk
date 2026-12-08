@@ -149,7 +149,9 @@ data class AppStrings(
     val audioLanguagesShort: String = "audio langs",
     val remainingTimeLabel: String = "Remaining:",
     val downloadedLabel: String = "Downloaded:",
-    val segmentsLabel: String = "segments"
+    val segmentsLabel: String = "segments",
+    val drmProtectedHint: String = "DRM protected",
+    val drmProtectedToast: String = "This stream uses hardware Widevine DRM protection and cannot be downloaded."
 ) {
     fun describeHeight(height: Int): String {
         return when {
@@ -325,7 +327,9 @@ object StringsProvider {
         audioLanguagesShort = "limbi audio",
         remainingTimeLabel = "Rămas:",
         downloadedLabel = "Descărcat:",
-        segmentsLabel = "segmente"
+        segmentsLabel = "segmente",
+        drmProtectedHint = "Protejat DRM",
+        drmProtectedToast = "Acest flux este protejat cu DRM (Widevine) și nu poate fi descărcat."
     )
 
     private val russianStrings = AppStrings(
@@ -418,7 +422,9 @@ object StringsProvider {
         audioLanguagesShort = "язык(а) аудио",
         remainingTimeLabel = "Осталось:",
         downloadedLabel = "Загружено:",
-        segmentsLabel = "сегментов"
+        segmentsLabel = "сегментов",
+        drmProtectedHint = "Защита DRM",
+        drmProtectedToast = "Этот поток защищён аппаратным DRM (Widevine) и не может быть скачан."
     )
 
     private val ukrainianStrings = AppStrings(

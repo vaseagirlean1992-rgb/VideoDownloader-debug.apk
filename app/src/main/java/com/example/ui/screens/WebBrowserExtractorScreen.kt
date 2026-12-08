@@ -54,6 +54,7 @@ import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.ArrowBack
 import androidx.compose.material.icons.filled.AudioFile
+import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.Computer
 import androidx.compose.material.icons.filled.ExpandLess
 import androidx.compose.material.icons.filled.ExpandMore
@@ -109,6 +110,7 @@ import com.example.ui.theme.CyanAccent
 import com.example.ui.theme.DarkBackground
 import com.example.ui.theme.DarkSurface
 import com.example.ui.theme.DarkSurfaceElevated
+import com.example.ui.theme.DarkSurfaceHigh
 import com.example.ui.theme.JetBrainsMono
 import com.example.ui.theme.MintSection
 import com.example.ui.theme.TextMuted
@@ -117,6 +119,7 @@ import com.example.ui.theme.VioletBright
 import com.example.ui.theme.VioletHeaderEnd
 import com.example.ui.theme.VioletHeaderStart
 import com.example.ui.theme.VioletPrimary
+import com.example.ui.theme.WarningOrange
 import kotlinx.coroutines.delay
 
 @OptIn(ExperimentalLayoutApi::class)
@@ -827,12 +830,34 @@ fun WebBrowserExtractorScreen(
         }
     }
 
-    BackHandler {
+    fun navigateBackInBrowser(exitIfAtRoot: Boolean) {
         if (webView.canGoBack()) {
             webView.goBack()
-        } else {
-            onClose()
+            return
         }
+        val curClean = currentPageUrl.trimEnd('/')
+        val initClean = initialUrl.trimEnd('/')
+        val rootUrl = runCatching {
+            val u = Uri.parse(currentPageUrl.ifBlank { initialUrl })
+            if (!u.scheme.isNullOrBlank() && !u.host.isNullOrBlank()) "${u.scheme}://${u.host}" else null
+        }.getOrNull()?.trimEnd('/')
+        when {
+            initClean.isNotBlank() && !curClean.equals(initClean, ignoreCase = true) -> {
+                pageErrorMessage = null
+                isBlankPageHintVisible = false
+                webView.loadUrl(initialUrl)
+            }
+            !rootUrl.isNullOrBlank() && !curClean.equals(rootUrl, ignoreCase = true) -> {
+                pageErrorMessage = null
+                isBlankPageHintVisible = false
+                webView.loadUrl(rootUrl)
+            }
+            exitIfAtRoot -> onClose()
+        }
+    }
+
+    BackHandler {
+        navigateBackInBrowser(exitIfAtRoot = true)
     }
 
     DisposableEffect(Unit) {
@@ -863,7 +888,7 @@ fun WebBrowserExtractorScreen(
                 verticalAlignment = Alignment.CenterVertically
             ) {
                 IconButton(
-                    onClick = onClose,
+                    onClick = { navigateBackInBrowser(exitIfAtRoot = false) },
                     modifier = Modifier.testTag("browser_back_button")
                 ) {
                     Icon(
@@ -931,6 +956,17 @@ fun WebBrowserExtractorScreen(
                     Icon(
                         imageVector = Icons.Filled.Refresh,
                         contentDescription = "Reload",
+                        tint = Color.White
+                    )
+                }
+
+                IconButton(
+                    onClick = onClose,
+                    modifier = Modifier.testTag("browser_close_button")
+                ) {
+                    Icon(
+                        imageVector = Icons.Filled.Close,
+                        contentDescription = strings.close,
                         tint = Color.White
                     )
                 }
@@ -1379,29 +1415,32 @@ fun WebBrowserExtractorScreen(
                         verticalArrangement = Arrangement.spacedBy(8.dp)
                     ) {
                         itemsIndexed(detectedStreams, key = { _, it -> it.url }) { index, stream ->
-                            val isBestVideo = !stream.isAudioOnly && (stream.height >= 1080 || (index == 0 && stream.height > 0))
-                            val isBestAudio = stream.isAudioOnly && (stream.audioBitrateKbps >= 300 || (stream.audioBitrateKbps >= 128 && detectedStreams.filter { it.isAudioOnly }.maxOfOrNull { it.audioBitrateKbps } == stream.audioBitrateKbps))
+                            val isBestVideo = !stream.isDrmProtected && !stream.isAudioOnly && (stream.height >= 1080 || (index == 0 && stream.height > 0))
+                            val isBestAudio = !stream.isDrmProtected && stream.isAudioOnly && (stream.audioBitrateKbps >= 300 || (stream.audioBitrateKbps >= 128 && detectedStreams.filter { it.isAudioOnly }.maxOfOrNull { it.audioBitrateKbps } == stream.audioBitrateKbps))
                             val isBestQuality = isBestVideo || isBestAudio
-                            val stillProbing = stream.isProbing && stream.height == 0 && stream.audioBitrateKbps == 0
+                            val stillProbing = stream.isProbing && stream.height == 0 && stream.audioBitrateKbps == 0 && !stream.isDrmProtected
 
                             val qualityBadgeBg = when {
+                                stream.isDrmProtected -> WarningOrange.copy(alpha = 0.22f)
                                 isBestQuality -> MintSection.copy(alpha = 0.22f)
                                 stream.isAudioOnly -> MintSection.copy(alpha = 0.16f)
                                 stream.height >= 720 -> VioletPrimary.copy(alpha = 0.28f)
                                 else -> Color.White.copy(alpha = 0.10f)
                             }
                             val qualityBadgeFg = when {
+                                stream.isDrmProtected -> WarningOrange
                                 isBestQuality -> MintSection
                                 stream.isAudioOnly -> MintSection
                                 stream.height >= 720 -> VioletBright
                                 else -> Color.White
                             }
-                            val videoSizeText = if (!stream.isAudioOnly) {
+                            val videoSizeText = if (!stream.isDrmProtected && !stream.isAudioOnly) {
                                 MediaStoreSaver.formatCompactFileSize(stream.sizeBytes)
                             } else {
                                 ""
                             }
                             val audioSizeBytes = when {
+                                stream.isDrmProtected -> 0L
                                 stream.isAudioOnly && stream.sizeBytes > 0L -> stream.sizeBytes
                                 stream.audioBitrateKbps > 0 && stream.durationSec > 0.0 ->
                                     ((stream.audioBitrateKbps * 1000.0 * stream.durationSec) / 8.0).toLong()
@@ -1410,6 +1449,7 @@ fun WebBrowserExtractorScreen(
                             val audioSizeText = MediaStoreSaver.formatCompactFileSize(audioSizeBytes)
 
                             val baseQualityText = when {
+                                stream.isDrmProtected -> "DRM"
                                 stream.isAudioOnly && stream.audioLanguage.isNotBlank() && stream.audioBitrateKbps > 0 ->
                                     "${stream.audioLanguage} • ${stream.audioBitrateKbps}k"
                                 stream.isAudioOnly && stream.audioLanguage.isNotBlank() ->
@@ -1418,43 +1458,50 @@ fun WebBrowserExtractorScreen(
                                 else -> stream.qualityLabel.ifBlank { stream.formatTag.uppercase() }
                             }
                             val qualityBadgeText = when {
+                                stream.isDrmProtected -> "DRM"
                                 !stream.isAudioOnly && videoSizeText.isNotEmpty() -> "$baseQualityText-$videoSizeText"
                                 stream.isAudioOnly && audioSizeText.isNotEmpty() -> "$baseQualityText-$audioSizeText"
                                 else -> baseQualityText
                             }
-                            val tierLabel = if (stream.isAudioOnly) {
+                            val tierLabel = if (stream.isDrmProtected) {
+                                ""
+                            } else if (stream.isAudioOnly) {
                                 strings.describeShortAudioTier(stream.audioBitrateKbps)
                             } else {
                                 strings.describeShortTier(stream.height)
                             }
                             val metaParts = buildList {
-                                if (tierLabel.isNotEmpty()) add(tierLabel)
-                                add(stream.formatTag.uppercase())
                                 if (stream.durationSec >= 1.0) {
                                     add(MediaStoreSaver.formatDuration((stream.durationSec * 1000.0).toLong()))
                                 }
-                                if (!stream.isAudioOnly && MediaStreamParser.hasMultipleAudioLanguages(stream.availableAudioTracks)) {
-                                    val langTracks = stream.availableAudioTracks.filter {
-                                        MediaStreamParser.hasIdentifiableAudioLanguage(it)
+                                add(stream.formatTag.uppercase())
+                                if (stream.isDrmProtected) {
+                                    add(strings.drmProtectedHint)
+                                } else {
+                                    if (tierLabel.isNotEmpty()) add(tierLabel)
+                                    if (!stream.isAudioOnly && MediaStreamParser.hasMultipleAudioLanguages(stream.availableAudioTracks)) {
+                                        val langTracks = stream.availableAudioTracks.filter {
+                                            MediaStreamParser.hasIdentifiableAudioLanguage(it)
+                                        }
+                                        val codes = langTracks
+                                            .mapNotNull { it.languageCode.uppercase().takeIf { c -> c.isNotBlank() } ?: it.audioLanguageLabel.takeIf { l -> l.isNotBlank() } }
+                                            .distinct()
+                                            .take(4)
+                                        val codesSuffix = if (codes.isNotEmpty()) " (${codes.joinToString(", ")})" else ""
+                                        add("${langTracks.size} ${strings.audioLanguagesShort}$codesSuffix")
+                                    } else if (!stream.isAudioOnly && stream.audioLanguage.isNotBlank()) {
+                                        add(stream.audioLanguage)
                                     }
-                                    val codes = langTracks
-                                        .mapNotNull { it.languageCode.uppercase().takeIf { c -> c.isNotBlank() } ?: it.audioLanguageLabel.takeIf { l -> l.isNotBlank() } }
-                                        .distinct()
-                                        .take(4)
-                                    val codesSuffix = if (codes.isNotEmpty()) " (${codes.joinToString(", ")})" else ""
-                                    add("${langTracks.size} ${strings.audioLanguagesShort}$codesSuffix")
-                                } else if (!stream.isAudioOnly && stream.audioLanguage.isNotBlank()) {
-                                    add(stream.audioLanguage)
-                                }
-                                if (!stream.isAudioOnly && stream.bandwidthBps > 0L) {
-                                    val kbps = stream.bandwidthBps / 1000L
-                                    if (kbps >= 1000L) {
-                                        add(String.format("%.1f Mbps", stream.bandwidthBps / 1_000_000.0))
-                                    } else {
-                                        add("$kbps kbps")
+                                    if (!stream.isAudioOnly && stream.bandwidthBps > 0L) {
+                                        val kbps = stream.bandwidthBps / 1000L
+                                        if (kbps >= 1000L) {
+                                            add(String.format("%.1f Mbps", stream.bandwidthBps / 1_000_000.0))
+                                        } else {
+                                            add("$kbps kbps")
+                                        }
+                                    } else if (stream.sizeBytes > 0L) {
+                                        add(MediaStoreSaver.formatFileSize(stream.sizeBytes))
                                     }
-                                } else if (stream.sizeBytes > 0L) {
-                                    add(MediaStoreSaver.formatFileSize(stream.sizeBytes))
                                 }
                             }.joinToString(" • ")
 
@@ -1529,112 +1576,141 @@ fun WebBrowserExtractorScreen(
                                         )
                                     }
                                     Spacer(Modifier.width(8.dp))
-                                    if (!stream.isAudioOnly) {
-                                        val shortQuality = when {
-                                            stream.height > 0 -> "${stream.height}p"
-                                            stream.qualityLabel.isNotBlank() && stream.qualityLabel != stream.formatTag.uppercase() ->
-                                                stream.qualityLabel
-                                            else -> ""
+                                    if (stream.isDrmProtected) {
+                                        FilledTonalButton(
+                                            onClick = {
+                                                android.widget.Toast.makeText(
+                                                    context,
+                                                    strings.drmProtectedToast,
+                                                    android.widget.Toast.LENGTH_LONG
+                                                ).show()
+                                            },
+                                            colors = ButtonDefaults.filledTonalButtonColors(
+                                                containerColor = DarkSurfaceHigh,
+                                                contentColor = WarningOrange
+                                            ),
+                                            contentPadding = PaddingValues(horizontal = 12.dp, vertical = 4.dp),
+                                            modifier = Modifier
+                                                .heightIn(min = 44.dp)
+                                                .testTag("stream_drm_button_$index")
+                                        ) {
+                                            Icon(Icons.Filled.Warning, null, modifier = Modifier.size(15.dp))
+                                            Spacer(Modifier.width(4.dp))
+                                            Text(
+                                                text = "DRM",
+                                                style = MaterialTheme.typography.labelMedium,
+                                                fontWeight = FontWeight.Bold,
+                                                maxLines = 1
+                                            )
                                         }
-                                        val mp4TopLabel = if (videoSizeText.isNotEmpty()) {
-                                            "MP4"
-                                        } else if (shortQuality.isNotEmpty()) {
-                                            "MP4 $shortQuality"
-                                        } else {
-                                            "MP4"
+                                    } else {
+                                        if (!stream.isAudioOnly) {
+                                            val shortQuality = when {
+                                                stream.height > 0 -> "${stream.height}p"
+                                                stream.qualityLabel.isNotBlank() && stream.qualityLabel != stream.formatTag.uppercase() ->
+                                                    stream.qualityLabel
+                                                else -> ""
+                                            }
+                                            val mp4TopLabel = if (videoSizeText.isNotEmpty()) {
+                                                "MP4"
+                                            } else if (shortQuality.isNotEmpty()) {
+                                                "MP4 $shortQuality"
+                                            } else {
+                                                "MP4"
+                                            }
+                                            val mp4BottomLabel = when {
+                                                shortQuality.isNotEmpty() && videoSizeText.isNotEmpty() -> "$shortQuality-$videoSizeText"
+                                                videoSizeText.isNotEmpty() -> videoSizeText
+                                                else -> ""
+                                            }
+                                            FilledTonalButton(
+                                                onClick = {
+                                                    onDownloadStream(stream, MediaOutputType.VIDEO)
+                                                },
+                                                colors = ButtonDefaults.filledTonalButtonColors(
+                                                    containerColor = if (isBestVideo) MintSection else VioletPrimary,
+                                                    contentColor = if (isBestVideo) Color.Black else Color.White
+                                                ),
+                                                contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp),
+                                                modifier = Modifier
+                                                    .heightIn(min = 44.dp)
+                                                    .testTag("stream_mp4_button_$index")
+                                            ) {
+                                                Icon(Icons.Filled.VideoFile, null, modifier = Modifier.size(15.dp))
+                                                Spacer(Modifier.width(4.dp))
+                                                if (mp4BottomLabel.isNotEmpty()) {
+                                                    Column(horizontalAlignment = Alignment.CenterHorizontally) {
+                                                        Text(
+                                                            text = mp4TopLabel,
+                                                            style = MaterialTheme.typography.labelSmall,
+                                                            fontWeight = FontWeight.Bold,
+                                                            lineHeight = 12.sp,
+                                                            maxLines = 1
+                                                        )
+                                                        Text(
+                                                            text = mp4BottomLabel,
+                                                            style = MaterialTheme.typography.labelSmall,
+                                                            fontWeight = FontWeight.Bold,
+                                                            lineHeight = 12.sp,
+                                                            maxLines = 1
+                                                        )
+                                                    }
+                                                } else {
+                                                    Text(
+                                                        text = mp4TopLabel,
+                                                        style = MaterialTheme.typography.labelMedium,
+                                                        fontWeight = FontWeight.Bold,
+                                                        maxLines = 1
+                                                    )
+                                                }
+                                            }
+                                            Spacer(Modifier.width(6.dp))
                                         }
-                                        val mp4BottomLabel = when {
-                                            shortQuality.isNotEmpty() && videoSizeText.isNotEmpty() -> "$shortQuality-$videoSizeText"
-                                            videoSizeText.isNotEmpty() -> videoSizeText
-                                            else -> ""
+                                        val mp3TopLabel = when {
+                                            stream.isAudioOnly && stream.audioBitrateKbps > 0 -> "MP3 ${stream.audioBitrateKbps} kbps"
+                                            stream.audioBitrateKbps > 0 -> "MP3 ${stream.audioBitrateKbps}k"
+                                            else -> "MP3"
                                         }
                                         FilledTonalButton(
                                             onClick = {
-                                                onDownloadStream(stream, MediaOutputType.VIDEO)
+                                                onDownloadStream(stream, MediaOutputType.AUDIO)
                                             },
                                             colors = ButtonDefaults.filledTonalButtonColors(
-                                                containerColor = if (isBestVideo) MintSection else VioletPrimary,
-                                                contentColor = if (isBestVideo) Color.Black else Color.White
+                                                containerColor = if (isBestAudio) MintSection else MintSection.copy(alpha = 0.22f),
+                                                contentColor = if (isBestAudio) Color.Black else MintSection
                                             ),
                                             contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp),
                                             modifier = Modifier
                                                 .heightIn(min = 44.dp)
-                                                .testTag("stream_mp4_button_$index")
+                                                .testTag("stream_mp3_button_$index")
                                         ) {
-                                            Icon(Icons.Filled.VideoFile, null, modifier = Modifier.size(15.dp))
+                                            Icon(Icons.Filled.AudioFile, null, modifier = Modifier.size(15.dp))
                                             Spacer(Modifier.width(4.dp))
-                                            if (mp4BottomLabel.isNotEmpty()) {
+                                            if (audioSizeText.isNotEmpty()) {
                                                 Column(horizontalAlignment = Alignment.CenterHorizontally) {
                                                     Text(
-                                                        text = mp4TopLabel,
+                                                        text = mp3TopLabel,
                                                         style = MaterialTheme.typography.labelSmall,
                                                         fontWeight = FontWeight.Bold,
                                                         lineHeight = 12.sp,
                                                         maxLines = 1
                                                     )
                                                     Text(
-                                                        text = mp4BottomLabel,
+                                                        text = audioSizeText,
                                                         style = MaterialTheme.typography.labelSmall,
-                                                        fontWeight = FontWeight.Bold,
+                                                        fontWeight = FontWeight.SemiBold,
                                                         lineHeight = 12.sp,
                                                         maxLines = 1
                                                     )
                                                 }
                                             } else {
                                                 Text(
-                                                    text = mp4TopLabel,
+                                                    text = mp3TopLabel,
                                                     style = MaterialTheme.typography.labelMedium,
                                                     fontWeight = FontWeight.Bold,
                                                     maxLines = 1
                                                 )
                                             }
-                                        }
-                                        Spacer(Modifier.width(6.dp))
-                                    }
-                                    val mp3TopLabel = when {
-                                        stream.isAudioOnly && stream.audioBitrateKbps > 0 -> "MP3 ${stream.audioBitrateKbps} kbps"
-                                        stream.audioBitrateKbps > 0 -> "MP3 ${stream.audioBitrateKbps}k"
-                                        else -> "MP3"
-                                    }
-                                    FilledTonalButton(
-                                        onClick = {
-                                            onDownloadStream(stream, MediaOutputType.AUDIO)
-                                        },
-                                        colors = ButtonDefaults.filledTonalButtonColors(
-                                            containerColor = if (isBestAudio) MintSection else MintSection.copy(alpha = 0.22f),
-                                            contentColor = if (isBestAudio) Color.Black else MintSection
-                                        ),
-                                        contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp),
-                                        modifier = Modifier
-                                            .heightIn(min = 44.dp)
-                                            .testTag("stream_mp3_button_$index")
-                                    ) {
-                                        Icon(Icons.Filled.AudioFile, null, modifier = Modifier.size(15.dp))
-                                        Spacer(Modifier.width(4.dp))
-                                        if (audioSizeText.isNotEmpty()) {
-                                            Column(horizontalAlignment = Alignment.CenterHorizontally) {
-                                                Text(
-                                                    text = mp3TopLabel,
-                                                    style = MaterialTheme.typography.labelSmall,
-                                                    fontWeight = FontWeight.Bold,
-                                                    lineHeight = 12.sp,
-                                                    maxLines = 1
-                                                )
-                                                Text(
-                                                    text = audioSizeText,
-                                                    style = MaterialTheme.typography.labelSmall,
-                                                    fontWeight = FontWeight.SemiBold,
-                                                    lineHeight = 12.sp,
-                                                    maxLines = 1
-                                                )
-                                            }
-                                        } else {
-                                            Text(
-                                                text = mp3TopLabel,
-                                                style = MaterialTheme.typography.labelMedium,
-                                                fontWeight = FontWeight.Bold,
-                                                maxLines = 1
-                                            )
                                         }
                                     }
                                 }

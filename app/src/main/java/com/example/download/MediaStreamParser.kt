@@ -30,6 +30,7 @@ data class DetectedStream(
     val isProbing: Boolean = false,
     val isMultiVariant: Boolean = false,
     val isAudioOnly: Boolean = false,
+    val isDrmProtected: Boolean = false,
     val audioLanguage: String = "",
     val languageCode: String = "",
     val availableAudioTracks: List<StreamQualityOption> = emptyList(),
@@ -781,32 +782,52 @@ class MediaStreamParser(private val client: OkHttpClient) {
         }
     }
 
-    private fun probeHlsPlaylistDurationSeconds(
+    private data class HlsChildProbe(
+        val durationSec: Double,
+        val isDrmProtected: Boolean
+    )
+
+    private fun probeHlsPlaylistDurationAndDrm(
         variantUrls: List<String>,
         referer: String?,
         userAgent: String?
-    ): Double {
+    ): HlsChildProbe {
+        var sawDrm = false
         for (variantUrl in variantUrls.distinct().take(4)) {
-            val dur = try {
+            val probed = try {
                 val text = fetchText(variantUrl, referer, userAgent)
                 if (!text.trimStart().startsWith("#EXTM3U")) {
-                    0.0
+                    null
                 } else {
                     var total = 0.0
+                    var childDrm = false
                     for (line in text.lines()) {
                         val t = line.trim()
-                        if (t.startsWith("#EXTINF:")) {
-                            total += t.removePrefix("#EXTINF:").substringBefore(',').trim().toDoubleOrNull() ?: 0.0
+                        when {
+                            t.startsWith("#EXTINF:") -> {
+                                total += t.removePrefix("#EXTINF:").substringBefore(',').trim().toDoubleOrNull() ?: 0.0
+                            }
+                            t.startsWith("#EXT-X-KEY:") -> {
+                                val method = Regex("METHOD=([^,]+)").find(t)?.groupValues?.getOrNull(1)?.uppercase()
+                                if (method != null && method != "NONE" && method != "AES-128") {
+                                    childDrm = true
+                                }
+                                val u = Regex("""URI="([^"]+)"""").find(t)?.groupValues?.getOrNull(1).orEmpty()
+                                if (u.startsWith("skd://") || u.contains("widevine", true) || u.contains("playready", true)) {
+                                    childDrm = true
+                                }
+                            }
                         }
                     }
-                    total
+                    if (childDrm) sawDrm = true
+                    if (total > 0.0) HlsChildProbe(total, childDrm) else null
                 }
             } catch (_: Exception) {
-                0.0
+                null
             }
-            if (dur > 0.0) return dur
+            if (probed != null) return probed
         }
-        return 0.0
+        return HlsChildProbe(0.0, sawDrm)
     }
 
     fun probeContentTypeInfo(
@@ -982,25 +1003,7 @@ class MediaStreamParser(private val client: OkHttpClient) {
 
         if (format == "mpd") {
             val xml = fetchText(streamUrl, referer, userAgent)
-            val videoVariants = probeDashQualities(streamUrl, xml, preferAudio = false)
-            val audioVariants = probeDashQualities(streamUrl, xml, preferAudio = true)
-                .filter { it.audioBitrateKbps > 0 || it.titleLabel == "Audio" }
-            return if (videoVariants.size > 1 || audioVariants.isNotEmpty()) {
-                StreamInspectionResult.MasterVariants(
-                    variants = videoVariants,
-                    audioVariants = audioVariants
-                )
-            } else {
-                val first = videoVariants.firstOrNull()
-                StreamInspectionResult.SingleStream(
-                    height = first?.height ?: 0,
-                    audioBitrateKbps = audioVariants.firstOrNull()?.audioBitrateKbps ?: 0,
-                    bandwidthBps = first?.bandwidthBps ?: 0L,
-                    sizeBytes = first?.contentLengthBytes ?: 0L,
-                    durationSec = first?.durationSec ?: 0.0,
-                    label = first?.titleLabel ?: "MPD"
-                )
-            }
+            return inspectDashManifest(streamUrl, xml)
         }
 
         val body = fetchText(streamUrl, referer, userAgent)
@@ -1021,8 +1024,11 @@ class MediaStreamParser(private val client: OkHttpClient) {
             var videoVariants = parseMasterHlsVariants(streamUrl, lines, preferAudio = false)
             var audioVariants = parseMasterHlsAudioVariants(streamUrl, lines)
             val candidateUrls = videoVariants.map { it.targetUrl } + audioVariants.map { it.targetUrl }
+            var childDrm = false
             if (candidateUrls.isNotEmpty()) {
-                val totalDurationSec = probeHlsPlaylistDurationSeconds(candidateUrls, referer, userAgent)
+                val childProbe = probeHlsPlaylistDurationAndDrm(candidateUrls, referer, userAgent)
+                childDrm = childProbe.isDrmProtected
+                val totalDurationSec = childProbe.durationSec
                 if (totalDurationSec > 0.0) {
                     videoVariants = videoVariants.map { opt ->
                         opt.copy(
@@ -1045,7 +1051,8 @@ class MediaStreamParser(private val client: OkHttpClient) {
             if (videoVariants.isNotEmpty() || audioVariants.isNotEmpty()) {
                 return StreamInspectionResult.MasterVariants(
                     variants = videoVariants,
-                    audioVariants = audioVariants
+                    audioVariants = audioVariants,
+                    isDrmProtected = childDrm
                 )
             }
         }
@@ -1141,10 +1148,10 @@ class MediaStreamParser(private val client: OkHttpClient) {
                 bandwidthBps = ((estimatedTotalBytes * 8.0) / totalDurationSec).toLong()
             }
         } else if (segmentEntries.isNotEmpty()) {
-            val sampleIndices = if (segmentEntries.size >= 4) {
-                listOf(0, segmentEntries.size / 2)
-            } else {
-                listOf(0)
+            val sampleIndices = when {
+                segmentEntries.size >= 6 -> listOf(segmentEntries.size / 3, (segmentEntries.size * 2) / 3)
+                segmentEntries.size >= 3 -> listOf(segmentEntries.size / 2)
+                else -> listOf(0)
             }
             var sampledBytes = 0L
             var sampledDur = 0.0
@@ -1157,8 +1164,11 @@ class MediaStreamParser(private val client: OkHttpClient) {
                 }
             }
             if (sampledBytes > 0L) {
-                if (sampledDur > 0.1) {
-                    bandwidthBps = ((sampledBytes * 8.0) / sampledDur).toLong()
+                val sampledBps = if (sampledDur > 0.1) ((sampledBytes * 8.0) / sampledDur).toLong() else 0L
+                bandwidthBps = when {
+                    knownBandwidthBps > 0L && (sampledBps == 0L || sampledBps < (knownBandwidthBps * 0.25)) -> knownBandwidthBps
+                    sampledBps > 0L -> sampledBps
+                    else -> knownBandwidthBps
                 }
                 estimatedTotalBytes = if (totalDurationSec > 0.1 && bandwidthBps > 0L) {
                     ((bandwidthBps * totalDurationSec) / 8.0).toLong()
@@ -1206,7 +1216,7 @@ class MediaStreamParser(private val client: OkHttpClient) {
             height > 0 -> "${height}p"
             approxHeight > 0 -> "~${approxHeight}p"
             audioKbps > 0 -> "$audioKbps kbps"
-            bandwidthBps > 0 -> "${bandwidthBps / 1000} kbps"
+            bandwidthBps >= 1000L -> "${bandwidthBps / 1000} kbps"
             else -> "M3U8"
         }
 
@@ -1808,7 +1818,7 @@ class MediaStreamParser(private val client: OkHttpClient) {
             var deduped = parseMasterHlsVariants(streamUrl, lines, preferAudio)
             if (deduped.isNotEmpty()) {
                 val sampleUrls = deduped.map { it.targetUrl }
-                val durationSec = probeHlsPlaylistDurationSeconds(sampleUrls, referer, userAgent)
+                val durationSec = probeHlsPlaylistDurationAndDrm(sampleUrls, referer, userAgent).durationSec
                 if (durationSec > 0.0) {
                     deduped = deduped.map { opt ->
                         if (opt.contentLengthBytes == 0L && opt.bandwidthBps > 0L) {
@@ -1866,11 +1876,22 @@ class MediaStreamParser(private val client: OkHttpClient) {
     }
 
     private fun isDashAudioTrack(mime: String, contentType: String, codecs: String, height: Int): Boolean {
+        if (mime.startsWith("image/") || mime.startsWith("text/") || mime.startsWith("application/")) return false
+        if (contentType in setOf("image", "text", "subtitles", "captions", "metadata")) return false
         if (mime.startsWith("audio") || contentType.equals("audio", ignoreCase = true)) return true
         if (mime.startsWith("video") || contentType.equals("video", ignoreCase = true) || height > 0) return false
         val c = codecs.lowercase()
         return c.contains("mp4a") || c.contains("ec-3") || c.contains("ac-3") || c.contains("ac-4") ||
             c.contains("opus") || c.contains("vorbis") || c.contains("flac") || c.contains("mp3")
+    }
+
+    private fun isDashVideoTrack(mime: String, contentType: String, codecs: String, height: Int, width: Int): Boolean {
+        if (mime.startsWith("image/") || mime.startsWith("text/") || mime.startsWith("application/")) return false
+        if (contentType in setOf("image", "text", "subtitles", "captions", "metadata")) return false
+        if (mime.startsWith("video") || contentType.equals("video", ignoreCase = true) || height > 0 || width > 0) return true
+        val c = codecs.lowercase()
+        return c.contains("avc") || c.contains("hvc") || c.contains("hev") || c.contains("vp9") ||
+            c.contains("vp09") || c.contains("vp8") || c.contains("av01") || c.contains("mp4v")
     }
 
     private fun isMuxerFriendlyAudioCodec(codecs: String): Boolean {
@@ -1895,7 +1916,61 @@ class MediaStreamParser(private val client: OkHttpClient) {
         return null
     }
 
+    private data class DashProbeSummary(
+        val options: List<StreamQualityOption>,
+        val hasRealTracks: Boolean,
+        val hasDrmProtection: Boolean,
+        val durationSec: Double
+    )
+
+    fun inspectDashManifest(mpdUrl: String, xmlContent: String): StreamInspectionResult {
+        val vidSummary = probeDashQualitiesInternal(mpdUrl, xmlContent, preferAudio = false)
+        val audSummary = probeDashQualitiesInternal(mpdUrl, xmlContent, preferAudio = true)
+        val videoVariants = if (vidSummary.hasRealTracks) vidSummary.options else emptyList()
+        val audioVariants = if (audSummary.hasRealTracks) {
+            audSummary.options.filter { it.audioBitrateKbps > 0 || it.audioLanguageLabel.isNotBlank() || it.titleLabel == "Audio" }
+        } else {
+            emptyList()
+        }
+        val anyDrm = vidSummary.hasDrmProtection || audSummary.hasDrmProtection
+        if (videoVariants.isEmpty() && audioVariants.isEmpty() && anyDrm) {
+            return StreamInspectionResult.SingleStream(
+                height = 0,
+                audioBitrateKbps = 0,
+                bandwidthBps = 0L,
+                sizeBytes = 0L,
+                durationSec = maxOf(vidSummary.durationSec, audSummary.durationSec),
+                label = "DRM",
+                formatTag = "mpd",
+                isDrmProtected = true
+            )
+        }
+        return if (videoVariants.size > 1 || audioVariants.isNotEmpty()) {
+            StreamInspectionResult.MasterVariants(
+                variants = videoVariants.ifEmpty { vidSummary.options },
+                audioVariants = audioVariants,
+                isDrmProtected = false
+            )
+        } else {
+            val first = (videoVariants.ifEmpty { vidSummary.options }).firstOrNull()
+            StreamInspectionResult.SingleStream(
+                height = first?.height ?: 0,
+                audioBitrateKbps = audioVariants.firstOrNull()?.audioBitrateKbps ?: 0,
+                bandwidthBps = first?.bandwidthBps ?: 0L,
+                sizeBytes = first?.contentLengthBytes ?: 0L,
+                durationSec = first?.durationSec ?: maxOf(vidSummary.durationSec, audSummary.durationSec),
+                label = first?.titleLabel ?: "MPD",
+                formatTag = "mpd",
+                isDrmProtected = false
+            )
+        }
+    }
+
     fun probeDashQualities(mpdUrl: String, xmlContent: String, preferAudio: Boolean): List<StreamQualityOption> {
+        return probeDashQualitiesInternal(mpdUrl, xmlContent, preferAudio).options
+    }
+
+    private fun probeDashQualitiesInternal(mpdUrl: String, xmlContent: String, preferAudio: Boolean): DashProbeSummary {
         val parser = Xml.newPullParser()
         parser.setInput(StringReader(xmlContent))
         var periodDurationSec = 0.0
@@ -1904,11 +1979,14 @@ class MediaStreamParser(private val client: OkHttpClient) {
         var inPeriod = false
         var inSet = false
         var inRep = false
+        var hasDrmProtection = false
 
         var setId = ""
         var setMime = ""
         var setContentType = ""
         var setCodecs = ""
+        var setHeight = 0
+        var setWidth = 0
         var setLang = ""
         var setLabel = ""
         var setRole = ""
@@ -1920,6 +1998,7 @@ class MediaStreamParser(private val client: OkHttpClient) {
         var repId = ""
         var repBandwidth = 0L
         var repHeight = 0
+        var repWidth = 0
         var repMime = ""
         var repContentType = ""
         var repCodecs = ""
@@ -1957,6 +2036,8 @@ class MediaStreamParser(private val client: OkHttpClient) {
                         setMime = getXmlAttr(parser, "mimeType")?.lowercase().orEmpty()
                         setContentType = getXmlAttr(parser, "contentType")?.lowercase().orEmpty()
                         setCodecs = getXmlAttr(parser, "codecs")?.lowercase().orEmpty()
+                        setHeight = getXmlAttr(parser, "height", "maxHeight")?.toIntOrNull() ?: 0
+                        setWidth = getXmlAttr(parser, "width", "maxWidth")?.toIntOrNull() ?: 0
                         setLang = getXmlAttr(parser, "xml:lang", "lang").orEmpty()
                         setLabel = getXmlAttr(parser, "label").orEmpty()
                         setRole = ""
@@ -1984,6 +2065,7 @@ class MediaStreamParser(private val client: OkHttpClient) {
                     "ContentProtection" -> {
                         val scheme = getXmlAttr(parser, "schemeIdUri")?.lowercase().orEmpty()
                         if (scheme.contains("edef8ba9") || scheme.contains("widevine") || scheme.contains("playready") || scheme.contains("mp4protection")) {
+                            hasDrmProtection = true
                             if (inRep) repProtected = true else if (inSet) setProtected = true
                         }
                     }
@@ -2011,7 +2093,8 @@ class MediaStreamParser(private val client: OkHttpClient) {
                             repHasAudioConfig = setHasAudioConfig
                             repId = getXmlAttr(parser, "id").orEmpty()
                             repBandwidth = getXmlAttr(parser, "bandwidth")?.toLongOrNull() ?: 0L
-                            repHeight = getXmlAttr(parser, "height")?.toIntOrNull() ?: 0
+                            repHeight = getXmlAttr(parser, "height")?.toIntOrNull() ?: setHeight
+                            repWidth = getXmlAttr(parser, "width")?.toIntOrNull() ?: setWidth
                             repMime = getXmlAttr(parser, "mimeType")?.takeIf { it.isNotBlank() }?.lowercase() ?: setMime
                             repContentType = getXmlAttr(parser, "contentType")?.takeIf { it.isNotBlank() }?.lowercase() ?: setContentType
                             repCodecs = getXmlAttr(parser, "codecs")?.takeIf { it.isNotBlank() }?.lowercase() ?: setCodecs
@@ -2027,8 +2110,11 @@ class MediaStreamParser(private val client: OkHttpClient) {
                     "Representation" -> {
                         if (inSet && inRep) {
                             val isAudio = isDashAudioTrack(repMime, repContentType, repCodecs, repHeight) ||
-                                (repHasAudioConfig && repHeight == 0 && !repMime.startsWith("video"))
-                            if (!repProtected && preferAudio == isAudio && repId.isNotEmpty()) {
+                                (repHasAudioConfig && repHeight == 0 && !repMime.startsWith("video") &&
+                                    !repMime.startsWith("image/") && !repMime.startsWith("text/"))
+                            val isVideo = !isAudio && isDashVideoTrack(repMime, repContentType, repCodecs, repHeight, repWidth)
+                            val wantsTrack = (preferAudio && isAudio) || (!preferAudio && isVideo)
+                            if (!repProtected && wantsTrack && repId.isNotEmpty()) {
                                 val audioKbps = if (isAudio && repBandwidth > 0) normalizeAudioBitrateKbps((repBandwidth / 1000).toInt()) else 0
                                 val effectiveBaseUrl = repBaseUrl ?: setBaseUrl
                                 val (urlLangCode, urlLangLabel) = if (isAudio) {
@@ -2050,25 +2136,30 @@ class MediaStreamParser(private val client: OkHttpClient) {
                                         .ifBlank { urlLangLabel }
                                         .ifBlank { idFallback?.second.orEmpty() }
                                 } else ""
+                                val estHeight = if (!isAudio && repHeight == 0 && repBandwidth >= 150_000L) {
+                                    estimateHeightFromBitrate(repBandwidth)
+                                } else 0
                                 val label = when {
                                     isAudio && langLabel.isNotBlank() && audioKbps > 0 -> "$langLabel • $audioKbps kbps"
                                     isAudio && langLabel.isNotBlank() -> langLabel
                                     isAudio -> if (audioKbps > 0) "$audioKbps kbps" else "Audio"
                                     repHeight > 0 -> "${repHeight}p"
-                                    repBandwidth > 0 -> "${repBandwidth / 1000} kbps"
+                                    estHeight > 0 -> "~${estHeight}p"
+                                    repBandwidth >= 1000L -> "${repBandwidth / 1000} kbps"
                                     else -> "Auto"
                                 }
                                 val estBytes = if (repBandwidth > 0L && periodDurationSec > 0.0) {
                                     ((repBandwidth * periodDurationSec) / 8.0).toLong()
                                 } else 0L
                                 val opt = StreamQualityOption(
-                                    height = repHeight,
+                                    height = if (repHeight > 0) repHeight else estHeight,
                                     titleLabel = label,
                                     bandwidthBps = repBandwidth,
                                     targetUrl = "${mpdUrl.substringBefore("#vd_rep=")}#vd_rep=$repId",
                                     formatTag = when {
                                         isAudio && audioKbps > 0 -> "${audioKbps}k • mp3"
                                         repHeight > 0 -> "${repHeight}p • mpd"
+                                        estHeight > 0 -> "${estHeight}p • mpd"
                                         else -> "mpd"
                                     },
                                     audioBitrateKbps = audioKbps,
@@ -2109,20 +2200,27 @@ class MediaStreamParser(private val client: OkHttpClient) {
                 .sortedWith(compareByDescending<StreamQualityOption> { it.height }.thenByDescending { it.bandwidthBps })
         }
 
-        return if (sorted.isNotEmpty()) {
+        val finalList = if (sorted.isNotEmpty()) {
             sorted.mapIndexed { idx, opt -> opt.copy(isRecommended = opt.isRecommended || idx == 0) }
         } else {
             listOf(
                 StreamQualityOption(
                     height = 0,
-                    titleLabel = "Auto",
+                    titleLabel = if (hasDrmProtection) "DRM" else "Auto",
                     bandwidthBps = 0L,
                     targetUrl = mpdUrl,
                     formatTag = "mpd",
+                    durationSec = periodDurationSec,
                     isRecommended = true
                 )
             )
         }
+        return DashProbeSummary(
+            options = finalList,
+            hasRealTracks = sorted.isNotEmpty(),
+            hasDrmProtection = hasDrmProtection,
+            durationSec = periodDurationSec
+        )
     }
 
     fun parseStreamPlaylist(
@@ -2679,27 +2777,33 @@ class MediaStreamParser(private val client: OkHttpClient) {
                     when (parser.name) {
                         "Representation" -> {
                             if (inAdaptationSet) {
+                                val isNonAv = repMime.startsWith("image/") ||
+                                    repMime.startsWith("text/") ||
+                                    repMime.startsWith("application/") ||
+                                    repContentType in setOf("image", "text", "subtitles", "captions", "metadata")
                                 val effectiveIsAudio = isDashAudioTrack(repMime, repContentType, repCodecs, repHeight) ||
-                                    (repHasAudioConfig && repHeight == 0 && !repMime.startsWith("video"))
-                                candidates.add(
-                                    DashCandidate(
-                                        periodIndex = currentPeriodIndex,
-                                        periodDurationSec = currentPeriodDurationSec,
-                                        isAudio = effectiveIsAudio,
-                                        codecs = repCodecs,
-                                        bandwidth = repBandwidth,
-                                        baseUrl = repBaseUrl ?: setBaseUrl,
-                                        initTemplate = repTemplateInit ?: setTemplateInit,
-                                        mediaTemplate = repTemplateMedia ?: setTemplateMedia,
-                                        repId = repId,
-                                        timescale = repTimescale ?: setTimescale,
-                                        segDuration = repDuration ?: setDuration,
-                                        startNumber = repStartNumber ?: setStartNumber,
-                                        timeline = if (repTimelineTimes.isNotEmpty()) repTimelineTimes.toList() else setTimelineTimes.toList(),
-                                        segmentListUrls = if (repSegmentListUrls.isNotEmpty()) repSegmentListUrls.toList() else setSegmentListUrls.toList(),
-                                        isProtected = repProtected
+                                    (repHasAudioConfig && repHeight == 0 && !repMime.startsWith("video") && !isNonAv)
+                                if (!isNonAv) {
+                                    candidates.add(
+                                        DashCandidate(
+                                            periodIndex = currentPeriodIndex,
+                                            periodDurationSec = currentPeriodDurationSec,
+                                            isAudio = effectiveIsAudio,
+                                            codecs = repCodecs,
+                                            bandwidth = repBandwidth,
+                                            baseUrl = repBaseUrl ?: setBaseUrl,
+                                            initTemplate = repTemplateInit ?: setTemplateInit,
+                                            mediaTemplate = repTemplateMedia ?: setTemplateMedia,
+                                            repId = repId,
+                                            timescale = repTimescale ?: setTimescale,
+                                            segDuration = repDuration ?: setDuration,
+                                            startNumber = repStartNumber ?: setStartNumber,
+                                            timeline = if (repTimelineTimes.isNotEmpty()) repTimelineTimes.toList() else setTimelineTimes.toList(),
+                                            segmentListUrls = if (repSegmentListUrls.isNotEmpty()) repSegmentListUrls.toList() else setSegmentListUrls.toList(),
+                                            isProtected = repProtected
+                                        )
                                     )
-                                )
+                                }
                             }
                             inRepresentation = false
                             repId = ""
