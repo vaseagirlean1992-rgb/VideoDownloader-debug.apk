@@ -563,7 +563,10 @@ object MediaMuxerHelper {
             var buffer = ByteBuffer.allocate(maxInputSize)
             val bufferInfo = MediaCodec.BufferInfo()
 
-            var lastVideoPts = -1L
+            var maxVideoPts = Long.MIN_VALUE
+            var lastWrittenVideoPts = -1L
+            var forceMonotonicVideo = false
+            var videoFrameDeltaUs = 33_333L
             var videoSegOffset = 0L
             var videoInitializedOffset = false
 
@@ -608,6 +611,13 @@ object MediaMuxerHelper {
                             if (!muxStarted) {
                                 muxVideoTrack = addTrackWithSanitizedFallback(muxer, fmt)
                                 if (muxVideoTrack < 0) return RemuxResult(false, 0, 0)
+                                if (fmt.containsKey(MediaFormat.KEY_FRAME_RATE)) {
+                                    val fps = runCatching { fmt.getFloat(MediaFormat.KEY_FRAME_RATE) }.getOrNull()
+                                        ?: fmt.getInteger(MediaFormat.KEY_FRAME_RATE).toFloat()
+                                    if (fps in 10f..120f) {
+                                        videoFrameDeltaUs = (1_000_000f / fps).toLong().coerceIn(8_000L, 100_000L)
+                                    }
+                                }
                                 if (fmt.containsKey(MediaFormat.KEY_MAX_INPUT_SIZE)) {
                                     maxInputSize = maxOf(maxInputSize, fmt.getInteger(MediaFormat.KEY_MAX_INPUT_SIZE))
                                     if (buffer.capacity() < maxInputSize) {
@@ -641,7 +651,7 @@ object MediaMuxerHelper {
 
                     var videoSegAdjusted = false
                     var embAudioSegAdjusted = false
-                    var segEndVideoPts = lastVideoPts
+                    var segEndVideoPts = maxVideoPts
                     var segEndEmbAudioPts = lastAudioPts
 
                     while (vExt.sampleTrackIndex >= 0) {
@@ -687,12 +697,16 @@ object MediaMuxerHelper {
                         }
 
                         if (!videoInitializedOffset) {
-                            videoSegOffset = -rawTime
+                            // Leave small 250ms headroom so leading B-frames before first P/I frame never clamp to 0
+                            videoSegOffset = -rawTime + 250_000L
                             videoInitializedOffset = true
                             videoSegAdjusted = true
                         } else if (!videoSegAdjusted) {
-                            if ((rawTime + videoSegOffset) + 500_000L < lastVideoPts) {
-                                videoSegOffset = (lastVideoPts + 33_333L) - rawTime
+                            val candidateStart = rawTime + videoSegOffset
+                            if (maxVideoPts != Long.MIN_VALUE &&
+                                (candidateStart + 1_500_000L < maxVideoPts || candidateStart > maxVideoPts + 15_000_000L)
+                            ) {
+                                videoSegOffset = (maxVideoPts + videoFrameDeltaUs) - rawTime
                             }
                             videoSegAdjusted = true
                         }
@@ -700,7 +714,7 @@ object MediaMuxerHelper {
 
                         // Interleave separate audio samples up to current video PTS
                         while (audioMore && audioExt != null) {
-                            val aPtsRaw = maxOf(0L, audioExt.sampleTime - aFirstPts)
+                            val aPtsRaw = maxOf(0L, audioExt.sampleTime - aFirstPts) + 250_000L
                             if (aPtsRaw > vPts) break
                             buffer.clear()
                             val aSz = readSampleSafe(audioExt, buffer) { newBuf -> buffer = newBuf }
@@ -735,23 +749,47 @@ object MediaMuxerHelper {
                         if (vSz < 0) break
                         if (vSz > 0) {
                             var writeVPts = vPts
-                            if (writeVPts <= lastVideoPts) writeVPts = lastVideoPts + 1L
-                            lastVideoPts = writeVPts
-                            if (writeVPts > segEndVideoPts) segEndVideoPts = writeVPts
+                            if (forceMonotonicVideo && writeVPts <= lastWrittenVideoPts) {
+                                writeVPts = lastWrittenVideoPts + 1L
+                            } else if (writeVPts == lastWrittenVideoPts) {
+                                writeVPts = lastWrittenVideoPts + 1L
+                            }
                             @Suppress("DEPRECATION")
                             val rawFlags = vExt.sampleFlags
                             bufferInfo.offset = 0
                             bufferInfo.size = vSz
                             bufferInfo.presentationTimeUs = writeVPts
                             bufferInfo.flags = rawFlags and MediaCodec.BUFFER_FLAG_KEY_FRAME
-                            runCatching {
+                            val writtenOk = try {
                                 muxer.writeSampleData(muxVideoTrack, buffer, bufferInfo)
+                                true
+                            } catch (_: Throwable) {
+                                if (!forceMonotonicVideo && writeVPts <= lastWrittenVideoPts) {
+                                    forceMonotonicVideo = true
+                                    writeVPts = lastWrittenVideoPts + 1L
+                                    bufferInfo.presentationTimeUs = writeVPts
+                                    runCatching {
+                                        muxer.writeSampleData(muxVideoTrack, buffer, bufferInfo)
+                                    }.isSuccess
+                                } else false
+                            }
+                            if (writtenOk) {
                                 videoSamples++
+                                val prevWritten = lastWrittenVideoPts
+                                lastWrittenVideoPts = writeVPts
+                                if (prevWritten >= 0L) {
+                                    val delta = writeVPts - prevWritten
+                                    if (delta in 12_000L..85_000L) {
+                                        videoFrameDeltaUs = delta
+                                    }
+                                }
+                                if (writeVPts > maxVideoPts) maxVideoPts = writeVPts
+                                if (writeVPts > segEndVideoPts) segEndVideoPts = writeVPts
                             }
                         }
                         if (!vExt.advance()) break
                     }
-                    if (segEndVideoPts > lastVideoPts) lastVideoPts = segEndVideoPts
+                    if (segEndVideoPts > maxVideoPts) maxVideoPts = segEndVideoPts
                     if (segEndEmbAudioPts > lastAudioPts) lastAudioPts = segEndEmbAudioPts
                 } finally {
                     runCatching { vExt.release() }
@@ -767,7 +805,7 @@ object MediaMuxerHelper {
                     val headerSkip = if (audioStripAdts) adtsHeaderLengthIfPresent(buffer, aSz) else 0
                     val finalASz = aSz - headerSkip
                     if (finalASz > 0) {
-                        var writeAPts = maxOf(0L, audioExt.sampleTime - aFirstPts)
+                        var writeAPts = maxOf(0L, audioExt.sampleTime - aFirstPts) + 250_000L
                         if (writeAPts <= lastAudioPts) writeAPts = lastAudioPts + 1L
                         lastAudioPts = writeAPts
                         buffer.position(headerSkip)
@@ -1661,13 +1699,13 @@ object MediaMuxerHelper {
             val aFirstPts = if (audioMore) audioExtractor!!.sampleTime else -1L
             val (videoBasePts, audioBasePts) = when {
                 vFirstPts >= 0L && aFirstPts >= 0L && kotlin.math.abs(vFirstPts - aFirstPts) > 2_000_000L ->
-                    vFirstPts to aFirstPts
-                vFirstPts > 0L && aFirstPts > 0L -> {
-                    val common = minOf(vFirstPts, aFirstPts)
+                    maxOf(0L, vFirstPts - 250_000L) to maxOf(0L, aFirstPts - 250_000L)
+                vFirstPts > 400_000L && aFirstPts > 400_000L -> {
+                    val common = maxOf(0L, minOf(vFirstPts, aFirstPts) - 250_000L)
                     common to common
                 }
-                vFirstPts > 2_000_000L && aFirstPts < 0L -> maxOf(0L, vFirstPts - 1_000_000L) to 0L
-                aFirstPts > 2_000_000L && vFirstPts < 0L -> 0L to maxOf(0L, aFirstPts - 1_000_000L)
+                vFirstPts > 400_000L && aFirstPts < 0L -> maxOf(0L, vFirstPts - 250_000L) to 0L
+                aFirstPts > 400_000L && vFirstPts < 0L -> 0L to maxOf(0L, aFirstPts - 250_000L)
                 else -> 0L to 0L
             }
 
@@ -1679,10 +1717,25 @@ object MediaMuxerHelper {
             val primaryMuxMap = IntArray(primaryMaxTrack) { -1 }
             val primaryIsVideo = BooleanArray(primaryMaxTrack)
             val primaryNeedsAdtsStrip = BooleanArray(primaryMaxTrack)
+            val maxMuxTrackCount = ((videoTrackMap.values + audioTrackMap.values).maxOrNull() ?: -1) + 1
+            val trackFrameDeltaUs = LongArray(maxMuxTrackCount) { 33_333L }
             for ((srcIdx, mIdx) in videoTrackMap) {
                 primaryMuxMap[srcIdx] = mIdx
-                primaryIsVideo[srcIdx] = primaryMimePerTrack[srcIdx].orEmpty().startsWith("video/")
+                val isVid = primaryMimePerTrack[srcIdx].orEmpty().startsWith("video/")
+                primaryIsVideo[srcIdx] = isVid
                 primaryNeedsAdtsStrip[srcIdx] = primaryAdtsTracks.contains(srcIdx)
+                if (isVid) {
+                    val srcFmt = videoExtractor.getTrackFormat(srcIdx)
+                    if (srcFmt.containsKey(MediaFormat.KEY_FRAME_RATE)) {
+                        val fps = runCatching { srcFmt.getFloat(MediaFormat.KEY_FRAME_RATE) }.getOrNull()
+                            ?: runCatching { srcFmt.getInteger(MediaFormat.KEY_FRAME_RATE).toFloat() }.getOrNull()
+                        if (fps != null && fps in 10f..120f) {
+                            trackFrameDeltaUs[mIdx] = (1_000_000f / fps).toLong().coerceIn(8_000L, 100_000L)
+                        }
+                    }
+                } else {
+                    trackFrameDeltaUs[mIdx] = 21_333L
+                }
             }
 
             val sepMaxTrack = (audioTrackMap.keys.maxOrNull() ?: -1) + 1
@@ -1691,10 +1744,13 @@ object MediaMuxerHelper {
             for ((srcIdx, mIdx) in audioTrackMap) {
                 sepMuxMap[srcIdx] = mIdx
                 sepNeedsAdtsStrip[srcIdx] = separateAdtsTracks.contains(srcIdx)
+                trackFrameDeltaUs[mIdx] = 21_333L
             }
 
-            val maxMuxTrackCount = ((videoTrackMap.values + audioTrackMap.values).maxOrNull() ?: -1) + 1
-            val lastPtsArray = LongArray(maxMuxTrackCount) { -1L }
+            val trackMaxPts = LongArray(maxMuxTrackCount) { Long.MIN_VALUE }
+            val trackLastWrittenPts = LongArray(maxMuxTrackCount) { -1L }
+            val trackDiscontinuityOffset = LongArray(maxMuxTrackCount) { 0L }
+            val trackForceMonotonic = BooleanArray(maxMuxTrackCount) { false }
             val expectedTotalBytes = (inputFile.length() + (audioInputFile?.length() ?: 0L)).coerceAtLeast(1L)
             var writtenPayloadBytes = 0L
             var lastProgressReportMs = 0L
@@ -1737,12 +1793,28 @@ object MediaMuxerHelper {
                     val headerSkip = if (stripAdts) adtsHeaderLengthIfPresent(buffer, sampleSize) else 0
                     val finalSize = sampleSize - headerSkip
                     if (finalSize > 0) {
-                        var pts = maxOf(0L, activeExtractor.sampleTime - basePts)
-                        val prevPts = lastPtsArray[muxTrack]
-                        if (pts <= prevPts) {
-                            pts = prevPts + 1L
+                        val isVideoTrack = pickVideo && sampleTrack < primaryMaxTrack && primaryIsVideo[sampleTrack]
+                        val rawNorm = maxOf(0L, activeExtractor.sampleTime - basePts)
+                        var pts = rawNorm + trackDiscontinuityOffset[muxTrack]
+                        val prevMax = trackMaxPts[muxTrack]
+                        if (prevMax != Long.MIN_VALUE) {
+                            val discBackwardLimit = if (isVideoTrack) 1_500_000L else 200_000L
+                            if (pts + discBackwardLimit < prevMax || pts > prevMax + 15_000_000L) {
+                                val step = trackFrameDeltaUs[muxTrack].coerceIn(8_000L, 100_000L)
+                                trackDiscontinuityOffset[muxTrack] = (prevMax + step) - rawNorm
+                                pts = rawNorm + trackDiscontinuityOffset[muxTrack]
+                            }
                         }
-                        lastPtsArray[muxTrack] = pts
+
+                        val lastWritten = trackLastWrittenPts[muxTrack]
+                        if (!isVideoTrack || trackForceMonotonic[muxTrack]) {
+                            if (pts <= lastWritten) {
+                                pts = lastWritten + 1L
+                            }
+                        } else if (pts == lastWritten) {
+                            // Guard only exact duplicate timestamp collision; keep real out-of-order B-frame PTS intact
+                            pts = lastWritten + 1L
+                        }
 
                         buffer.position(headerSkip)
                         buffer.limit(sampleSize)
@@ -1751,14 +1823,38 @@ object MediaMuxerHelper {
                         bufferInfo.presentationTimeUs = pts
                         @Suppress("DEPRECATION")
                         val rawFlags = activeExtractor.sampleFlags
-                        val isVideoTrack = pickVideo && sampleTrack < primaryMaxTrack && primaryIsVideo[sampleTrack]
                         bufferInfo.flags = if (isVideoTrack) {
                             rawFlags and MediaCodec.BUFFER_FLAG_KEY_FRAME
                         } else {
                             0
                         }
+                        var wroteOk = false
                         try {
                             muxer.writeSampleData(muxTrack, buffer, bufferInfo)
+                            wroteOk = true
+                        } catch (_: Exception) {
+                            if (isVideoTrack && !trackForceMonotonic[muxTrack] && pts <= lastWritten) {
+                                trackForceMonotonic[muxTrack] = true
+                                pts = lastWritten + 1L
+                                bufferInfo.presentationTimeUs = pts
+                                wroteOk = runCatching {
+                                    muxer.writeSampleData(muxTrack, buffer, bufferInfo)
+                                }.isSuccess
+                            }
+                        }
+                        if (wroteOk) {
+                            if (lastWritten >= 0L) {
+                                val delta = pts - lastWritten
+                                if (isVideoTrack && delta in 12_000L..85_000L) {
+                                    trackFrameDeltaUs[muxTrack] = delta
+                                } else if (!isVideoTrack && delta in 5_000L..60_000L) {
+                                    trackFrameDeltaUs[muxTrack] = delta
+                                }
+                            }
+                            trackLastWrittenPts[muxTrack] = pts
+                            if (pts > trackMaxPts[muxTrack]) {
+                                trackMaxPts[muxTrack] = pts
+                            }
                             writtenPayloadBytes += finalSize
                             if (isVideoTrack) {
                                 videoSamples++
@@ -1778,7 +1874,6 @@ object MediaMuxerHelper {
                                     onProgress(frac)
                                 }
                             }
-                        } catch (_: Exception) {
                         }
                     }
                 }

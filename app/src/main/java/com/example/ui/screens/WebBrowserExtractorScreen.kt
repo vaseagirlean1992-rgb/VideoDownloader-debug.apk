@@ -201,13 +201,31 @@ fun WebBrowserExtractorScreen(
             function toAbs(u) {
                 try { return new URL(u, window.location.href).href; } catch(e) { return u; }
             }
+            function cleanLangStr(v) {
+                if (!v || typeof v !== 'string') return '';
+                var s = v.replace(/[\r\n\t]+/g, ' ').trim();
+                if (s.length < 2 || s.length > 48) return '';
+                if (/^https?:\/\//i.test(s) || /^[0-9.:/]+$/.test(s)) return '';
+                return s;
+            }
+            function looksLikeLangKeyword(s) {
+                var c = cleanLangStr(s);
+                if (!c) return false;
+                return /(?:^|[\s._-])(ru|rus|en|eng|ro|ron|rum|uk|ukr|ua|es|fr|de|it|tr|pl|orig|dub)(?:$|[\s._-])|рус|англ|укр|румын|дубл|многоголос|одноголос|озвуч|оригинал|russian|english|romanian|ukrainian|original|dubbing/i.test(c);
+            }
             function report(url, isAudio, langHint) {
                 try {
                     if (!url || typeof url !== 'string') return;
                     var abs = toAbs(url);
                     if (abs.indexOf('http://') !== 0 && abs.indexOf('https://') !== 0) return;
+                    var lClean = cleanLangStr(langHint);
+                    window.__vdReported = window.__vdReported || {};
+                    var key = abs + '|' + lClean;
+                    if (window.__vdReported[key]) return;
+                    if (Object.keys(window.__vdReported).length > 1000) window.__vdReported = {};
+                    window.__vdReported[key] = 1;
                     if (window.AndroidMediaBridge && AndroidMediaBridge.onMediaFound) {
-                        AndroidMediaBridge.onMediaFound(abs, bestTitle(), !!isAudio, langHint ? String(langHint).slice(0, 48) : '');
+                        AndroidMediaBridge.onMediaFound(abs, bestTitle(), !!isAudio, lClean);
                     }
                 } catch(e) {}
             }
@@ -216,7 +234,8 @@ fun WebBrowserExtractorScreen(
                 var l = u.toLowerCase();
                 if (l.indexOf('http') !== 0) return false;
                 if (l.indexOf('avatars.mds.yandex.net') !== -1 || l.indexOf('yastatic.net') !== -1) return false;
-                if (/\.(js|css|png|jpg|jpeg|gif|webp|svg|woff2?|ttf|ico)(\?|${'$'})/i.test(l)) return false;
+                if (/\.(js|css|png|jpg|jpeg|gif|webp|svg|woff2?|ttf|ico|vtt|srt)(\?|${'$'})/i.test(l)) return false;
+                if (/(?:^|\/)(?:init(?:[._-][^/]*)?|seg-\d+|chunk-\d+|frag-\d+)\.(?:mp4|m4s|m4a|ts|webm)(\?|${'$'})/i.test(l)) return false;
                 return /\.(m3u8|mpd|mp4|mp3|m4a|webm|aac|ogg|opus|flac|wav)(\?|${'$'}|#)/i.test(l)
                     || l.indexOf('videoplayback') !== -1
                     || l.indexOf('mp3-preview') !== -1
@@ -231,7 +250,9 @@ fun WebBrowserExtractorScreen(
                     || (l.indexOf('mds.yandex.net') !== -1 && (l.indexOf('get-mp3') !== -1 || l.indexOf('/audio') !== -1))
                     || l.indexOf('userapi.com') !== -1
                     || l.indexOf('mime=audio') !== -1
-                    || l.indexOf('mime%3daudio') !== -1;
+                    || l.indexOf('mime%3daudio') !== -1
+                    || l.indexOf('mime=video') !== -1
+                    || l.indexOf('mime%3dvideo') !== -1;
             }
             function isAudioUrlHint(u) {
                 var l = (u || '').toLowerCase();
@@ -258,27 +279,127 @@ fun WebBrowserExtractorScreen(
                         if (f && f.url && typeof f.url === 'string' && f.url.indexOf('http') === 0) {
                             var mt = (f.mimeType || '').toLowerCase();
                             var isAud = mt.indexOf('audio/') === 0;
+                            var ytLang = (f.audioTrack && (f.audioTrack.displayName || f.audioTrack.id)) || '';
                             if (window.AndroidMediaBridge && AndroidMediaBridge.onMediaFound) {
-                                AndroidMediaBridge.onMediaFound(f.url, vTitle, isAud);
+                                AndroidMediaBridge.onMediaFound(f.url, vTitle, isAud, cleanLangStr(ytLang));
                             }
                         }
                     }
                 } catch(e) {}
             }
+            var EXPLICIT_LANG_KEYS = {
+                audio_lang:1, audiolang:1, lang:1, language:1, lang_iso:1, iso:1, locale:1,
+                dub:1, dubbing:1, voice:1, voice_over:1, translator:1, translator_name:1,
+                audio_name:1, audioname:1, track_name:1, soundtrack:1, audio_track:1, content_format:1
+            };
+            var SOFT_LANG_KEYS = { title:1, name:1, label:1 };
+            function walkJsonForMedia(node, inheritedLang, isAudCtx, depth) {
+                if (!node || depth > 14) return;
+                if (typeof node === 'string') {
+                    if (node.indexOf('http') !== -1) {
+                        var normS = node.replace(/\\\//g, '/');
+                        var urls = normS.match(/https?:\/\/[^"'\\\s<>]+/g);
+                        if (urls) {
+                            for (var ui = 0; ui < urls.length; ui++) {
+                                var u = urls[ui];
+                                var aud = isAudCtx || isAudioUrlHint(u);
+                                if (looksLikeMediaUrl(u) || aud) {
+                                    report(u, aud, inheritedLang);
+                                }
+                            }
+                        }
+                    }
+                    return;
+                }
+                if (Array.isArray(node)) {
+                    for (var ai = 0; ai < node.length; ai++) {
+                        walkJsonForMedia(node[ai], inheritedLang, isAudCtx, depth + 1);
+                    }
+                    return;
+                }
+                if (typeof node === 'object') {
+                    var objLang = inheritedLang;
+                    var objAud = isAudCtx;
+                    var keys = Object.keys(node);
+                    for (var ki = 0; ki < keys.length; ki++) {
+                        var k = keys[ki];
+                        var kl = k.toLowerCase();
+                        var v = node[k];
+                        if (typeof v === 'string') {
+                            if (EXPLICIT_LANG_KEYS[kl]) {
+                                var cl = cleanLangStr(v);
+                                if (cl) objLang = cl;
+                            } else if (SOFT_LANG_KEYS[kl] && looksLikeLangKeyword(v)) {
+                                objLang = cleanLangStr(v);
+                            }
+                        } else if (kl === 'is_audio' || kl === 'audio_only' || kl === 'audioonly') {
+                            if (v === true) objAud = true;
+                        }
+                    }
+                    for (var kj = 0; kj < keys.length; kj++) {
+                        var k2 = keys[kj];
+                        var kl2 = k2.toLowerCase();
+                        var childLang = looksLikeLangKeyword(k2) ? cleanLangStr(k2) : objLang;
+                        var childAud = objAud || /^(audio|audios|audio_tracks|audiotracks|soundtracks)$/i.test(kl2);
+                        walkJsonForMedia(node[k2], childLang, childAud, depth + 1);
+                    }
+                }
+            }
             function extractNearbyLangHint(normalizedTxt, url) {
                 try {
                     var idx = normalizedTxt.indexOf(url);
                     if (idx === -1) return '';
-                    var win = normalizedTxt.slice(Math.max(0, idx - 180), Math.min(normalizedTxt.length, idx + url.length + 180));
-                    var m = win.match(/"(?:audio_lang|audioLang|lang|language|lang_iso|iso|dub|dubbing|voice|audio_name|audioName|track_name)"\s*:\s*"([^"]{2,40})"/i);
+                    var win = normalizedTxt.slice(Math.max(0, idx - 350), Math.min(normalizedTxt.length, idx + url.length + 350));
+                    var m = win.match(/"(?:audio_lang|audioLang|lang|language|lang_iso|iso|locale|dub|dubbing|voice|translator|audio_name|audioName|track_name|soundtrack|content_format)"\s*:\s*"([^"]{2,40})"/i);
                     return (m && m[1]) ? m[1] : '';
                 } catch(e) { return ''; }
             }
+            function parseHlsBlobText(txt) {
+                try {
+                    if (!txt || txt.indexOf('#EXTM3U') === -1) return;
+                    var lines = txt.split(/\r?\n/);
+                    var audioGroupLang = {};
+                    for (var i = 0; i < lines.length; i++) {
+                        var line = (lines[i] || '').trim();
+                        if (line.indexOf('#EXT-X-MEDIA:') === 0 && /TYPE=AUDIO/i.test(line)) {
+                            var gid = (line.match(/GROUP-ID="([^"]+)"/i) || [])[1] || '';
+                            var lg = (line.match(/LANGUAGE="([^"]+)"/i) || [])[1] || '';
+                            var nm = (line.match(/NAME="([^"]+)"/i) || [])[1] || '';
+                            var uri = (line.match(/URI="([^"]+)"/i) || [])[1] || '';
+                            var hint = cleanLangStr((lg && nm && lg.toLowerCase() !== nm.toLowerCase()) ? (lg + ' - ' + nm) : (nm || lg));
+                            if (gid && hint) audioGroupLang[gid] = hint;
+                            if (uri && /^https?:\/\//i.test(uri)) report(uri, true, hint);
+                        } else if (line.indexOf('#EXT-X-STREAM-INF') === 0) {
+                            var sgid = (line.match(/AUDIO="([^"]+)"/i) || [])[1] || '';
+                            var shint = audioGroupLang[sgid] || '';
+                            for (var j = i + 1; j < lines.length; j++) {
+                                var nxt = (lines[j] || '').trim();
+                                if (!nxt) continue;
+                                if (nxt.charAt(0) === '#') continue;
+                                if (/^https?:\/\//i.test(nxt)) report(nxt, false, shint);
+                                break;
+                            }
+                        }
+                    }
+                } catch(e) {}
+            }
             function scanJsonText(txt) {
                 try {
-                    if (!txt || txt.length > 350000 || txt.indexOf('http') === -1) return;
+                    if (!txt || txt.length > 2500000) return;
+                    var trimmed = txt.trim();
+                    if (trimmed.indexOf('#EXTM3U') === 0) {
+                        parseHlsBlobText(trimmed);
+                    }
+                    if (txt.indexOf('http') === -1) return;
                     if (txt.indexOf('"streamingData"') !== -1) {
                         try { scanYoutubePlayerData(JSON.parse(txt)); } catch(e) {}
+                    }
+                    if (trimmed.charAt(0) === '{' || trimmed.charAt(0) === '[') {
+                        try {
+                            var parsed = JSON.parse(trimmed);
+                            walkJsonForMedia(parsed, '', false, 0);
+                            return;
+                        } catch(e) {}
                     }
                     var normTxt = txt.replace(/\\\//g, '/');
                     var matches = normTxt.match(/https?:\/\/[^"'\\\s<>]+/g);
@@ -300,9 +421,23 @@ fun WebBrowserExtractorScreen(
                     }
                     document.querySelectorAll('video, audio, source').forEach(function(el) {
                         var isAud = el.tagName === 'AUDIO' || (el.parentElement && el.parentElement.tagName === 'AUDIO');
-                        if (el.src) report(el.src, isAud);
-                        if (el.currentSrc) report(el.currentSrc, isAud);
+                        var elLang = el.getAttribute('label') || el.getAttribute('data-lang') || el.getAttribute('srclang') || el.getAttribute('data-voice') || '';
+                        if (el.src) report(el.src, isAud, elLang);
+                        if (el.currentSrc) report(el.currentSrc, isAud, elLang);
                     });
+                    if (!window.__vdScriptsScannedUrl || window.__vdScriptsScannedUrl !== window.location.href) {
+                        window.__vdScriptsScannedUrl = window.location.href;
+                        document.querySelectorAll('script').forEach(function(sc) {
+                            try {
+                                var stxt = sc.textContent || '';
+                                if (stxt.length > 40 && stxt.length <= 1800000 && stxt.indexOf('http') !== -1 &&
+                                    (stxt.indexOf('.m3u8') !== -1 || stxt.indexOf('.mpd') !== -1 || stxt.indexOf('.mp4') !== -1 ||
+                                     stxt.indexOf('streams') !== -1 || stxt.indexOf('playlist') !== -1 || stxt.indexOf('audio_lang') !== -1)) {
+                                    scanJsonText(stxt);
+                                }
+                            } catch(e) {}
+                        });
+                    }
                     if (window.performance && performance.getEntriesByType) {
                         performance.getEntriesByType('resource').forEach(function(r) {
                             if (looksLikeMediaUrl(r.name)) {
@@ -315,6 +450,32 @@ fun WebBrowserExtractorScreen(
             window.__vdSnifferScan = scanDomAndPerf;
             if (!window.__vdSnifferInstalled) {
                 window.__vdSnifferInstalled = true;
+                try {
+                    if (window.URL && typeof URL.createObjectURL === 'function') {
+                        var origCreateUrl = URL.createObjectURL;
+                        URL.createObjectURL = function(obj) {
+                            var res = origCreateUrl.apply(this, arguments);
+                            try {
+                                if (obj && typeof obj.text === 'function' && obj.size > 20 && obj.size <= 2500000) {
+                                    var bType = (obj.type || '').toLowerCase();
+                                    if (!bType || bType.indexOf('mpegurl') !== -1 || bType.indexOf('m3u8') !== -1 ||
+                                        bType.indexOf('dash') !== -1 || bType.indexOf('mpd') !== -1 ||
+                                        bType.indexOf('text') !== -1 || bType.indexOf('xml') !== -1 || bType.indexOf('json') !== -1) {
+                                        obj.text().then(function(btxt) {
+                                            if (!btxt) return;
+                                            if (btxt.indexOf('#EXTM3U') !== -1) {
+                                                parseHlsBlobText(btxt);
+                                            } else if (btxt.indexOf('http') !== -1) {
+                                                scanJsonText(btxt);
+                                            }
+                                        }).catch(function(){});
+                                    }
+                                }
+                            } catch(e) {}
+                            return res;
+                        };
+                    }
+                } catch(e) {}
                 try {
                     var origPlay = HTMLMediaElement.prototype.play;
                     HTMLMediaElement.prototype.play = function() {
@@ -348,14 +509,14 @@ fun WebBrowserExtractorScreen(
                                     var ct = (resp.headers && resp.headers.get ? (resp.headers.get('content-type') || '') : '').toLowerCase();
                                     if (ct.indexOf('audio/') === 0 || ct.indexOf('video/') === 0 || ct.indexOf('mpegurl') !== -1 || ct.indexOf('dash+xml') !== -1) {
                                         report(rUrl, ct.indexOf('audio/') === 0);
-                                    } else if (ct.indexOf('json') !== -1 && resp.ok && resp.type !== 'opaque' && !resp.bodyUsed &&
+                                    } else if ((ct.indexOf('json') !== -1 || ct.indexOf('text') !== -1) && resp.ok && resp.type !== 'opaque' && !resp.bodyUsed &&
                                         typeof resp.clone === 'function' &&
                                         rl.indexOf('/_next/') === -1 && rl.indexOf('yastatic') === -1 &&
                                         rl.indexOf('metrika') === -1 && rl.indexOf('mc.yandex') === -1 &&
                                         rl.indexOf('passport') === -1 && rl.indexOf('sso.') === -1 &&
                                         rl.indexOf('clck') === -1 && rl.indexOf('sentry') === -1 && rl.indexOf('manifest') === -1) {
                                         var cl = parseInt((resp.headers && resp.headers.get && resp.headers.get('content-length')) || '0', 10);
-                                        if (!(cl > 350000)) {
+                                        if (!(cl > 2500000)) {
                                             resp.clone().text().then(scanJsonText).catch(function(){});
                                         }
                                     }
@@ -381,14 +542,14 @@ fun WebBrowserExtractorScreen(
                                 if (ct.indexOf('audio/') === 0 || ct.indexOf('video/') === 0 || ct.indexOf('mpegurl') !== -1 || ct.indexOf('dash+xml') !== -1) {
                                     report(rUrl, ct.indexOf('audio/') === 0);
                                 } else if (ct.indexOf('json') !== -1 || ct.indexOf('mpegurl') !== -1 || ct.indexOf('dash+xml') !== -1 ||
-                                    ((ct === '' || ct.indexOf('text') !== -1) && (rl.indexOf('ok.ru') !== -1 || rl.indexOf('vk.') !== -1 || rl.indexOf('soundcloud') !== -1))) {
+                                    ((ct === '' || ct.indexOf('text') !== -1) && (rl.indexOf('ok.ru') !== -1 || rl.indexOf('vk.') !== -1 || rl.indexOf('soundcloud') !== -1 || rl.indexOf('ivi.') !== -1 || rl.indexOf('kinopoisk') !== -1 || rl.indexOf('megogo') !== -1))) {
                                     var txt = '';
                                     if (this.responseType === 'json') {
                                         if (this.response) txt = JSON.stringify(this.response);
                                     } else if (!this.responseType || this.responseType === 'text') {
                                         txt = this.responseText || '';
                                     }
-                                    if (txt && txt.length <= 350000) scanJsonText(txt);
+                                    if (txt && txt.length <= 2500000) scanJsonText(txt);
                                 }
                             } catch(e) {}
                         });
@@ -1245,6 +1406,9 @@ fun WebBrowserExtractorScreen(
                             val metaParts = buildList {
                                 if (tierLabel.isNotEmpty()) add(tierLabel)
                                 add(stream.formatTag.uppercase())
+                                if (stream.durationSec >= 1.0) {
+                                    add(MediaStoreSaver.formatDuration((stream.durationSec * 1000.0).toLong()))
+                                }
                                 if (!stream.isAudioOnly && stream.availableAudioTracks.size > 1) {
                                     val codes = stream.availableAudioTracks
                                         .mapNotNull { it.languageCode.uppercase().takeIf { c -> c.isNotBlank() } ?: it.audioLanguageLabel.takeIf { l -> l.isNotBlank() } }

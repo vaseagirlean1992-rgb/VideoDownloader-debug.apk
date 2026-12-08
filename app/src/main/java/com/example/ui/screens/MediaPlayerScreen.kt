@@ -1,7 +1,6 @@
 package com.example.ui.screens
 
-import android.media.MediaPlayer
-import android.view.SurfaceHolder
+import android.net.Uri
 import android.view.SurfaceView
 import androidx.activity.compose.BackHandler
 import androidx.compose.foundation.background
@@ -44,7 +43,7 @@ import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableFloatStateOf
-import androidx.compose.runtime.mutableIntStateOf
+import androidx.compose.runtime.mutableLongStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
@@ -57,6 +56,11 @@ import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.viewinterop.AndroidView
+import androidx.media3.common.MediaItem
+import androidx.media3.common.PlaybackException
+import androidx.media3.common.Player
+import androidx.media3.common.VideoSize
+import androidx.media3.exoplayer.ExoPlayer
 import com.example.data.local.DownloadTaskEntity
 import com.example.data.local.MediaOutputType
 import com.example.download.MediaStoreSaver
@@ -70,6 +74,7 @@ import com.example.ui.theme.VioletHeaderEnd
 import com.example.ui.theme.VioletHeaderStart
 import com.example.ui.theme.VioletPrimary
 import kotlinx.coroutines.delay
+import java.io.File
 
 @Composable
 fun MediaPlayerScreen(
@@ -81,72 +86,82 @@ fun MediaPlayerScreen(
 
     val context = androidx.compose.ui.platform.LocalContext.current
     val isAudio = media.outputType == MediaOutputType.AUDIO.name
-    val player = remember(media.id) { MediaPlayer() }
+    val exoPlayer = remember(media.id) { ExoPlayer.Builder(context).build() }
     var isPrepared by remember { mutableStateOf(false) }
     var isPlaying by remember { mutableStateOf(false) }
-    var durationMs by remember { mutableIntStateOf(media.durationMs.toInt().coerceAtLeast(1)) }
-    var positionMs by remember { mutableIntStateOf(0) }
+    var durationMs by remember { mutableLongStateOf(media.durationMs.coerceAtLeast(1L)) }
+    var positionMs by remember { mutableLongStateOf(0L) }
     var speed by remember { mutableFloatStateOf(1.0f) }
     var videoAspectRatio by remember { mutableFloatStateOf(16f / 9f) }
     var playerError by remember { mutableStateOf<String?>(null) }
 
     LaunchedEffect(isPlaying, isPrepared) {
         while (isPlaying && isPrepared) {
-            try {
-                positionMs = player.currentPosition
-            } catch (_: Exception) {
+            positionMs = exoPlayer.currentPosition.coerceAtLeast(0L)
+            val d = exoPlayer.duration
+            if (d > 0L && d != androidx.media3.common.C.TIME_UNSET) {
+                durationMs = d
             }
-            delay(350L)
+            delay(250L)
         }
     }
 
     DisposableEffect(media.id) {
+        val listener = object : Player.Listener {
+            override fun onPlaybackStateChanged(playbackState: Int) {
+                if (playbackState == Player.STATE_READY) {
+                    isPrepared = true
+                    val d = exoPlayer.duration
+                    if (d > 0L && d != androidx.media3.common.C.TIME_UNSET) {
+                        durationMs = d
+                    }
+                } else if (playbackState == Player.STATE_ENDED) {
+                    isPlaying = false
+                    positionMs = durationMs
+                }
+            }
+
+            override fun onIsPlayingChanged(playing: Boolean) {
+                isPlaying = playing
+            }
+
+            override fun onVideoSizeChanged(videoSize: VideoSize) {
+                if (videoSize.width > 0 && videoSize.height > 0) {
+                    val ratio = (videoSize.width * videoSize.pixelWidthHeightRatio) / videoSize.height.toFloat()
+                    if (ratio in 0.3f..3.5f) {
+                        videoAspectRatio = ratio
+                    }
+                }
+            }
+
+            override fun onPlayerError(error: PlaybackException) {
+                playerError = "Playback error (${error.errorCodeName}) — fișier invalid (${MediaStoreSaver.formatFileSize(media.totalBytes)})."
+            }
+        }
+        exoPlayer.addListener(listener)
+
         try {
             if (media.totalBytes in 1L..2048L && media.durationMs == 0L) {
                 playerError = "Fișierul este corupt sau incomplet (${MediaStoreSaver.formatFileSize(media.totalBytes)}). Șterge-l și descarcă din nou după ce pornești redarea în browser."
             } else {
-                val localPath = media.localFilePath?.takeIf { java.io.File(it).exists() }
-                if (localPath != null) {
-                    player.setDataSource(localPath)
-                } else if (!media.mediaStoreUri.isNullOrBlank()) {
-                    player.setDataSource(context, android.net.Uri.parse(media.mediaStoreUri))
-                } else {
-                    throw IllegalStateException("Media file path not found")
+                val localPath = media.localFilePath?.takeIf { File(it).exists() }
+                val mediaUri = when {
+                    localPath != null -> Uri.fromFile(File(localPath))
+                    !media.mediaStoreUri.isNullOrBlank() -> Uri.parse(media.mediaStoreUri)
+                    else -> throw IllegalStateException("Media file path not found")
                 }
-                player.setOnPreparedListener { mp ->
-                    isPrepared = true
-                    durationMs = mp.duration.coerceAtLeast(1)
-                    if (mp.videoWidth > 0 && mp.videoHeight > 0) {
-                        videoAspectRatio = mp.videoWidth.toFloat() / mp.videoHeight.toFloat()
-                    }
-                    mp.start()
-                    isPlaying = true
-                }
-                player.setOnCompletionListener {
-                    isPlaying = false
-                    positionMs = durationMs
-                }
-                player.setOnErrorListener { _, what, extra ->
-                    playerError = "Playback error ($what/$extra) — fișier invalid (${MediaStoreSaver.formatFileSize(media.totalBytes)})."
-                    true
-                }
-                if (isAudio) {
-                    player.prepareAsync()
-                }
+                exoPlayer.setMediaItem(MediaItem.fromUri(mediaUri))
+                exoPlayer.playWhenReady = true
+                exoPlayer.prepare()
             }
         } catch (e: Exception) {
             playerError = e.message ?: "Unable to open media file"
         }
 
         onDispose {
-            try {
-                player.stop()
-            } catch (_: Exception) {
-            }
-            try {
-                player.release()
-            } catch (_: Exception) {
-            }
+            runCatching { exoPlayer.removeListener(listener) }
+            runCatching { exoPlayer.stop() }
+            runCatching { exoPlayer.release() }
         }
     }
 
@@ -223,32 +238,12 @@ fun MediaPlayerScreen(
                         .fillMaxWidth()
                         .aspectRatio(videoAspectRatio.coerceIn(0.5f, 2.5f)),
                     factory = { ctx ->
-                        SurfaceView(ctx).apply {
-                            holder.addCallback(object : SurfaceHolder.Callback {
-                                override fun surfaceCreated(holder: SurfaceHolder) {
-                                    try {
-                                        player.setDisplay(holder)
-                                        if (!isPrepared) player.prepareAsync()
-                                    } catch (_: Exception) {
-                                    }
-                                }
-
-                                override fun surfaceChanged(
-                                    holder: SurfaceHolder,
-                                    format: Int,
-                                    width: Int,
-                                    height: Int
-                                ) {
-                                }
-
-                                override fun surfaceDestroyed(holder: SurfaceHolder) {
-                                    try {
-                                        player.setDisplay(null)
-                                    } catch (_: Exception) {
-                                    }
-                                }
-                            })
+                        SurfaceView(ctx).also { sv ->
+                            exoPlayer.setVideoSurfaceView(sv)
                         }
+                    },
+                    onRelease = { sv ->
+                        runCatching { exoPlayer.clearVideoSurfaceView(sv) }
                     }
                 )
             }
@@ -267,12 +262,9 @@ fun MediaPlayerScreen(
                 Slider(
                     value = positionMs.toFloat().coerceIn(0f, durationMs.toFloat()),
                     onValueChange = { newPos ->
-                        positionMs = newPos.toInt()
+                        positionMs = newPos.toLong()
                         if (isPrepared) {
-                            try {
-                                player.seekTo(positionMs)
-                            } catch (_: Exception) {
-                            }
+                            exoPlayer.seekTo(positionMs)
                         }
                     },
                     valueRange = 0f..durationMs.toFloat().coerceAtLeast(1f),
@@ -287,12 +279,12 @@ fun MediaPlayerScreen(
                     horizontalArrangement = Arrangement.SpaceBetween
                 ) {
                     Text(
-                        text = MediaStoreSaver.formatDuration(positionMs.toLong()),
+                        text = MediaStoreSaver.formatDuration(positionMs),
                         style = MaterialTheme.typography.labelSmall,
                         color = TextSecondary
                     )
                     Text(
-                        text = MediaStoreSaver.formatDuration(durationMs.toLong()),
+                        text = MediaStoreSaver.formatDuration(durationMs),
                         style = MaterialTheme.typography.labelSmall,
                         color = TextSecondary
                     )
@@ -315,10 +307,7 @@ fun MediaPlayerScreen(
                             }
                             speed = nextSpeed
                             if (isPrepared) {
-                                try {
-                                    player.playbackParams = player.playbackParams.setSpeed(nextSpeed)
-                                } catch (_: Exception) {
-                                }
+                                exoPlayer.setPlaybackSpeed(nextSpeed)
                             }
                         }
                     ) {
@@ -328,8 +317,8 @@ fun MediaPlayerScreen(
                     IconButton(
                         onClick = {
                             if (isPrepared) {
-                                val target = (positionMs - 10_000).coerceAtLeast(0)
-                                player.seekTo(target)
+                                val target = (positionMs - 10_000L).coerceAtLeast(0L)
+                                exoPlayer.seekTo(target)
                                 positionMs = target
                             }
                         }
@@ -345,12 +334,13 @@ fun MediaPlayerScreen(
                         IconButton(
                             onClick = {
                                 if (!isPrepared) return@IconButton
-                                if (isPlaying) {
-                                    player.pause()
-                                    isPlaying = false
+                                if (exoPlayer.isPlaying) {
+                                    exoPlayer.pause()
                                 } else {
-                                    player.start()
-                                    isPlaying = true
+                                    if (exoPlayer.playbackState == Player.STATE_ENDED) {
+                                        exoPlayer.seekTo(0L)
+                                    }
+                                    exoPlayer.play()
                                 }
                             },
                             modifier = Modifier.testTag("player_play_pause_button")
@@ -367,8 +357,8 @@ fun MediaPlayerScreen(
                     IconButton(
                         onClick = {
                             if (isPrepared) {
-                                val target = (positionMs + 10_000).coerceAtMost(durationMs)
-                                player.seekTo(target)
+                                val target = (positionMs + 10_000L).coerceAtMost(durationMs)
+                                exoPlayer.seekTo(target)
                                 positionMs = target
                             }
                         }
@@ -382,3 +372,4 @@ fun MediaPlayerScreen(
         }
     }
 }
+

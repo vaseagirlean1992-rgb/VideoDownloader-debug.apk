@@ -445,7 +445,15 @@ class DownloadEngine(
                 val initFile = parsed.initSegmentUrl?.let { initUrl ->
                     File(workDir, "init.mp4").also { f ->
                         if (!f.exists()) {
-                            f.writeBytes(parser.fetchBytes(initUrl, task.refererUrl, task.userAgent))
+                            f.writeBytes(
+                                parser.fetchBytesRange(
+                                    url = initUrl,
+                                    byteStart = parsed.initByteRangeStart,
+                                    byteLength = parsed.initByteRangeLength,
+                                    referer = task.refererUrl,
+                                    userAgent = task.userAgent
+                                )
+                            )
                         }
                     }
                 }
@@ -453,7 +461,15 @@ class DownloadEngine(
                     parsed.pairedAudioInitUrl?.let { initUrl ->
                         File(workDir, "aud_init.mp4").also { f ->
                             if (!f.exists()) {
-                                f.writeBytes(parser.fetchBytes(initUrl, task.refererUrl, task.userAgent))
+                                f.writeBytes(
+                                    parser.fetchBytesRange(
+                                        url = initUrl,
+                                        byteStart = parsed.pairedAudioInitByteRangeStart,
+                                        byteLength = parsed.pairedAudioInitByteRangeLength,
+                                        referer = task.refererUrl,
+                                        userAgent = task.userAgent
+                                    )
+                                )
                             }
                         }
                     }
@@ -534,6 +550,8 @@ class DownloadEngine(
                                     keyBytes = keyBytes,
                                     keyIvHex = segment.keyIvHex,
                                     segIndex = localIdx,
+                                    byteRangeStart = segment.byteRangeStart,
+                                    byteRangeLength = segment.byteRangeLength,
                                     copyBuf = copyBuf
                                 )
                                 val done = completedCounter.incrementAndGet()
@@ -791,10 +809,13 @@ class DownloadEngine(
         keyBytes: ByteArray? = null,
         keyIvHex: String? = null,
         segIndex: Int = 0,
+        byteRangeStart: Long? = null,
+        byteRangeLength: Long? = null,
         copyBuf: ByteArray = ByteArray(64 * 1024)
     ): Long {
         var lastError: Exception? = null
         val partFile = File(targetFile.parentFile, "${targetFile.name}.part")
+        val hasByteRange = byteRangeStart != null && byteRangeLength != null && byteRangeLength > 0L
         for (attempt in 0 until 3) {
             try {
                 val reqBuilder = Request.Builder()
@@ -810,15 +831,37 @@ class DownloadEngine(
                 if (!cachedCookie.isNullOrBlank()) {
                     reqBuilder.header("Cookie", cachedCookie)
                 }
+                if (hasByteRange) {
+                    reqBuilder.header("Range", "bytes=$byteRangeStart-${byteRangeStart!! + byteRangeLength!! - 1L}")
+                }
                 okHttpClient.newCall(reqBuilder.build()).execute().use { response ->
-                    if (!response.isSuccessful) {
+                    if (!response.isSuccessful && response.code != 206) {
                         throw IllegalStateException("HTTP ${response.code} while downloading $url")
                     }
                     val body = response.body ?: throw IllegalStateException("Empty body while downloading $url")
+                    val needsManualSlice = hasByteRange && response.code == 200
                     if (keyBytes != null) {
-                        val enc = body.bytes()
+                        val enc = if (needsManualSlice) {
+                            readExactRangeFromStream(body.byteStream(), byteRangeStart!!, byteRangeLength!!)
+                        } else {
+                            body.bytes()
+                        }
                         val dec = parser.decryptAes128(enc, keyBytes, keyIvHex, segIndex)
                         FileOutputStream(partFile).use { out -> out.write(dec) }
+                    } else if (needsManualSlice) {
+                        body.byteStream().use { input ->
+                            skipExactBytes(input, byteRangeStart!!, copyBuf)
+                            var remaining = byteRangeLength!!
+                            FileOutputStream(partFile).use { out ->
+                                while (remaining > 0L) {
+                                    val toRead = minOf(copyBuf.size.toLong(), remaining).toInt()
+                                    val r = input.read(copyBuf, 0, toRead)
+                                    if (r <= 0) break
+                                    out.write(copyBuf, 0, r)
+                                    remaining -= r
+                                }
+                            }
+                        }
                     } else {
                         body.byteStream().use { input ->
                             FileOutputStream(partFile).use { out ->
@@ -846,6 +889,34 @@ class DownloadEngine(
             }
         }
         throw (lastError ?: IllegalStateException("Failed downloading segment $url"))
+    }
+
+    private fun skipExactBytes(input: java.io.InputStream, bytesToSkip: Long, scratch: ByteArray) {
+        var rem = bytesToSkip
+        while (rem > 0L) {
+            val n = input.read(scratch, 0, minOf(scratch.size.toLong(), rem).toInt())
+            if (n <= 0) break
+            rem -= n
+        }
+    }
+
+    private fun readExactRangeFromStream(
+        input: java.io.InputStream,
+        start: Long,
+        length: Long
+    ): ByteArray {
+        val scratch = ByteArray(16 * 1024)
+        input.use { inp ->
+            skipExactBytes(inp, start, scratch)
+            val out = ByteArray(length.toInt())
+            var filled = 0
+            while (filled < out.size) {
+                val r = inp.read(out, filled, out.size - filled)
+                if (r <= 0) break
+                filled += r
+            }
+            return if (filled == out.size) out else out.copyOf(filled)
+        }
     }
 
     private fun downloadDirectStreamToFile(
@@ -905,7 +976,17 @@ class DownloadEngine(
                 is ParsedPlaylist.HlsMedia -> {
                     val initFile = parsed.initSegmentUrl?.let { initUrl ->
                         File(workDir, "aud_init.mp4").also { f ->
-                            if (!f.exists()) f.writeBytes(parser.fetchBytes(initUrl, refererUrl, userAgent))
+                            if (!f.exists()) {
+                                f.writeBytes(
+                                    parser.fetchBytesRange(
+                                        url = initUrl,
+                                        byteStart = parsed.initByteRangeStart,
+                                        byteLength = parsed.initByteRangeLength,
+                                        referer = refererUrl,
+                                        userAgent = userAgent
+                                    )
+                                )
+                            }
                         }
                     }
                     val keyCache = ConcurrentHashMap<String, ByteArray>()
@@ -941,6 +1022,8 @@ class DownloadEngine(
                                         keyBytes = key,
                                         keyIvHex = segment.keyIvHex,
                                         segIndex = idx,
+                                        byteRangeStart = segment.byteRangeStart,
+                                        byteRangeLength = segment.byteRangeLength,
                                         copyBuf = buf
                                     )
                                 }
