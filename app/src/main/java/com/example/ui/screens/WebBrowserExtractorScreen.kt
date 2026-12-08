@@ -201,17 +201,28 @@ fun WebBrowserExtractorScreen(
             function toAbs(u) {
                 try { return new URL(u, window.location.href).href; } catch(e) { return u; }
             }
+            function isStreamProfileToken(s) {
+                if (!s) return true;
+                var u = s.trim();
+                if (/^(?:mp4|vod|voddash|vodhls|dash|hls|abr|mdrm|shq|hq|fhd|uhd)(?:[\s._-]|${'$'})/i.test(u)) return true;
+                if (/^(?:mp4|vod|dash|hls)[_-]?(?:hi|lo|hd|sd|shq|hq)\b/i.test(u)) return true;
+                if (/^\d{3,4}p(?:[\s._-]|${'$'})/i.test(u)) return true;
+                if (/^\d{2,4}\s*k(?:bps)?${'$'}/i.test(u)) return true;
+                if (/^(?:video|audio|stream|auto|original|default|und|unk)${'$'}/i.test(u)) return true;
+                return false;
+            }
             function cleanLangStr(v) {
                 if (!v || typeof v !== 'string') return '';
                 var s = v.replace(/[\r\n\t]+/g, ' ').trim();
                 if (s.length < 2 || s.length > 48) return '';
-                if (/^https?:\/\//i.test(s) || /^[0-9.:/]+$/.test(s)) return '';
+                if (/^https?:\/\//i.test(s) || /^[0-9.:/]+${'$'}/.test(s)) return '';
+                if (isStreamProfileToken(s)) return '';
                 return s;
             }
             function looksLikeLangKeyword(s) {
                 var c = cleanLangStr(s);
                 if (!c) return false;
-                return /(?:^|[\s._-])(ru|rus|en|eng|ro|ron|rum|uk|ukr|ua|es|fr|de|it|tr|pl|orig|dub)(?:$|[\s._-])|рус|англ|укр|румын|дубл|многоголос|одноголос|озвуч|оригинал|russian|english|romanian|ukrainian|original|dubbing/i.test(c);
+                return /(?:^|[\s._-])(ru|rus|en|eng|ro|ron|rum|uk|ukr|ua|es|fr|de|it|tr|pl|orig|dub)(?:${'$'}|[\s._-])|рус|англ|укр|румын|дубл|многоголос|одноголос|озвуч|оригинал|russian|english|romanian|ukrainian|original|dubbing/i.test(c);
             }
             function report(url, isAudio, langHint) {
                 try {
@@ -288,9 +299,12 @@ fun WebBrowserExtractorScreen(
                 } catch(e) {}
             }
             var EXPLICIT_LANG_KEYS = {
-                audio_lang:1, audiolang:1, lang:1, language:1, lang_iso:1, iso:1, locale:1,
-                dub:1, dubbing:1, voice:1, voice_over:1, translator:1, translator_name:1,
-                audio_name:1, audioname:1, track_name:1, soundtrack:1, audio_track:1, content_format:1
+                audio_lang:1, audiolang:1, lang:1, language:1, lang_iso:1, iso:1,
+                lang_short_name:1, lang_name:1, sound_lang:1, audio_language:1,
+                localization:1, dub_title:1,
+                dub:1, dubbing:1, voice:1, voice_over:1, voiceover:1,
+                translator:1, translator_name:1,
+                audio_name:1, audioname:1, track_name:1, soundtrack:1, audio_track:1
             };
             var SOFT_LANG_KEYS = { title:1, name:1, label:1 };
             function walkJsonForMedia(node, inheritedLang, isAudCtx, depth) {
@@ -302,9 +316,13 @@ fun WebBrowserExtractorScreen(
                         if (urls) {
                             for (var ui = 0; ui < urls.length; ui++) {
                                 var u = urls[ui];
+                                var uPos = normS.indexOf(u);
+                                var prefixChunk = uPos > 0 ? normS.slice(Math.max(0, uPos - 44), uPos) : '';
+                                var bracketMatch = prefixChunk.match(/\[([^\[\]]{2,40})\]\s*${'$'}/);
+                                var inlineLang = (bracketMatch && looksLikeLangKeyword(bracketMatch[1])) ? cleanLangStr(bracketMatch[1]) : inheritedLang;
                                 var aud = isAudCtx || isAudioUrlHint(u);
                                 if (looksLikeMediaUrl(u) || aud) {
-                                    report(u, aud, inheritedLang);
+                                    report(u, aud, inlineLang);
                                 }
                             }
                         }
@@ -340,7 +358,7 @@ fun WebBrowserExtractorScreen(
                         var k2 = keys[kj];
                         var kl2 = k2.toLowerCase();
                         var childLang = looksLikeLangKeyword(k2) ? cleanLangStr(k2) : objLang;
-                        var childAud = objAud || /^(audio|audios|audio_tracks|audiotracks|soundtracks)$/i.test(kl2);
+                        var childAud = objAud || /^(audio|audios|audio_tracks|audiotracks|soundtracks)${'$'}/i.test(kl2);
                         walkJsonForMedia(node[k2], childLang, childAud, depth + 1);
                     }
                 }
@@ -349,9 +367,14 @@ fun WebBrowserExtractorScreen(
                 try {
                     var idx = normalizedTxt.indexOf(url);
                     if (idx === -1) return '';
-                    var win = normalizedTxt.slice(Math.max(0, idx - 350), Math.min(normalizedTxt.length, idx + url.length + 350));
-                    var m = win.match(/"(?:audio_lang|audioLang|lang|language|lang_iso|iso|locale|dub|dubbing|voice|translator|audio_name|audioName|track_name|soundtrack|content_format)"\s*:\s*"([^"]{2,40})"/i);
-                    return (m && m[1]) ? m[1] : '';
+                    var prefixWin = normalizedTxt.slice(Math.max(0, idx - 60), idx);
+                    var bracketM = prefixWin.match(/\[([^\[\]]{2,40})\]\s*${'$'}/);
+                    if (bracketM && looksLikeLangKeyword(bracketM[1])) {
+                        return cleanLangStr(bracketM[1]);
+                    }
+                    var win = normalizedTxt.slice(Math.max(0, idx - 260), Math.min(normalizedTxt.length, idx + url.length + 260));
+                    var m = win.match(/"(?:lang_short_name|lang_name|sound_lang|audio_language|audio_lang|audioLang|lang|language|lang_iso|localization|dub_title|dub|dubbing|voice|voiceover|voice_over|translator|translator_name|audio_name|audioName|track_name|soundtrack|audio_track)"\s*:\s*"([^"]{2,40})"/i);
+                    return (m && m[1]) ? cleanLangStr(m[1]) : '';
                 } catch(e) { return ''; }
             }
             function parseHlsBlobText(txt) {
@@ -432,7 +455,8 @@ fun WebBrowserExtractorScreen(
                                 var stxt = sc.textContent || '';
                                 if (stxt.length > 40 && stxt.length <= 1800000 && stxt.indexOf('http') !== -1 &&
                                     (stxt.indexOf('.m3u8') !== -1 || stxt.indexOf('.mpd') !== -1 || stxt.indexOf('.mp4') !== -1 ||
-                                     stxt.indexOf('streams') !== -1 || stxt.indexOf('playlist') !== -1 || stxt.indexOf('audio_lang') !== -1)) {
+                                     stxt.indexOf('streams') !== -1 || stxt.indexOf('playlist') !== -1 || stxt.indexOf('audio_lang') !== -1 ||
+                                     stxt.indexOf('lang_short_name') !== -1 || stxt.indexOf('content_format') !== -1 || stxt.indexOf('soundtrack') !== -1)) {
                                     scanJsonText(stxt);
                                 }
                             } catch(e) {}
@@ -1409,13 +1433,16 @@ fun WebBrowserExtractorScreen(
                                 if (stream.durationSec >= 1.0) {
                                     add(MediaStoreSaver.formatDuration((stream.durationSec * 1000.0).toLong()))
                                 }
-                                if (!stream.isAudioOnly && stream.availableAudioTracks.size > 1) {
-                                    val codes = stream.availableAudioTracks
+                                if (!stream.isAudioOnly && MediaStreamParser.hasMultipleAudioLanguages(stream.availableAudioTracks)) {
+                                    val langTracks = stream.availableAudioTracks.filter {
+                                        MediaStreamParser.hasIdentifiableAudioLanguage(it)
+                                    }
+                                    val codes = langTracks
                                         .mapNotNull { it.languageCode.uppercase().takeIf { c -> c.isNotBlank() } ?: it.audioLanguageLabel.takeIf { l -> l.isNotBlank() } }
                                         .distinct()
                                         .take(4)
                                     val codesSuffix = if (codes.isNotEmpty()) " (${codes.joinToString(", ")})" else ""
-                                    add("${stream.availableAudioTracks.size} ${strings.audioLanguagesShort}$codesSuffix")
+                                    add("${langTracks.size} ${strings.audioLanguagesShort}$codesSuffix")
                                 } else if (!stream.isAudioOnly && stream.audioLanguage.isNotBlank()) {
                                     add(stream.audioLanguage)
                                 }

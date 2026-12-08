@@ -23,6 +23,7 @@ import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
@@ -67,8 +68,10 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     )
     val availableSpaceText: StateFlow<String> = _availableSpaceText.asStateFlow()
 
-    private val _detectedStreams = MutableStateFlow<List<DetectedStream>>(emptyList())
-    val detectedStreams: StateFlow<List<DetectedStream>> = _detectedStreams.asStateFlow()
+    private val _rawDetectedStreams = MutableStateFlow<List<DetectedStream>>(emptyList())
+    val detectedStreams: StateFlow<List<DetectedStream>> = _rawDetectedStreams
+        .map { buildGroupedStreamsForDisplay(it) }
+        .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), emptyList())
 
     private val _browserTitle = MutableStateFlow("")
     val browserTitle: StateFlow<String> = _browserTitle.asStateFlow()
@@ -133,21 +136,27 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     private fun findPairedAudioUrl(stream: DetectedStream): String? {
         if (!stream.pairedAudioUrl.isNullOrBlank()) return stream.pairedAudioUrl
         if (stream.isAudioOnly || stream.audioBitrateKbps > 0) return null
-        val exactPageAudio = _detectedStreams.value.filter {
+        val targetGroupKey = streamGroupKey(stream)
+        val sameGroupAudio = _rawDetectedStreams.value.filter {
+            it.isAudioOnly && it.url != stream.url && streamGroupKey(it) == targetGroupKey
+        }
+        val exactPageAudio = _rawDetectedStreams.value.filter {
             it.isAudioOnly && it.refererUrl == stream.refererUrl && it.url != stream.url
         }
-        val candidatesPool = if (exactPageAudio.isNotEmpty()) {
-            exactPageAudio
-        } else {
-            val host = stream.refererUrl?.let { runCatching { Uri.parse(it).host }.getOrNull() }
-            if (!host.isNullOrBlank()) {
-                _detectedStreams.value.filter { candidate ->
-                    candidate.isAudioOnly &&
-                        candidate.url != stream.url &&
-                        candidate.refererUrl?.let { r -> runCatching { Uri.parse(r).host }.getOrNull() } == host
+        val candidatesPool = when {
+            sameGroupAudio.isNotEmpty() -> sameGroupAudio
+            exactPageAudio.isNotEmpty() -> exactPageAudio
+            else -> {
+                val host = stream.refererUrl?.let { runCatching { Uri.parse(it).host }.getOrNull() }
+                if (!host.isNullOrBlank()) {
+                    _rawDetectedStreams.value.filter { candidate ->
+                        candidate.isAudioOnly &&
+                            candidate.url != stream.url &&
+                            candidate.refererUrl?.let { r -> runCatching { Uri.parse(r).host }.getOrNull() } == host
+                    }
+                } else {
+                    emptyList()
                 }
-            } else {
-                emptyList()
             }
         }
         if (candidatesPool.isEmpty()) return null
@@ -181,13 +190,16 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             allVariants
         }
         return filtered
-            .groupBy { it.titleLabel }
+            .groupBy { opt ->
+                val cleanTitle = opt.titleLabel.trim().lowercase()
+                if (cleanTitle.isNotBlank()) cleanTitle else "${opt.height}p#${opt.formatTag.lowercase()}"
+            }
             .values
-            .map { grp -> grp.maxByOrNull { it.bandwidthBps.coerceAtLeast(it.contentLengthBytes) }!! }
+            .map { grp -> grp.maxByOrNull { maxOf(it.bandwidthBps, it.contentLengthBytes) }!! }
             .sortedWith(
                 compareByDescending<StreamQualityOption> { it.height }
-                    .thenByDescending { it.bandwidthBps }
                     .thenByDescending { it.contentLengthBytes }
+                    .thenByDescending { it.bandwidthBps }
             )
     }
 
@@ -197,15 +209,26 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     private fun getAudioChoicesForStream(stream: DetectedStream): List<StreamQualityOption> {
-        val fromMaster = stream.availableAudioTracks
+        val rawPool = _rawDetectedStreams.value
+        val targetGroupKey = streamGroupKey(stream)
+        val groupMembers = rawPool.filter { streamGroupKey(it) == targetGroupKey }
+        val fromMaster = (stream.availableAudioTracks + groupMembers.flatMap { it.availableAudioTracks })
+            .distinctBy { opt ->
+                val langKey = opt.audioLanguageLabel.lowercase().ifBlank { opt.languageCode.lowercase() }
+                "${opt.targetUrl}#$langKey"
+            }
         val targetHost = stream.refererUrl?.let { runCatching { Uri.parse(it).host }.getOrNull() }
-        fun samePageOrHost(cand: DetectedStream): Boolean {
-            return cand.refererUrl == stream.refererUrl ||
-                (!targetHost.isNullOrBlank() && cand.refererUrl?.let { r -> runCatching { Uri.parse(r).host }.getOrNull() } == targetHost)
+        fun sameGroupOrPage(cand: DetectedStream): Boolean {
+            if (streamGroupKey(cand) == targetGroupKey) return true
+            if (cand.refererUrl == stream.refererUrl) return true
+            return !targetHost.isNullOrBlank() &&
+                cand.refererUrl?.let { r -> runCatching { Uri.parse(r).host }.getOrNull() } == targetHost
         }
-        val pageAudioStreams = _detectedStreams.value.filter { cand ->
-            cand.isAudioOnly && cand.url != stream.url && samePageOrHost(cand)
+        val pageAudioStreams = rawPool.filter { cand ->
+            cand.isAudioOnly && cand.url != stream.url && sameGroupOrPage(cand)
         }.map { aud ->
+            val safeLang = aud.audioLanguage.takeUnless { MediaStreamParser.isStreamProfileNotLanguage(it) }.orEmpty()
+            val safeCode = aud.languageCode.takeUnless { MediaStreamParser.isStreamProfileNotLanguage(it) }.orEmpty()
             StreamQualityOption(
                 height = 0,
                 titleLabel = aud.qualityLabel,
@@ -215,25 +238,28 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 audioBitrateKbps = aud.audioBitrateKbps,
                 contentLengthBytes = aud.sizeBytes,
                 durationSec = aud.durationSec,
-                audioLanguageLabel = aud.audioLanguage.ifBlank { aud.qualityLabel },
-                languageCode = aud.languageCode,
+                audioLanguageLabel = safeLang,
+                languageCode = safeCode,
                 isRecommended = aud.url == stream.pairedAudioUrl,
                 isMuxedVideoSource = false
             )
         }
 
-        // Also gather sibling video streams carrying distinct languages (e.g., ivi.ru separate RU/EN streams)
-        val samePageVideoWithLang = _detectedStreams.value.filter { cand ->
+        // Also gather sibling video streams carrying distinct real languages (e.g., separate RU/EN streams)
+        val samePageVideoWithLang = rawPool.filter { cand ->
             !cand.isAudioOnly &&
-                samePageOrHost(cand) &&
+                sameGroupOrPage(cand) &&
                 isCompatibleDuration(stream.durationSec, cand.durationSec) &&
-                (cand.audioLanguage.isNotBlank() || cand.languageCode.isNotBlank())
+                (cand.audioLanguage.isNotBlank() || cand.languageCode.isNotBlank()) &&
+                (!MediaStreamParser.isStreamProfileNotLanguage(cand.audioLanguage) ||
+                    !MediaStreamParser.isStreamProfileNotLanguage(cand.languageCode))
         }
         val distinctSiblingLangCount = samePageVideoWithLang
             .map { it.audioLanguage.lowercase().ifBlank { it.languageCode.lowercase() } }
             .distinct()
             .size
-        val siblingMuxedAudioOptions = if (distinctSiblingLangCount > 1 && fromMaster.size <= 1) {
+        val distinctMasterLangCount = fromMaster.count { MediaStreamParser.hasIdentifiableAudioLanguage(it) }
+        val siblingMuxedAudioOptions = if (distinctSiblingLangCount > 1 && distinctMasterLangCount <= 1) {
             samePageVideoWithLang
                 .groupBy { it.audioLanguage.lowercase().ifBlank { it.languageCode.lowercase() } }
                 .values
@@ -272,71 +298,167 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         return MediaStreamParser.deduplicateAudioTracksByLanguage(combined)
     }
 
+    private fun getRawAudioOptionsForPicker(
+        stream: DetectedStream,
+        groupMembers: List<DetectedStream>
+    ): List<StreamQualityOption> {
+        val rawPool = _rawDetectedStreams.value
+        val targetHost = stream.refererUrl?.let { runCatching { Uri.parse(it).host }.getOrNull() }
+        val groupKeys = groupMembers.map { streamGroupKey(it) }.toSet()
+        fun inScope(cand: DetectedStream): Boolean {
+            return streamGroupKey(cand) in groupKeys ||
+                cand.refererUrl == stream.refererUrl ||
+                (!targetHost.isNullOrBlank() && cand.refererUrl?.let { r -> runCatching { Uri.parse(r).host }.getOrNull() } == targetHost)
+        }
+        val fromMaster = (stream.availableAudioTracks + groupMembers.flatMap { it.availableAudioTracks })
+        val directAudio = rawPool.filter { it.isAudioOnly && inScope(it) }.map { aud ->
+            val safeLang = aud.audioLanguage.takeUnless { MediaStreamParser.isStreamProfileNotLanguage(it) }.orEmpty()
+            val safeCode = aud.languageCode.takeUnless { MediaStreamParser.isStreamProfileNotLanguage(it) }.orEmpty()
+            StreamQualityOption(
+                height = 0,
+                titleLabel = aud.qualityLabel.ifBlank {
+                    if (aud.audioBitrateKbps > 0) "${aud.audioBitrateKbps} kbps" else aud.formatTag.uppercase()
+                },
+                bandwidthBps = aud.bandwidthBps,
+                targetUrl = aud.url,
+                formatTag = aud.formatTag,
+                audioBitrateKbps = aud.audioBitrateKbps,
+                contentLengthBytes = aud.sizeBytes,
+                durationSec = aud.durationSec,
+                audioLanguageLabel = safeLang,
+                languageCode = safeCode,
+                isRecommended = aud.url == stream.pairedAudioUrl,
+                isMuxedVideoSource = false
+            )
+        }
+        return (fromMaster + directAudio)
+            .groupBy { opt ->
+                val lang = opt.audioLanguageLabel.lowercase().ifBlank { opt.languageCode.lowercase() }
+                val kbps = opt.audioBitrateKbps
+                val title = opt.titleLabel.lowercase()
+                "$lang#$kbps#$title"
+            }
+            .values
+            .map { grp -> grp.maxByOrNull { maxOf(it.audioBitrateKbps.toLong(), it.bandwidthBps, it.contentLengthBytes) }!! }
+            .sortedWith(
+                compareByDescending<StreamQualityOption> { it.isRecommended }
+                    .thenByDescending { it.audioBitrateKbps }
+                    .thenByDescending { it.contentLengthBytes }
+                    .thenByDescending { it.bandwidthBps }
+            )
+    }
+
+    private fun detectedStreamToVideoOption(
+        vid: DetectedStream,
+        preferredUrl: String
+    ): StreamQualityOption {
+        return StreamQualityOption(
+            height = vid.height,
+            titleLabel = vid.qualityLabel.ifBlank {
+                if (vid.height > 0) "${vid.height}p" else vid.formatTag.uppercase()
+            },
+            bandwidthBps = vid.bandwidthBps,
+            targetUrl = vid.url,
+            formatTag = vid.formatTag,
+            audioBitrateKbps = vid.audioBitrateKbps,
+            contentLengthBytes = vid.sizeBytes,
+            durationSec = vid.durationSec,
+            pairedAudioUrl = vid.pairedAudioUrl,
+            audioLanguageLabel = vid.audioLanguage.takeUnless { MediaStreamParser.isStreamProfileNotLanguage(it) }.orEmpty(),
+            languageCode = vid.languageCode.takeUnless { MediaStreamParser.isStreamProfileNotLanguage(it) }.orEmpty(),
+            isRecommended = vid.url == preferredUrl
+        )
+    }
+
     /**
-     * Starts download directly when the clicked row already represents a specific quality
-     * (e.g. 1080p / 720p / 480p / 320p / 240p), or opens the quality/audio-language picker
-     * if multi-variant, unprobed, or multiple audio languages are available.
+     * Starts download directly when only a single quality and single/default language exists,
+     * or opens the quality/audio-language picker for multi-variant/grouped movies or multi-language streams.
      * Returns true if download started immediately without opening the modal picker.
      */
     fun startDetectedStreamDownload(stream: DetectedStream, outputType: MediaOutputType): Boolean {
-        if (stream.isMultiVariant || (stream.isProbing && stream.height == 0 && stream.audioBitrateKbps == 0)) {
-            requestStreamQualityPicker(stream, outputType)
+        val groupKey = streamGroupKey(stream)
+        val groupMembersRaw = _rawDetectedStreams.value
+            .filter { streamGroupKey(it) == groupKey }
+            .ifEmpty { listOf(stream) }
+        val groupMembers = filterGroupTeasersIfMovieExists(groupMembersRaw)
+        val videoSiblings = groupMembers.filter { !it.isAudioOnly }
+        val audioSiblings = groupMembers.filter { it.isAudioOnly }
+        val resolvedTitle = _customTitleInput.value.trim().ifBlank { cleanDisplayTitle(stream.title) }
+
+        val needsManifestProbe = stream.isMultiVariant ||
+            (stream.isProbing && stream.height == 0 && stream.audioBitrateKbps == 0) ||
+            videoSiblings.any { it.isMultiVariant || it.formatTag.lowercase() in setOf("m3u8", "mpd") }
+
+        if (needsManifestProbe) {
+            requestStreamQualityPicker(stream, outputType, groupMembers)
             return false
         }
-        if (!stream.isAudioOnly) {
-            val audioChoices = getAudioChoicesForStream(stream)
-            if (audioChoices.size > 1) {
-                val resolvedTitle = _customTitleInput.value.trim().ifBlank { stream.title }
-                if (outputType == MediaOutputType.AUDIO) {
-                    val defaultAudioIdx = audioChoices.indexOfFirst {
-                        it.targetUrl == stream.pairedAudioUrl ||
-                            (stream.audioLanguage.isNotBlank() && it.audioLanguageLabel.equals(stream.audioLanguage, true))
-                    }.takeIf { it >= 0 } ?: 0
-                    allPickerVideoVariants = emptyList()
-                    _qualityPickerState.value = QualityPickerUiState(
-                        isVisible = true,
-                        isLoading = false,
-                        title = resolvedTitle,
-                        sourceUrl = stream.refererUrl ?: stream.url,
-                        outputType = outputType,
-                        refererUrl = stream.refererUrl,
-                        userAgent = stream.userAgent,
-                        options = audioChoices,
-                        selectedIndex = defaultAudioIdx
-                    )
-                    return false
-                }
-                val videoSiblings = _detectedStreams.value
-                    .filter {
-                        !it.isAudioOnly &&
-                            it.refererUrl == stream.refererUrl &&
-                            isCompatibleDuration(stream.durationSec, it.durationSec)
-                    }
-                    .ifEmpty { listOf(stream) }
-                val videoOptions = videoSiblings.map { vid ->
-                    StreamQualityOption(
-                        height = vid.height,
-                        titleLabel = vid.qualityLabel.ifBlank { vid.formatTag.uppercase() },
-                        bandwidthBps = vid.bandwidthBps,
-                        targetUrl = vid.url,
-                        formatTag = vid.formatTag,
-                        audioBitrateKbps = vid.audioBitrateKbps,
-                        contentLengthBytes = vid.sizeBytes,
-                        durationSec = vid.durationSec,
-                        pairedAudioUrl = vid.pairedAudioUrl,
-                        audioLanguageLabel = vid.audioLanguage,
-                        languageCode = vid.languageCode,
-                        isRecommended = vid.url == stream.url
-                    )
-                }
-                val defaultAudioIdx = audioChoices.indexOfFirst { a ->
-                    a.targetUrl == stream.pairedAudioUrl ||
-                        (stream.audioLanguage.isNotBlank() && a.audioLanguageLabel.equals(stream.audioLanguage, true)) ||
-                        (stream.languageCode.isNotBlank() && a.languageCode.equals(stream.languageCode, true))
+
+        if (outputType == MediaOutputType.AUDIO) {
+            val rawAudioChoices = getRawAudioOptionsForPicker(stream, groupMembers)
+            if (rawAudioChoices.size > 1) {
+                val defaultAudioIdx = rawAudioChoices.indexOfFirst {
+                    it.targetUrl == stream.pairedAudioUrl ||
+                        (stream.audioLanguage.isNotBlank() && it.audioLanguageLabel.equals(stream.audioLanguage, true))
                 }.takeIf { it >= 0 } ?: 0
-                allPickerVideoVariants = videoOptions
-                val displayOptions = collapseVideoOptionsForDisplay(videoOptions, audioChoices.getOrNull(defaultAudioIdx))
-                val clickedIdx = displayOptions.indexOfFirst {
+                allPickerVideoVariants = emptyList()
+                _qualityPickerState.value = QualityPickerUiState(
+                    isVisible = true,
+                    isLoading = false,
+                    title = resolvedTitle,
+                    sourceUrl = stream.refererUrl ?: stream.url,
+                    outputType = outputType,
+                    refererUrl = stream.refererUrl,
+                    userAgent = stream.userAgent,
+                    options = rawAudioChoices,
+                    selectedIndex = defaultAudioIdx
+                )
+                return false
+            }
+            if (rawAudioChoices.size == 1) {
+                val onlyAudio = rawAudioChoices.first()
+                val fmtTag = when {
+                    onlyAudio.audioLanguageLabel.isNotBlank() && onlyAudio.audioBitrateKbps > 0 ->
+                        "${onlyAudio.audioLanguageLabel} • ${onlyAudio.audioBitrateKbps}k"
+                    onlyAudio.audioLanguageLabel.isNotBlank() -> onlyAudio.audioLanguageLabel
+                    onlyAudio.audioBitrateKbps > 0 -> "${onlyAudio.audioBitrateKbps}k • ${onlyAudio.formatTag}"
+                    else -> onlyAudio.formatTag.ifBlank { "mp3" }
+                }
+                engine.enqueueDownload(
+                    title = resolvedTitle,
+                    sourceUrl = stream.refererUrl ?: stream.url,
+                    streamUrl = onlyAudio.targetUrl,
+                    formatTag = fmtTag,
+                    outputType = MediaOutputType.AUDIO,
+                    refererUrl = stream.refererUrl,
+                    userAgent = stream.userAgent
+                )
+                _customTitleInput.value = ""
+                return true
+            }
+        }
+
+        if (!stream.isAudioOnly) {
+            val allAudioChoices = getAudioChoicesForStream(stream)
+            val multiLangChoices = if (MediaStreamParser.hasMultipleAudioLanguages(allAudioChoices)) {
+                allAudioChoices
+            } else {
+                emptyList()
+            }
+            val rawVideoOptions = videoSiblings.ifEmpty { listOf(stream) }
+                .map { detectedStreamToVideoOption(it, stream.url) }
+            val defaultAudioIdx = multiLangChoices.indexOfFirst { a ->
+                a.targetUrl == stream.pairedAudioUrl ||
+                    (stream.audioLanguage.isNotBlank() && a.audioLanguageLabel.equals(stream.audioLanguage, true)) ||
+                    (stream.languageCode.isNotBlank() && a.languageCode.equals(stream.languageCode, true))
+            }.takeIf { it >= 0 } ?: 0
+            val collapsedVideos = collapseVideoOptionsForDisplay(
+                rawVideoOptions,
+                multiLangChoices.getOrNull(defaultAudioIdx)
+            )
+            if (multiLangChoices.isNotEmpty() || collapsedVideos.size > 1) {
+                allPickerVideoVariants = rawVideoOptions
+                val clickedIdx = collapsedVideos.indexOfFirst {
                     it.targetUrl == stream.url || (stream.height > 0 && it.height == stream.height)
                 }.coerceAtLeast(0)
                 _qualityPickerState.value = QualityPickerUiState(
@@ -347,15 +469,17 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                     outputType = outputType,
                     refererUrl = stream.refererUrl,
                     userAgent = stream.userAgent,
-                    options = displayOptions,
+                    options = collapsedVideos,
                     selectedIndex = clickedIdx,
-                    audioOptions = audioChoices,
+                    audioOptions = multiLangChoices,
                     selectedAudioIndex = defaultAudioIdx
                 )
                 return false
             }
         }
+
         val effectiveAudioUrl = findPairedAudioUrl(stream)
+            ?: audioSiblings.maxByOrNull { it.audioBitrateKbps.toLong().coerceAtLeast(it.bandwidthBps) }?.url
         val targetStreamUrl = when {
             outputType == MediaOutputType.AUDIO && !stream.isAudioOnly && !effectiveAudioUrl.isNullOrBlank() ->
                 effectiveAudioUrl
@@ -363,7 +487,6 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 MediaStreamParser.appendPairedAudioFragment(stream.url, effectiveAudioUrl)
             else -> stream.url
         }
-        val resolvedTitle = _customTitleInput.value.trim().ifBlank { stream.title }
         val resolvedFormatTag = when {
             outputType == MediaOutputType.AUDIO && stream.audioLanguage.isNotBlank() && stream.audioBitrateKbps > 0 ->
                 "${stream.audioLanguage} • ${stream.audioBitrateKbps}k"
@@ -387,8 +510,17 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         return true
     }
 
-    fun requestStreamQualityPicker(stream: DetectedStream, outputType: MediaOutputType) {
-        val resolvedTitle = _customTitleInput.value.trim().ifBlank { stream.title }
+    fun requestStreamQualityPicker(
+        stream: DetectedStream,
+        outputType: MediaOutputType,
+        extraGroupMembers: List<DetectedStream>? = null
+    ) {
+        val resolvedTitle = _customTitleInput.value.trim().ifBlank { cleanDisplayTitle(stream.title) }
+        val groupMembers = extraGroupMembers ?: filterGroupTeasersIfMovieExists(
+            _rawDetectedStreams.value
+                .filter { streamGroupKey(it) == streamGroupKey(stream) }
+                .ifEmpty { listOf(stream) }
+        )
         allPickerVideoVariants = emptyList()
         _qualityPickerState.value = QualityPickerUiState(
             isVisible = true,
@@ -400,16 +532,30 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             userAgent = stream.userAgent
         )
         viewModelScope.launch(Dispatchers.IO) {
-            val probed = try {
-                engine.parser.probeAvailableQualities(
-                    streamUrl = stream.url,
-                    referer = stream.refererUrl,
-                    userAgent = stream.userAgent,
-                    preferAudio = outputType == MediaOutputType.AUDIO
-                )
-            } catch (_: Exception) {
-                emptyList()
+            val probeTargets = if (outputType == MediaOutputType.VIDEO) {
+                (listOf(stream) + groupMembers.filter {
+                    !it.isAudioOnly && it.url != stream.url &&
+                        (it.isMultiVariant || it.formatTag.lowercase() in setOf("m3u8", "mpd"))
+                }).distinctBy { it.url }.take(3)
+            } else {
+                listOf(stream)
             }
+
+            val probed = mutableListOf<StreamQualityOption>()
+            for (target in probeTargets) {
+                val res = try {
+                    engine.parser.probeAvailableQualities(
+                        streamUrl = target.url,
+                        referer = target.refererUrl,
+                        userAgent = target.userAgent,
+                        preferAudio = outputType == MediaOutputType.AUDIO
+                    )
+                } catch (_: Exception) {
+                    emptyList()
+                }
+                probed.addAll(res)
+            }
+
             val audioChoices = if (outputType == MediaOutputType.VIDEO && !stream.isAudioOnly) {
                 val probedAudio = try {
                     engine.parser.probeAvailableAudioTracks(
@@ -420,41 +566,72 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 } catch (_: Exception) {
                     emptyList()
                 }
-                MediaStreamParser.deduplicateAudioTracksByLanguage(
+                val combinedAudio = MediaStreamParser.deduplicateAudioTracksByLanguage(
                     (probedAudio + getAudioChoicesForStream(stream)).distinctBy { opt ->
                         val langKey = opt.audioLanguageLabel.lowercase().ifBlank { opt.languageCode.lowercase() }
                         "${opt.targetUrl}#$langKey"
                     }
                 )
+                if (MediaStreamParser.hasMultipleAudioLanguages(combinedAudio)) combinedAudio else emptyList()
             } else {
                 emptyList()
             }
-            val rawOptions = probed.ifEmpty {
-                listOf(
-                    StreamQualityOption(
-                        height = stream.height,
-                        titleLabel = stream.qualityLabel.ifBlank {
-                            if (outputType == MediaOutputType.AUDIO) "Audio" else "Original"
-                        },
-                        bandwidthBps = stream.bandwidthBps,
-                        targetUrl = stream.url,
-                        formatTag = stream.formatTag,
-                        audioBitrateKbps = stream.audioBitrateKbps,
-                        audioLanguageLabel = stream.audioLanguage,
-                        languageCode = stream.languageCode,
-                        isRecommended = true
-                    )
-                )
-            }
-            val options = if (outputType == MediaOutputType.VIDEO) {
-                allPickerVideoVariants = rawOptions
-                collapseVideoOptionsForDisplay(rawOptions, audioChoices.firstOrNull())
+
+            val mergedOptions = if (outputType == MediaOutputType.VIDEO) {
+                val siblingVideoOpts = groupMembers
+                    .filter { !it.isAudioOnly && !it.isMultiVariant && it.formatTag.lowercase() !in setOf("m3u8", "mpd") }
+                    .map { detectedStreamToVideoOption(it, stream.url) }
+                val baseList = (probed + siblingVideoOpts).ifEmpty {
+                    listOf(detectedStreamToVideoOption(stream, stream.url))
+                }
+                baseList.distinctBy { opt ->
+                    "${MediaStreamParser.stripInternalFragments(opt.targetUrl)}#${opt.height}#${opt.languageCode.lowercase()}"
+                }
             } else {
-                rawOptions
+                val siblingAudioOpts = getRawAudioOptionsForPicker(stream, groupMembers)
+                (probed + siblingAudioOpts)
+                    .ifEmpty {
+                        listOf(
+                            StreamQualityOption(
+                                height = 0,
+                                titleLabel = stream.qualityLabel.ifBlank { "Audio" },
+                                bandwidthBps = stream.bandwidthBps,
+                                targetUrl = stream.url,
+                                formatTag = stream.formatTag,
+                                audioBitrateKbps = stream.audioBitrateKbps,
+                                audioLanguageLabel = stream.audioLanguage.takeUnless {
+                                    MediaStreamParser.isStreamProfileNotLanguage(it)
+                                }.orEmpty(),
+                                languageCode = stream.languageCode.takeUnless {
+                                    MediaStreamParser.isStreamProfileNotLanguage(it)
+                                }.orEmpty(),
+                                isRecommended = true
+                            )
+                        )
+                    }
+                    .groupBy { opt ->
+                        val lang = opt.audioLanguageLabel.lowercase().ifBlank { opt.languageCode.lowercase() }
+                        "$lang#${opt.audioBitrateKbps}#${opt.titleLabel.lowercase()}"
+                    }
+                    .values
+                    .map { grp -> grp.maxByOrNull { maxOf(it.audioBitrateKbps.toLong(), it.bandwidthBps, it.contentLengthBytes) }!! }
+                    .sortedWith(
+                        compareByDescending<StreamQualityOption> { it.isRecommended }
+                            .thenByDescending { it.audioBitrateKbps }
+                            .thenByDescending { it.contentLengthBytes }
+                            .thenByDescending { it.bandwidthBps }
+                    )
+            }
+
+            val displayOptions = if (outputType == MediaOutputType.VIDEO) {
+                allPickerVideoVariants = mergedOptions
+                collapseVideoOptionsForDisplay(mergedOptions, audioChoices.firstOrNull())
+            } else {
+                mergedOptions
             }
             _qualityPickerState.value = _qualityPickerState.value.copy(
                 isLoading = false,
-                options = options,
+                options = displayOptions,
                 selectedIndex = 0,
                 audioOptions = audioChoices,
                 selectedAudioIndex = 0
@@ -492,13 +669,19 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         val state = _qualityPickerState.value
         val isMuxedAudioChoice = chosenAudio?.isMuxedVideoSource == true
         if (state.outputType == MediaOutputType.VIDEO && isMuxedAudioChoice && chosenAudio != null) {
-            val pool = (allPickerVideoVariants + state.options).distinctBy { "${it.targetUrl}#${it.languageCode}" }
-            val langMatches = pool.filter { matchesMuxedLanguage(it, chosenAudio) }
-            val matchedVideo = when {
-                langMatches.isNotEmpty() && option.height > 0 ->
-                    langMatches.minByOrNull { kotlin.math.abs(it.height - option.height) } ?: langMatches.first()
-                langMatches.isNotEmpty() -> langMatches.first()
-                else -> chosenAudio
+            val embeddedTrackIdx = MediaStreamParser.extractPreferredAudioTrackIndex(chosenAudio.targetUrl)
+            val resolvedStreamUrl = if (embeddedTrackIdx != null) {
+                MediaStreamParser.appendAudioTrackFragment(option.targetUrl, embeddedTrackIdx)
+            } else {
+                val pool = (allPickerVideoVariants + state.options).distinctBy { "${it.targetUrl}#${it.languageCode}" }
+                val langMatches = pool.filter { matchesMuxedLanguage(it, chosenAudio) }
+                val matchedVideo = when {
+                    langMatches.isNotEmpty() && option.height > 0 ->
+                        langMatches.minByOrNull { kotlin.math.abs(it.height - option.height) } ?: langMatches.first()
+                    langMatches.isNotEmpty() -> langMatches.first()
+                    else -> chosenAudio
+                }
+                matchedVideo.targetUrl
             }
             val finalFormatTag = if (chosenAudio.audioLanguageLabel.isNotBlank()) {
                 "${option.formatTag} • ${chosenAudio.audioLanguageLabel}"
@@ -506,7 +689,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             engine.enqueueDownload(
                 title = state.title,
                 sourceUrl = state.sourceUrl,
-                streamUrl = matchedVideo.targetUrl,
+                streamUrl = resolvedStreamUrl,
                 formatTag = finalFormatTag,
                 outputType = state.outputType,
                 refererUrl = state.refererUrl,
@@ -525,7 +708,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             option.audioBitrateKbps == 0
         ) {
             val cleanOptUrl = MediaStreamParser.stripInternalFragments(option.targetUrl)
-            val matchedStream = _detectedStreams.value.firstOrNull {
+            val matchedStream = _rawDetectedStreams.value.firstOrNull {
                 !it.isAudioOnly && MediaStreamParser.stripInternalFragments(it.url) == cleanOptUrl
             } ?: DetectedStream(
                 url = option.targetUrl,
@@ -580,7 +763,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         seenStreamUrls.clear()
         expandedMasterUrls.clear()
         variantMetadataMap.clear()
-        _detectedStreams.value = emptyList()
+        _rawDetectedStreams.value = emptyList()
         _browserTitle.value = ""
     }
 
@@ -596,6 +779,195 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         durationSec <= 0.0 -> 2    // Unknown/probing
         durationSec >= 60.0 -> 1   // Short preview/trailer (1-5 min)
         else -> 0                  // Micro clip/bumper (< 60s)
+    }
+
+    private fun cleanDisplayTitle(rawTitle: String): String {
+        var cleaned = rawTitle.trim()
+        if (cleaned.isBlank()) return "Captured Media"
+        val noiseSplitRegex = Regex(
+            """(?i)(?:\s+(?:смотреть\s+онлайн|watch\s+online|онлайн\s+бесплатно|в\s+хорошем\s+качестве).*$|\s*[-|—–•·]\s*(?:иви|ivi(?:\.ru)?|okko|wink|kinopoisk|кинопоиск|youtube|rutube|vk(?:\s*видео)?|vkontakte|hdrezka|rezka|lordfilm|filmix|start|premier|kion)\s*$)"""
+        )
+        cleaned = noiseSplitRegex.replace(cleaned, "").trim(' ', '-', '|', '—', '–', '•', '·', ',')
+        return cleaned.ifBlank { rawTitle.trim() }
+    }
+
+    private fun isGenericStreamTitle(title: String, refererUrl: String? = null): Boolean {
+        val clean = title.trim().lowercase()
+        if (clean.isBlank() || clean == "captured media" || clean == "video" || clean == "audio") return true
+        if (clean.startsWith("http://") || clean.startsWith("https://")) return true
+        val refererHost = refererUrl?.let { runCatching { Uri.parse(it).host?.lowercase() }.getOrNull() }.orEmpty()
+        if (refererHost.isNotBlank() && (clean == refererHost || clean == refererHost.removePrefix("www."))) {
+            return true
+        }
+        return !clean.contains(' ') && clean.contains('.') && clean.length < 48
+    }
+
+    private fun normalizeGroupTitle(rawTitle: String): String {
+        var t = cleanDisplayTitle(rawTitle).lowercase()
+        // Strip parenthesized release tags like "(фильм 2022)" / "(2022)" so movie title variants merge cleanly
+        t = t.replace(Regex("""[\(\[]\s*(?:фильм|сериал|movie|film)?\s*\d{4}\s*[\)\]]"""), " ")
+        t = t.replace(Regex("""\s+"""), " ").trim(' ', '-', '|', '—', '–', '•', '·', ',')
+        return t
+    }
+
+    private fun streamGroupKey(stream: DetectedStream): String {
+        val cleaned = cleanDisplayTitle(stream.title)
+        if (!isGenericStreamTitle(cleaned, stream.refererUrl)) {
+            val norm = normalizeGroupTitle(cleaned)
+            if (norm.isNotBlank()) return "title:$norm"
+        }
+        val cleanReferer = stream.refererUrl?.substringBefore('#')?.substringBefore('?')
+            ?.trimEnd('/')?.lowercase().orEmpty()
+        if (cleanReferer.isNotBlank()) {
+            val host = runCatching { Uri.parse(cleanReferer).host.orEmpty() }.getOrElse { "" }
+            val path = runCatching { Uri.parse(cleanReferer).path.orEmpty() }.getOrElse { "" }
+            if (path.isNotBlank() && path != "/") {
+                return "page:$cleanReferer"
+            }
+            val cleanMediaPath = runCatching {
+                val u = Uri.parse(MediaStreamParser.stripInternalFragments(stream.url))
+                u.path?.substringBeforeLast('/')?.lowercase().orEmpty()
+            }.getOrElse { "" }
+            return "host:$host#$cleanMediaPath"
+        }
+        return "url:${MediaStreamParser.stripInternalFragments(stream.url).substringBefore('?')}"
+    }
+
+    private fun filterGroupTeasersIfMovieExists(members: List<DetectedStream>): List<DetectedStream> {
+        if (members.size <= 1) return members
+        val hasLongMovie = members.any { it.durationSec >= 1200.0 }
+        if (hasLongMovie) {
+            return members.filter { it.durationSec == 0.0 || it.durationSec > 180.0 }.ifEmpty { members }
+        }
+        val hasMediumVideo = members.any { it.durationSec >= 300.0 }
+        if (hasMediumVideo) {
+            return members.filter { it.durationSec == 0.0 || it.durationSec > 45.0 }.ifEmpty { members }
+        }
+        return members
+    }
+
+    private fun buildGroupedStreamsForDisplay(raw: List<DetectedStream>): List<DetectedStream> {
+        if (raw.isEmpty()) return emptyList()
+        val preferAudioFirst = _selectedOutputType.value == MediaOutputType.AUDIO
+        val groupedCards = raw
+            .groupBy { streamGroupKey(it) }
+            .values
+            .map { members ->
+                val pool = filterGroupTeasersIfMovieExists(members)
+                val videoMembers = pool.filter { !it.isAudioOnly }
+                val audioMembers = pool.filter { it.isAudioOnly }
+                val useAudioRep = (preferAudioFirst && audioMembers.isNotEmpty()) || videoMembers.isEmpty()
+                val rep = if (!useAudioRep) {
+                    videoMembers.maxWithOrNull(
+                        compareBy<DetectedStream> { durationRank(it.durationSec) }
+                            .thenBy { it.height }
+                            .thenBy { it.sizeBytes }
+                            .thenBy { it.bandwidthBps }
+                            .thenBy { if (it.isProbing) 0 else 1 }
+                    )!!
+                } else {
+                    audioMembers.maxWithOrNull(
+                        compareBy<DetectedStream> { durationRank(it.durationSec) }
+                            .thenBy { it.audioBitrateKbps }
+                            .thenBy { it.sizeBytes }
+                            .thenBy { it.bandwidthBps }
+                            .thenBy { if (it.isProbing) 0 else 1 }
+                    )!!
+                }
+                val bestDuration = pool.maxOfOrNull { it.durationSec } ?: rep.durationSec
+                val bestAudioKbps = pool.maxOfOrNull { it.audioBitrateKbps } ?: rep.audioBitrateKbps
+                val bestSizeBytes = rep.sizeBytes.takeIf { it > 0L }
+                    ?: videoMembers.maxOfOrNull { it.sizeBytes }
+                    ?: audioMembers.maxOfOrNull { it.sizeBytes }
+                    ?: 0L
+                val bestAudioStream = audioMembers.maxByOrNull {
+                    it.audioBitrateKbps.toLong().coerceAtLeast(it.bandwidthBps)
+                }
+                val directAudioOptions = audioMembers.map { aud ->
+                    val safeLang = aud.audioLanguage.takeUnless { MediaStreamParser.isStreamProfileNotLanguage(it) }.orEmpty()
+                    val safeCode = aud.languageCode.takeUnless { MediaStreamParser.isStreamProfileNotLanguage(it) }.orEmpty()
+                    StreamQualityOption(
+                        height = 0,
+                        titleLabel = aud.qualityLabel,
+                        bandwidthBps = aud.bandwidthBps,
+                        targetUrl = aud.url,
+                        formatTag = aud.formatTag,
+                        audioBitrateKbps = aud.audioBitrateKbps,
+                        contentLengthBytes = aud.sizeBytes,
+                        durationSec = aud.durationSec,
+                        audioLanguageLabel = safeLang,
+                        languageCode = safeCode,
+                        isRecommended = aud.url == rep.pairedAudioUrl,
+                        isMuxedVideoSource = false
+                    )
+                }
+                val videoLangOptions = videoMembers
+                    .filter {
+                        (it.audioLanguage.isNotBlank() && !MediaStreamParser.isStreamProfileNotLanguage(it.audioLanguage)) ||
+                            (it.languageCode.isNotBlank() && !MediaStreamParser.isStreamProfileNotLanguage(it.languageCode))
+                    }
+                    .map { vid ->
+                        val langTag = vid.audioLanguage.ifBlank { vid.languageCode.uppercase() }
+                        StreamQualityOption(
+                            height = vid.height,
+                            titleLabel = langTag,
+                            bandwidthBps = vid.bandwidthBps,
+                            targetUrl = vid.url,
+                            formatTag = vid.formatTag,
+                            audioBitrateKbps = vid.audioBitrateKbps,
+                            contentLengthBytes = vid.sizeBytes,
+                            durationSec = vid.durationSec,
+                            audioLanguageLabel = langTag,
+                            languageCode = vid.languageCode,
+                            isRecommended = vid.url == rep.url,
+                            isMuxedVideoSource = true
+                        )
+                    }
+                val mergedAudioTracks = MediaStreamParser.deduplicateAudioTracksByLanguage(
+                    (pool.flatMap { it.availableAudioTracks } + directAudioOptions + videoLangOptions)
+                        .distinctBy { opt ->
+                            val langKey = opt.audioLanguageLabel.lowercase().ifBlank { opt.languageCode.lowercase() }
+                            "${opt.targetUrl}#$langKey"
+                        }
+                )
+                val earliestDetectedAt = members.minOf { it.detectedAt }
+                val hasMultiVariants = videoMembers.size > 1 ||
+                    pool.any { it.isMultiVariant } ||
+                    MediaStreamParser.hasMultipleAudioLanguages(mergedAudioTracks)
+                val preferredTitle = members
+                    .firstOrNull { !isGenericStreamTitle(cleanDisplayTitle(it.title), it.refererUrl) }
+                    ?.title ?: rep.title
+                rep.copy(
+                    title = cleanDisplayTitle(preferredTitle),
+                    durationSec = bestDuration,
+                    audioBitrateKbps = bestAudioKbps,
+                    sizeBytes = bestSizeBytes,
+                    availableAudioTracks = mergedAudioTracks,
+                    pairedAudioUrl = rep.pairedAudioUrl ?: bestAudioStream?.url,
+                    isMultiVariant = rep.isMultiVariant || hasMultiVariants,
+                    isProbing = rep.isProbing && pool.all { it.isProbing },
+                    detectedAt = earliestDetectedAt
+                )
+            }
+        return groupedCards.sortedWith(
+            compareByDescending<DetectedStream> {
+                if (preferAudioFirst) {
+                    if (it.isAudioOnly) 1 else 0
+                } else {
+                    if (it.isAudioOnly) 0 else 1
+                }
+            }
+                .thenByDescending {
+                    when {
+                        it.durationSec <= 0.0 || it.durationSec >= 300.0 -> 2
+                        it.durationSec >= 60.0 -> 1
+                        else -> 0
+                    }
+                }
+                .thenBy { it.detectedAt }
+                .thenByDescending { it.height }
+                .thenByDescending { it.sizeBytes }
+        )
     }
 
     private fun sortStreams(list: List<DetectedStream>): List<DetectedStream> {
@@ -719,21 +1091,26 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         val cleanTitle = pageTitle.ifBlank { _browserTitle.value }
             .ifBlank { Uri.parse(pageUrl).host ?: "Captured Media" }
 
-        val resolvedHintCode = MediaStreamParser.normalizeLanguageCode(hintLanguage, hintLanguage)
-        val resolvedHintLabel = if (!hintLanguage.isNullOrBlank()) {
+        val safeHintLang = hintLanguage?.trim()?.takeUnless { MediaStreamParser.isStreamProfileNotLanguage(it) }
+        val resolvedHintCode = MediaStreamParser.normalizeLanguageCode(safeHintLang, safeHintLang)
+        val resolvedHintLabel = if (!safeHintLang.isNullOrBlank()) {
             MediaStreamParser.formatAudioLanguageTag(
-                if (resolvedHintCode.isNotBlank()) resolvedHintCode else hintLanguage,
-                if (hintLanguage.length > 3) hintLanguage else null
+                if (resolvedHintCode.isNotBlank()) resolvedHintCode else safeHintLang,
+                if (safeHintLang.length > 3) safeHintLang else null
             )
         } else ""
 
         if (expandedMasterUrls.contains(normalizedUrl)) return
         if (!seenStreamUrls.add(normalizedUrl)) {
             // Refresh track title from mediaSession, audio hint, or newly discovered language hint
-            _detectedStreams.update { cur ->
+            _rawDetectedStreams.update { cur ->
                 cur.map { item ->
                     if (item.url == normalizedUrl) {
-                        val updatedTitle = if (cleanTitle.contains(" - ") && !item.title.contains(" - ")) cleanTitle else item.title
+                        val updatedTitle = when {
+                            cleanTitle.contains(" - ") && !item.title.contains(" - ") -> cleanTitle
+                            isGenericStreamTitle(item.title, item.refererUrl) && !isGenericStreamTitle(cleanTitle, pageUrl) -> cleanTitle
+                            else -> item.title
+                        }
                         val promotedAudio = hintIsAudio && !item.isAudioOnly && item.height == 0
                         val nextLangLabel = item.audioLanguage.ifBlank { resolvedHintLabel }
                         val nextLangCode = item.languageCode.ifBlank { resolvedHintCode }
@@ -842,7 +1219,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             refererUrl = pageUrl,
             userAgent = userAgent
         )
-        _detectedStreams.update { current ->
+        _rawDetectedStreams.update { current ->
             if (current.any { it.url == resourceUrl }) current else sortStreams(current + newItem)
         }
 
@@ -861,7 +1238,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 }
 
                 if (result == null) {
-                    _detectedStreams.update { current ->
+                    _rawDetectedStreams.update { current ->
                         current.map { item ->
                             if (item.url == resourceUrl) item.copy(isProbing = false) else item
                         }
@@ -885,7 +1262,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                             expandedMasterUrls.add(resourceUrl)
                             val variantsToProbeAudio = mutableListOf<Pair<String, Long>>()
                             val pairedAudioUrlsToProbe = LinkedHashSet<String>()
-                            _detectedStreams.update { current ->
+                            _rawDetectedStreams.update { current ->
                                 val withoutMaster = current.filterNot { it.url == resourceUrl }.toMutableList()
                                 result.variants.forEach { variant ->
                                     seenStreamUrls.add(variant.targetUrl)
@@ -984,7 +1361,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                                         null
                                     }
                                     if (single != null && (single.audioBitrateKbps > 0 || single.sizeBytes > 0L || single.durationSec > 0.0)) {
-                                        _detectedStreams.update { cur ->
+                                        _rawDetectedStreams.update { cur ->
                                             sortStreams(
                                                 cur.map { item ->
                                                     when {
@@ -1031,7 +1408,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                                         null
                                     }
                                     if (single != null && (single.audioBitrateKbps > 0 || single.sizeBytes > 0L || single.durationSec > 0.0)) {
-                                        _detectedStreams.update { cur ->
+                                        _rawDetectedStreams.update { cur ->
                                             sortStreams(
                                                 cur.map { item ->
                                                     if (item.url == variantUrl) {
@@ -1049,7 +1426,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                             }
                         } else {
                             val only = result.variants.firstOrNull()
-                            _detectedStreams.update { current ->
+                            _rawDetectedStreams.update { current ->
                                 sortStreams(
                                     current.map { item ->
                                         if (item.url == resourceUrl) {
@@ -1074,7 +1451,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                     }
 
                     is StreamInspectionResult.SingleStream -> {
-                        _detectedStreams.update { current ->
+                        _rawDetectedStreams.update { current ->
                             sortStreams(
                                 current.map { item ->
                                     if (item.url == resourceUrl) {
@@ -1090,6 +1467,11 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                                             result.label.isNotBlank() -> result.label
                                             else -> item.qualityLabel
                                         }
+                                        val finalAudioTracks = if (result.audioTracks.isNotEmpty()) {
+                                            MediaStreamParser.deduplicateAudioTracksByLanguage(result.audioTracks)
+                                        } else {
+                                            item.availableAudioTracks
+                                        }
                                         item.copy(
                                             formatTag = finalFmt,
                                             isAudioOnly = finalAudioOnly,
@@ -1099,6 +1481,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                                             sizeBytes = if (result.sizeBytes > 0L) result.sizeBytes else item.sizeBytes,
                                             durationSec = if (result.durationSec > 0.0) result.durationSec else item.durationSec,
                                             qualityLabel = finalLabel,
+                                            availableAudioTracks = finalAudioTracks,
                                             isProbing = false
                                         )
                                     } else item
@@ -1108,7 +1491,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                     }
 
                     is StreamInspectionResult.NotMedia -> {
-                        _detectedStreams.update { current ->
+                        _rawDetectedStreams.update { current ->
                             current.filterNot { it.url == resourceUrl }
                         }
                     }

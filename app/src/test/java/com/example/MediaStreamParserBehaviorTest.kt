@@ -6,7 +6,12 @@ import okhttp3.OkHttpClient
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertTrue
 import org.junit.Test
+import org.junit.runner.RunWith
+import org.robolectric.RobolectricTestRunner
+import org.robolectric.annotation.Config
 
+@RunWith(RobolectricTestRunner::class)
+@Config(sdk = [36])
 class MediaStreamParserBehaviorTest {
 
     private val parser = MediaStreamParser(OkHttpClient())
@@ -60,5 +65,103 @@ class MediaStreamParserBehaviorTest {
     fun parseHlsByteRange_parsesOffsetAndFallback() {
         assertEquals(120L to 4096L, MediaStreamParser.parseHlsByteRange("4096@120", 0L))
         assertEquals(4216L to 2048L, MediaStreamParser.parseHlsByteRange("\"2048\"", 4216L))
+    }
+
+    @Test
+    fun streamProfileTokens_areRejectedAsAudioLanguages() {
+        assertTrue(MediaStreamParser.isStreamProfileNotLanguage("MP4-HD1080"))
+        assertTrue(MediaStreamParser.isStreamProfileNotLanguage("VODDASH-ABRHD1080"))
+        assertTrue(MediaStreamParser.isStreamProfileNotLanguage("MP4-SHQ"))
+        assertTrue(MediaStreamParser.isStreamProfileNotLanguage("MP4-hi"))
+        assertTrue(MediaStreamParser.isStreamProfileNotLanguage("512 kbps"))
+
+        assertEquals("", MediaStreamParser.formatAudioLanguageTag("MP4-HD1080"))
+        assertEquals("", MediaStreamParser.formatAudioLanguageTag("VODDASH-ABRHD1080"))
+        assertEquals("", MediaStreamParser.formatAudioLanguageTag("MP4-hi"))
+        assertEquals("RU • Русский", MediaStreamParser.formatAudioLanguageTag("ru"))
+        assertEquals("EN • English", MediaStreamParser.formatAudioLanguageTag("en"))
+        assertEquals("RO • Română", MediaStreamParser.formatAudioLanguageTag("ro"))
+        assertEquals("HI • हिन्दी", MediaStreamParser.formatAudioLanguageTag("hi"))
+    }
+
+    @Test
+    fun untaggedAudioTracks_collapseAndDoNotTriggerLanguageSelector() {
+        val untagged = listOf(
+            com.example.download.StreamQualityOption(
+                height = 0,
+                titleLabel = "512 kbps",
+                bandwidthBps = 512_000L,
+                targetUrl = "https://cdn.example.com/a512.m4a",
+                formatTag = "m4a",
+                audioBitrateKbps = 512
+            ),
+            com.example.download.StreamQualityOption(
+                height = 0,
+                titleLabel = "256 kbps",
+                bandwidthBps = 256_000L,
+                targetUrl = "https://cdn.example.com/a256.m4a",
+                formatTag = "m4a",
+                audioBitrateKbps = 256
+            ),
+            com.example.download.StreamQualityOption(
+                height = 0,
+                titleLabel = "128 kbps",
+                bandwidthBps = 128_000L,
+                targetUrl = "https://cdn.example.com/a128.m4a",
+                formatTag = "m4a",
+                audioBitrateKbps = 128
+            )
+        )
+        assertTrue(!MediaStreamParser.hasMultipleAudioLanguages(untagged))
+        val collapsed = MediaStreamParser.deduplicateAudioTracksByLanguage(untagged)
+        assertEquals(1, collapsed.size)
+        assertEquals(512, collapsed.first().audioBitrateKbps)
+    }
+
+    @Test
+    fun probeDashQualities_extractsRealAudioLanguagesFromXmlLangAndAdaptationSet() {
+        val mpd = """
+            <?xml version="1.0" encoding="utf-8"?>
+            <MPD xmlns="urn:mpeg:dash:schema:mpd:2011" mediaPresentationDuration="PT1H30M0S">
+              <Period>
+                <AdaptationSet mimeType="video/mp4" contentType="video">
+                  <Representation id="v1080" bandwidth="4500000" height="1080" codecs="avc1.640028">
+                    <BaseURL>video_1080.mp4</BaseURL>
+                  </Representation>
+                </AdaptationSet>
+                <AdaptationSet mimeType="audio/mp4" contentType="audio" xml:lang="ru" id="aud_rus">
+                  <Representation id="a_ru" bandwidth="256000" codecs="mp4a.40.2">
+                    <BaseURL>audio_ru.m4a</BaseURL>
+                  </Representation>
+                </AdaptationSet>
+                <AdaptationSet mimeType="audio/mp4" contentType="audio" lang="en" id="aud_eng">
+                  <Representation id="a_en" bandwidth="192000" codecs="mp4a.40.2">
+                    <BaseURL>audio_en.m4a</BaseURL>
+                  </Representation>
+                </AdaptationSet>
+                <AdaptationSet mimeType="audio/mp4" contentType="audio" id="audio_ro_dub">
+                  <Representation id="a_ro" bandwidth="192000" codecs="mp4a.40.2">
+                    <BaseURL>audio_ro.m4a</BaseURL>
+                  </Representation>
+                </AdaptationSet>
+              </Period>
+            </MPD>
+        """.trimIndent()
+
+        val videoQualities = parser.probeDashQualities(
+            mpdUrl = "https://cdn.example.com/manifest.mpd",
+            xmlContent = mpd,
+            preferAudio = false
+        )
+        val audioQualities = parser.probeDashQualities(
+            mpdUrl = "https://cdn.example.com/manifest.mpd",
+            xmlContent = mpd,
+            preferAudio = true
+        )
+        assertEquals(1, videoQualities.size)
+        assertEquals(3, audioQualities.size)
+        assertTrue(MediaStreamParser.hasMultipleAudioLanguages(audioQualities))
+        val codes = audioQualities.map { it.languageCode }.toSet()
+        assertEquals(setOf("ru", "en", "ro"), codes)
     }
 }

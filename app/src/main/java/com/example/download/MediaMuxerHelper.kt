@@ -1275,7 +1275,11 @@ object MediaMuxerHelper {
         }
     }
 
-    private fun transcodeAudioFileToAacM4a(inputFile: File, outputM4a: File): Boolean {
+    private fun transcodeAudioFileToAacM4a(
+        inputFile: File,
+        outputM4a: File,
+        preferredAudioTrackIndex: Int? = null
+    ): Boolean {
         val extractor = MediaExtractor()
         var decoder: MediaCodec? = null
         var encoder: MediaCodec? = null
@@ -1284,13 +1288,23 @@ object MediaMuxerHelper {
             extractor.setDataSource(inputFile.absolutePath)
             var audioTrackIndex = -1
             var inputFormat: MediaFormat? = null
-            for (i in 0 until extractor.trackCount) {
-                val fmt = extractor.getTrackFormat(i)
+            if (preferredAudioTrackIndex != null && preferredAudioTrackIndex in 0 until extractor.trackCount) {
+                val fmt = extractor.getTrackFormat(preferredAudioTrackIndex)
                 val mime = fmt.getString(MediaFormat.KEY_MIME).orEmpty()
                 if (mime.startsWith("audio/")) {
-                    audioTrackIndex = i
+                    audioTrackIndex = preferredAudioTrackIndex
                     inputFormat = fmt
-                    break
+                }
+            }
+            if (audioTrackIndex < 0) {
+                for (i in 0 until extractor.trackCount) {
+                    val fmt = extractor.getTrackFormat(i)
+                    val mime = fmt.getString(MediaFormat.KEY_MIME).orEmpty()
+                    if (mime.startsWith("audio/")) {
+                        audioTrackIndex = i
+                        inputFormat = fmt
+                        break
+                    }
                 }
             }
             if (audioTrackIndex < 0 || inputFormat == null) return false
@@ -1537,22 +1551,77 @@ object MediaMuxerHelper {
     fun extractAudioFromVideoFile(
         inputFile: File,
         workDir: File,
+        preferredAudioTrackIndex: Int? = null,
         onProgress: ((Float) -> Unit)? = null
     ): Pair<File, String> {
         val outM4a = File(workDir, "extracted_audio.m4a")
-        val ok = tryRemuxWithMediaMuxer(inputFile, outM4a, audioOnly = true, onProgress = onProgress).success
+        val ok = tryRemuxWithMediaMuxer(
+            inputFile = inputFile,
+            outputFile = outM4a,
+            audioOnly = true,
+            preferredAudioTrackIndex = preferredAudioTrackIndex,
+            onProgress = onProgress
+        ).success
         return if (ok && outM4a.exists() && outM4a.length() > 0L) {
             onProgress?.invoke(1f)
             outM4a to "m4a"
         } else {
             outM4a.delete()
-            if (transcodeAudioFileToAacM4a(inputFile, outM4a) && outM4a.exists() && outM4a.length() > 0L) {
+            if (transcodeAudioFileToAacM4a(inputFile, outM4a, preferredAudioTrackIndex) && outM4a.exists() && outM4a.length() > 0L) {
                 onProgress?.invoke(1f)
                 outM4a to "m4a"
             } else {
                 outM4a.delete()
                 inputFile to "mp4"
             }
+        }
+    }
+
+    /**
+     * Remuxes a multi-audio-track MP4/video keeping only the requested embedded audio track index.
+     */
+    fun selectAudioTrackInVideoFile(
+        inputFile: File,
+        workDir: File,
+        preferredAudioTrackIndex: Int,
+        onProgress: ((Float) -> Unit)? = null
+    ): Pair<File, String> {
+        if (preferredAudioTrackIndex < 0) return inputFile to "mp4"
+        var audioTrackCount = 0
+        var hasRequestedAudio = false
+        val probe = MediaExtractor()
+        try {
+            probe.setDataSource(inputFile.absolutePath)
+            for (i in 0 until probe.trackCount) {
+                val mime = probe.getTrackFormat(i).getString(MediaFormat.KEY_MIME).orEmpty()
+                if (mime.startsWith("audio/")) {
+                    audioTrackCount++
+                    if (i == preferredAudioTrackIndex) hasRequestedAudio = true
+                }
+            }
+        } catch (_: Throwable) {
+            return inputFile to "mp4"
+        } finally {
+            runCatching { probe.release() }
+        }
+        if (audioTrackCount <= 1 || !hasRequestedAudio) {
+            onProgress?.invoke(1f)
+            return inputFile to "mp4"
+        }
+        val outMp4 = File(workDir, "selected_audio_output.mp4")
+        val res = tryRemuxWithMediaMuxer(
+            inputFile = inputFile,
+            outputFile = outMp4,
+            audioOnly = false,
+            preferredAudioTrackIndex = preferredAudioTrackIndex,
+            onProgress = onProgress
+        )
+        return if (res.success && res.videoSamples > 0 && outMp4.exists() && outMp4.length() > 0L) {
+            onProgress?.invoke(1f)
+            outMp4 to "mp4"
+        } else {
+            outMp4.delete()
+            inputFile to "mp4"
         }
     }
 
@@ -1598,6 +1667,7 @@ object MediaMuxerHelper {
         audioOnly: Boolean,
         audioInputFile: File? = null,
         outputFormat: Int = MediaMuxer.OutputFormat.MUXER_OUTPUT_MPEG_4,
+        preferredAudioTrackIndex: Int? = null,
         onProgress: ((Float) -> Unit)? = null
     ): RemuxResult {
         val videoExtractor = MediaExtractor()
@@ -1659,14 +1729,18 @@ object MediaMuxerHelper {
             }
 
             val useSeparateAudio = audioTrackMap.isNotEmpty()
+            val hasPreferredEmbeddedAudio = preferredAudioTrackIndex != null &&
+                preferredAudioTrackIndex in 0 until trackCount &&
+                videoExtractor.getTrackFormat(preferredAudioTrackIndex).getString(MediaFormat.KEY_MIME).orEmpty().startsWith("audio/")
             val primaryMimePerTrack = mutableMapOf<Int, String>()
             for (i in 0 until trackCount) {
                 val format = videoExtractor.getTrackFormat(i)
                 val mime = format.getString(MediaFormat.KEY_MIME) ?: continue
                 val include = when {
-                    audioOnly -> mime.startsWith("audio/")
+                    audioOnly -> mime.startsWith("audio/") && (!hasPreferredEmbeddedAudio || i == preferredAudioTrackIndex)
                     useSeparateAudio -> mime.startsWith("video/")
-                    else -> mime.startsWith("video/") || mime.startsWith("audio/")
+                    else -> mime.startsWith("video/") ||
+                        (mime.startsWith("audio/") && (!hasPreferredEmbeddedAudio || i == preferredAudioTrackIndex))
                 }
                 if (include) {
                     val setup = if (mime.startsWith("audio/") && outputFormat == MediaMuxer.OutputFormat.MUXER_OUTPUT_MPEG_4) {

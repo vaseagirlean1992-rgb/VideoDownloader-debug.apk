@@ -55,7 +55,8 @@ sealed class StreamInspectionResult {
         val label: String,
         val formatTag: String = "",
         val isAudioOnly: Boolean = false,
-        val isDrmProtected: Boolean = false
+        val isDrmProtected: Boolean = false,
+        val audioTracks: List<StreamQualityOption> = emptyList()
     ) : StreamInspectionResult()
 
     data object NotMedia : StreamInspectionResult()
@@ -101,7 +102,8 @@ sealed class ParsedPlaylist {
         val url: String,
         val formatTag: String,
         val isAudio: Boolean,
-        val pairedAudioUrl: String? = null
+        val pairedAudioUrl: String? = null,
+        val preferredAudioTrackIndex: Int? = null
     ) : ParsedPlaylist()
     data class HtmlPage(val url: String) : ParsedPlaylist()
     data class HlsMedia(
@@ -373,14 +375,40 @@ class MediaStreamParser(private val client: OkHttpClient) {
             }
         }
 
+        private val NON_LANGUAGE_TOKENS = setOf(
+            "mp4", "m4a", "m4v", "m4s", "mp3", "mpd", "m3u8", "aac", "ogg", "opus",
+            "webm", "flac", "wav", "vod", "voddash", "vodhls", "dash", "hls", "abr",
+            "mdrm", "shq", "hq", "fhd", "uhd", "hd", "sd", "lo", "und", "unk",
+            "video", "audio", "stream", "auto", "original", "default"
+        )
+
+        fun isStreamProfileNotLanguage(raw: String?): Boolean {
+            val s = raw.orEmpty().trim()
+            if (s.isBlank()) return true
+            val lower = s.lowercase()
+            if (lower in NON_LANGUAGE_TOKENS) return true
+            if (Regex("""^(?:mp4|vod|voddash|vodhls|dash|hls|abr|mdrm|shq|hq|fhd|uhd)(?:[\s._-]|$)""", RegexOption.IGNORE_CASE).containsMatchIn(lower)) {
+                return true
+            }
+            if (Regex("""^(?:mp4|vod|dash|hls)[_-]?(?:hi|lo|hd|sd|shq|hq)\b""", RegexOption.IGNORE_CASE).containsMatchIn(lower)) {
+                return true
+            }
+            if (Regex("""^\d{3,4}p(?:[\s._-]|$)""", RegexOption.IGNORE_CASE).containsMatchIn(lower)) return true
+            if (Regex("""^\d{2,4}\s*k(?:bps)?$""", RegexOption.IGNORE_CASE).containsMatchIn(lower)) return true
+            return false
+        }
+
         fun normalizeLanguageCode(rawLang: String?, rawName: String? = null): String {
-            val base = rawLang.orEmpty().trim().lowercase()
+            val safeLang = rawLang?.trim()?.takeUnless { isStreamProfileNotLanguage(it) }.orEmpty()
+            val safeName = rawName?.trim()?.takeUnless { isStreamProfileNotLanguage(it) }.orEmpty()
+            val base = safeLang.lowercase()
                 .substringBefore('-')
                 .substringBefore('_')
-            if (base.isNotBlank() && base != "und" && base != "unk") {
-                return ISO_LANGUAGE_MAP[base]?.first?.lowercase() ?: base.take(3)
+            if (base.isNotBlank() && base !in NON_LANGUAGE_TOKENS) {
+                ISO_LANGUAGE_MAP[base]?.first?.lowercase()?.let { return it }
+                if (base.length in 2..3 && base.all { it.isLetter() }) return base
             }
-            return inferLanguageFromFreeText(rawName)?.first ?: ""
+            return inferLanguageFromFreeText(safeName)?.first ?: ""
         }
 
         fun formatAudioLanguageTag(
@@ -388,12 +416,18 @@ class MediaStreamParser(private val client: OkHttpClient) {
             rawName: String? = null,
             role: String? = null
         ): String {
-            val langBase = rawLang.orEmpty().trim().lowercase()
+            val safeLang = rawLang?.trim()?.takeUnless { isStreamProfileNotLanguage(it) }.orEmpty()
+            val safeName = rawName?.trim()?.takeUnless { isStreamProfileNotLanguage(it) }.orEmpty()
+            val langBase = safeLang.lowercase()
                 .substringBefore('-')
                 .substringBefore('_')
-            val cleanName = rawName.orEmpty().trim()
-                .replace(Regex("""\b\d{2,3}\s*k(?:bps)?\b""", RegexOption.IGNORE_CASE), "")
+                .takeUnless { it in NON_LANGUAGE_TOKENS }
+                .orEmpty()
+            val cleanName = safeName
+                .replace(Regex("""\b\d{2,4}\s*k(?:bps)?\b""", RegexOption.IGNORE_CASE), "")
                 .trim(' ', '-', '•', '(', ')', ',')
+                .takeUnless { isStreamProfileNotLanguage(it) }
+                .orEmpty()
             val roleSuffix = when (role.orEmpty().trim().lowercase()) {
                 "dub" -> "Dub"
                 "description" -> "AD"
@@ -405,8 +439,8 @@ class MediaStreamParser(private val client: OkHttpClient) {
             } else null
             val codeUpper = known?.first
                 ?: inferred?.first?.uppercase()
-                ?: if (langBase.isNotBlank() && langBase != "und" && langBase != "unk") {
-                    langBase.uppercase().take(3)
+                ?: if (langBase.length in 2..3 && langBase.all { it.isLetter() }) {
+                    langBase.uppercase()
                 } else {
                     ""
                 }
@@ -430,13 +464,15 @@ class MediaStreamParser(private val client: OkHttpClient) {
         }
 
         fun inferAudioLanguageFromUrl(url: String): Pair<String, String> {
-            val qMatch = Regex("""[?&](?:lang|language|audio_lang|alang|audio|tr|dub|voice)=([a-zA-Z0-9_-]{2,24})(?:[&]|$)""", RegexOption.IGNORE_CASE)
+            val qMatch = Regex("""[?&](?:lang|language|audio_lang|alang|sound_lang|tr|dub|voice)=([a-zA-Z0-9_-]{2,24})(?:[&]|$)""", RegexOption.IGNORE_CASE)
                 .find(url)?.groupValues?.getOrNull(1)
             if (!qMatch.isNullOrBlank()) {
                 val decoded = try { java.net.URLDecoder.decode(qMatch, "UTF-8") } catch (_: Exception) { qMatch }
-                val code = normalizeLanguageCode(decoded, decoded)
-                val label = formatAudioLanguageTag(code.ifBlank { decoded }, if (decoded.length > 3) decoded else null)
-                if (label.isNotBlank()) return code to label
+                if (!isStreamProfileNotLanguage(decoded)) {
+                    val code = normalizeLanguageCode(decoded, decoded)
+                    val label = formatAudioLanguageTag(code.ifBlank { decoded }, if (decoded.length > 3) decoded else null)
+                    if (label.isNotBlank()) return code to label
+                }
             }
             val pathOnly = try { URI(url).path.orEmpty() } catch (_: Exception) { url.substringBefore('?') }
             val pathMatch = Regex("""[/._-](rus|eng|ukr|rum|ron|rom|spa|fra|fre|deu|ger|ita|por|tur|pol|jpn|kor)(?:[/._-]|$)""", RegexOption.IGNORE_CASE)
@@ -446,8 +482,10 @@ class MediaStreamParser(private val client: OkHttpClient) {
                 val label = formatAudioLanguageTag(pathMatch)
                 if (label.isNotBlank()) return code to label
             }
-            val explicit2LetterMatch = Regex("""(?:[/._-](?:audio|lang|track|voice|tr)[/_-](ru|en|uk|ro|es|fr|de|it|tr|pl)|[/_-](ru|en|uk|ro)\.(?:m3u8|mp4|m4a|mp3|aac|webm))""", RegexOption.IGNORE_CASE)
-                .find(pathOnly)
+            val explicit2LetterMatch = Regex(
+                """(?:[/._-](?:audio|lang|track|voice|tr)[/_-](ru|en|uk|ro|es|fr|de|it|tr|pl)(?:[/._-]|$)|/(ru|en|uk|ro|es|fr|de|it|tr|pl)/|[/_-](ru|en|uk|ro)\.(?:m3u8|mp4|m4a|mp3|aac|webm))""",
+                RegexOption.IGNORE_CASE
+            ).find(pathOnly)
             val twoLetter = explicit2LetterMatch?.groupValues?.drop(1)?.firstOrNull { it.isNotBlank() }
             if (!twoLetter.isNullOrBlank()) {
                 val code = normalizeLanguageCode(twoLetter)
@@ -467,12 +505,26 @@ class MediaStreamParser(private val client: OkHttpClient) {
             return offset to len
         }
 
+        fun hasIdentifiableAudioLanguage(opt: StreamQualityOption): Boolean =
+            opt.audioLanguageLabel.isNotBlank() || opt.languageCode.isNotBlank()
+
+        fun hasMultipleAudioLanguages(options: List<StreamQualityOption>): Boolean {
+            if (options.size <= 1) return false
+            val identifiableKeys = options
+                .filter { hasIdentifiableAudioLanguage(it) }
+                .map { opt ->
+                    opt.audioLanguageLabel.lowercase().ifBlank { opt.languageCode.lowercase() }
+                }
+                .distinct()
+            return identifiableKeys.size > 1
+        }
+
         fun deduplicateAudioTracksByLanguage(options: List<StreamQualityOption>): List<StreamQualityOption> {
             if (options.size <= 1) return options
             return options
                 .groupBy { opt ->
                     opt.audioLanguageLabel.lowercase().ifBlank {
-                        opt.languageCode.ifBlank { opt.targetUrl }
+                        opt.languageCode.lowercase().ifBlank { "__default__" }
                     }
                 }
                 .values
@@ -511,12 +563,23 @@ class MediaStreamParser(private val client: OkHttpClient) {
 
         private const val FRAG_REP = "#vd_rep="
         private const val FRAG_AUD = "#vd_aud="
+        private const val FRAG_AUD_TRACK = "#vd_aud_track="
 
         fun stripInternalFragments(url: String): String {
             val idxRep = url.indexOf(FRAG_REP)
             val idxAud = url.indexOf(FRAG_AUD)
-            val cut = listOf(idxRep, idxAud).filter { it >= 0 }.minOrNull()
+            val idxAudTrack = url.indexOf(FRAG_AUD_TRACK)
+            val cut = listOf(idxRep, idxAud, idxAudTrack).filter { it >= 0 }.minOrNull()
             return if (cut != null) url.substring(0, cut) else url
+        }
+
+        fun extractPreferredAudioTrackIndex(url: String): Int? {
+            return Regex("""#vd_aud_track=(\d+)""").find(url)?.groupValues?.getOrNull(1)?.toIntOrNull()
+        }
+
+        fun appendAudioTrackFragment(url: String, trackIndex: Int): String {
+            val base = url.replace(Regex("""#vd_aud_track=\d+"""), "")
+            return "$base$FRAG_AUD_TRACK$trackIndex"
         }
 
         fun extractInternalFragments(url: String): Triple<String, String?, String?> {
@@ -880,13 +943,15 @@ class MediaStreamParser(private val client: OkHttpClient) {
             if (isVideoPlayback && bps == 0L && size > 0L && durationSec > 0.5) {
                 bps = ((size * 8.0) / durationSec).toLong()
             }
+            var probedAudioTracks: List<StreamQualityOption> = emptyList()
             if (!isVideoPlayback && (h == 0 || audioKbps == 0 || !audioOnly || durationSec == 0.0)) {
-                val probed = probeDirectMediaMetadata(streamUrl, referer, userAgent, audioOnly)
+                val probed = probeDirectMediaMetadata(cleanStreamUrl, referer, userAgent, audioOnly)
                 if (!audioOnly && h == 0) h = probed.height
                 if (probed.totalBitrateBps > 0L) bps = probed.totalBitrateBps
                 if (audioKbps == 0 && probed.audioKbps > 0) audioKbps = probed.audioKbps
                 if (!audioOnly && !probed.hasAudioTrack && itagInfo == null) audioKbps = 0
                 if (probed.durationSec > 0.0) durationSec = probed.durationSec
+                probedAudioTracks = probed.audioTracks
             }
             if (audioOnly && audioKbps == 0 && bps > 0L) {
                 audioKbps = normalizeAudioBitrateKbps((bps / 1000L).toInt())
@@ -910,7 +975,8 @@ class MediaStreamParser(private val client: OkHttpClient) {
                 durationSec = durationSec,
                 label = label,
                 formatTag = format,
-                isAudioOnly = audioOnly
+                isAudioOnly = audioOnly,
+                audioTracks = probedAudioTracks
             )
         }
 
@@ -1160,7 +1226,8 @@ class MediaStreamParser(private val client: OkHttpClient) {
         val totalBitrateBps: Long,
         val audioKbps: Int,
         val durationSec: Double,
-        val hasAudioTrack: Boolean
+        val hasAudioTrack: Boolean,
+        val audioTracks: List<StreamQualityOption> = emptyList()
     )
 
     private fun probeDirectMediaMetadata(
@@ -1169,10 +1236,11 @@ class MediaStreamParser(private val client: OkHttpClient) {
         userAgent: String?,
         audioOnly: Boolean
     ): DirectMediaMeta {
+        val cleanUrl = stripInternalFragments(url)
         val headers = HashMap<String, String>()
         headers["User-Agent"] = userAgent ?: DEFAULT_USER_AGENT
         if (!referer.isNullOrBlank()) headers["Referer"] = referer
-        safeCookieFor(url)?.let { headers["Cookie"] = it }
+        safeCookieFor(cleanUrl)?.let { headers["Cookie"] = it }
 
         var height = 0
         var totalBitrate = 0L
@@ -1182,7 +1250,7 @@ class MediaStreamParser(private val client: OkHttpClient) {
 
         val retriever = MediaMetadataRetriever()
         try {
-            retriever.setDataSource(url, headers)
+            retriever.setDataSource(cleanUrl, headers)
             if (!audioOnly) {
                 height = retriever.extractMetadata(MediaMetadataRetriever.METADATA_KEY_VIDEO_HEIGHT)?.toIntOrNull() ?: 0
                 val hasAudioStr = retriever.extractMetadata(MediaMetadataRetriever.METADATA_KEY_HAS_AUDIO)
@@ -1206,35 +1274,66 @@ class MediaStreamParser(private val client: OkHttpClient) {
             }
         }
 
-        if (audioKbps == 0 || !hasAudioTrack) {
-            val extractor = MediaExtractor()
-            try {
-                extractor.setDataSource(url, headers)
-                for (i in 0 until extractor.trackCount) {
-                    val fmt = extractor.getTrackFormat(i)
-                    val mime = fmt.getString(MediaFormat.KEY_MIME).orEmpty()
-                    if (mime.startsWith("video/") && height == 0 && fmt.containsKey(MediaFormat.KEY_HEIGHT)) {
-                        height = fmt.getInteger(MediaFormat.KEY_HEIGHT)
-                    } else if (mime.startsWith("audio/")) {
-                        hasAudioTrack = true
-                        if (audioKbps == 0 && fmt.containsKey(MediaFormat.KEY_BIT_RATE)) {
-                            audioKbps = normalizeAudioBitrateKbps(fmt.getInteger(MediaFormat.KEY_BIT_RATE) / 1000)
-                        }
+        val discoveredAudioTracks = mutableListOf<StreamQualityOption>()
+        val extractor = MediaExtractor()
+        try {
+            extractor.setDataSource(cleanUrl, headers)
+            var audioSeq = 0
+            for (i in 0 until extractor.trackCount) {
+                val fmt = extractor.getTrackFormat(i)
+                val mime = fmt.getString(MediaFormat.KEY_MIME).orEmpty()
+                if (mime.startsWith("video/") && height == 0 && fmt.containsKey(MediaFormat.KEY_HEIGHT)) {
+                    height = fmt.getInteger(MediaFormat.KEY_HEIGHT)
+                } else if (mime.startsWith("audio/")) {
+                    hasAudioTrack = true
+                    audioSeq++
+                    val trackKbps = if (fmt.containsKey(MediaFormat.KEY_BIT_RATE)) {
+                        normalizeAudioBitrateKbps(fmt.getInteger(MediaFormat.KEY_BIT_RATE) / 1000)
+                    } else 0
+                    if (audioKbps == 0 && trackKbps > 0) {
+                        audioKbps = trackKbps
                     }
+                    val rawLang = if (fmt.containsKey(MediaFormat.KEY_LANGUAGE)) {
+                        fmt.getString(MediaFormat.KEY_LANGUAGE).orEmpty()
+                    } else ""
+                    val code = normalizeLanguageCode(rawLang, rawLang)
+                    val tag = formatAudioLanguageTag(rawLang, null)
+                        .ifBlank { if (code.isNotBlank()) code.uppercase() else "Track $audioSeq" }
+                    val label = if (trackKbps > 0) "$tag • $trackKbps kbps" else tag
+                    discoveredAudioTracks.add(
+                        StreamQualityOption(
+                            height = 0,
+                            titleLabel = label,
+                            bandwidthBps = trackKbps * 1000L,
+                            targetUrl = appendAudioTrackFragment(cleanUrl, i),
+                            formatTag = if (trackKbps > 0) "${trackKbps}k • mp3" else "mp3",
+                            audioBitrateKbps = trackKbps,
+                            durationSec = durationSec,
+                            audioLanguageLabel = tag,
+                            languageCode = code,
+                            isRecommended = audioSeq == 1,
+                            isMuxedVideoSource = true
+                        )
+                    )
                 }
+            }
+        } catch (_: Throwable) {
+        } finally {
+            try {
+                extractor.release()
             } catch (_: Throwable) {
-            } finally {
-                try {
-                    extractor.release()
-                } catch (_: Throwable) {
-                }
             }
         }
 
         if (!audioOnly && hasAudioTrack && audioKbps == 0) {
             audioKbps = 128
         }
-        return DirectMediaMeta(height, totalBitrate, audioKbps, durationSec, hasAudioTrack)
+        val finalTracks = if (discoveredAudioTracks.size >= 2) {
+            deduplicateAudioTracksByLanguage(discoveredAudioTracks)
+        } else {
+            emptyList()
+        }
+        return DirectMediaMeta(height, totalBitrate, audioKbps, durationSec, hasAudioTrack, finalTracks)
     }
 
     private fun probeHlsSegmentMetadata(
@@ -1368,6 +1467,12 @@ class MediaStreamParser(private val client: OkHttpClient) {
         val autoSelect: Boolean
     )
 
+    private fun extractHlsAttr(line: String, attrName: String): String {
+        val m = Regex("""(?:^|[,\s])$attrName=(?:"([^"]*)"|([^,\s]+))""", RegexOption.IGNORE_CASE).find(line)
+        return m?.groupValues?.getOrNull(1)?.ifEmpty { m.groupValues.getOrNull(2).orEmpty() }
+            ?: m?.groupValues?.getOrNull(2).orEmpty()
+    }
+
     private fun extractHlsAudioEntries(
         streamUrl: String,
         lines: List<String>
@@ -1375,13 +1480,13 @@ class MediaStreamParser(private val client: OkHttpClient) {
         val entries = mutableListOf<HlsAudioGroupEntry>()
         for (line in lines) {
             if (line.startsWith("#EXT-X-MEDIA:") && line.contains("TYPE=AUDIO", ignoreCase = true)) {
-                val uri = Regex("""URI="([^"]+)"""").find(line)?.groupValues?.getOrNull(1)
-                val hasOwnUri = !uri.isNullOrBlank()
+                val uri = extractHlsAttr(line, "URI").takeIf { it.isNotBlank() }
+                val hasOwnUri = uri != null
                 val resolved = uri?.let { resolveUrl(streamUrl, it) }.orEmpty()
-                val groupId = Regex("""GROUP-ID="([^"]+)"""").find(line)?.groupValues?.getOrNull(1).orEmpty()
-                val name = Regex("""NAME="([^"]+)"""").find(line)?.groupValues?.getOrNull(1).orEmpty()
-                val lang = Regex("""LANGUAGE="([^"]+)"""").find(line)?.groupValues?.getOrNull(1).orEmpty()
-                val characteristics = Regex("""CHARACTERISTICS="([^"]+)"""").find(line)?.groupValues?.getOrNull(1).orEmpty()
+                val groupId = extractHlsAttr(line, "GROUP-ID")
+                val name = extractHlsAttr(line, "NAME")
+                val lang = extractHlsAttr(line, "LANGUAGE")
+                val characteristics = extractHlsAttr(line, "CHARACTERISTICS")
                 val bw = Regex("""BANDWIDTH=(\d+)""").find(line)?.groupValues?.getOrNull(1)?.toLongOrNull() ?: 0L
                 val isDefault = Regex("""DEFAULT=YES""", RegexOption.IGNORE_CASE).containsMatchIn(line)
                 val autoSelect = Regex("""AUTOSELECT=YES""", RegexOption.IGNORE_CASE).containsMatchIn(line)
@@ -1394,9 +1499,12 @@ class MediaStreamParser(private val client: OkHttpClient) {
                     else -> 0
                 }
                 val (inferredCode, inferredLabel) = if (resolved.isNotBlank()) inferAudioLanguageFromUrl(resolved) else ("" to "")
-                val normCode = normalizeLanguageCode(lang, name).ifBlank { inferredCode }
+                val groupInferred = if (lang.isBlank() && name.isBlank()) inferLanguageFromFreeText(groupId) else null
+                val normCode = normalizeLanguageCode(lang, name).ifBlank { inferredCode }.ifBlank { groupInferred?.first.orEmpty() }
                 val roleHint = if (characteristics.contains("describes-video", ignoreCase = true)) "description" else null
-                val langLabel = formatAudioLanguageTag(lang.ifBlank { normCode }, name, roleHint).ifBlank { inferredLabel }
+                val langLabel = formatAudioLanguageTag(lang.ifBlank { normCode }, name, roleHint)
+                    .ifBlank { inferredLabel }
+                    .ifBlank { groupInferred?.second.orEmpty() }
                 entries.add(
                     HlsAudioGroupEntry(
                         groupId = groupId,
@@ -1748,6 +1856,9 @@ class MediaStreamParser(private val client: OkHttpClient) {
     ): List<StreamQualityOption> {
         val cleanUrl = stripInternalFragments(streamUrl)
         val format = detectFormatFromUrl(cleanUrl)
+        if (format in setOf("mp4", "webm", "m4a")) {
+            return probeDirectMediaMetadata(cleanUrl, referer, userAgent, audioOnly = false).audioTracks
+        }
         if (format != "m3u8" && format != "mpd") return emptyList()
         val raw = probeAvailableQualities(cleanUrl, referer, userAgent, preferAudio = true)
             .filter { it.audioBitrateKbps > 0 || it.audioLanguageLabel.isNotBlank() || it.languageCode.isNotBlank() }
@@ -1768,21 +1879,58 @@ class MediaStreamParser(private val client: OkHttpClient) {
         return c.contains("mp4a") || c.contains("aac") || c.contains("mp3")
     }
 
-    private fun probeDashQualities(mpdUrl: String, xmlContent: String, preferAudio: Boolean): List<StreamQualityOption> {
+    private fun getXmlAttr(parser: XmlPullParser, vararg names: String): String? {
+        for (target in names) {
+            val direct = parser.getAttributeValue(null, target)
+            if (!direct.isNullOrBlank()) return direct
+        }
+        for (i in 0 until parser.attributeCount) {
+            val attrName = parser.getAttributeName(i).orEmpty()
+            val local = attrName.substringAfter(':')
+            if (names.any { it.equals(attrName, ignoreCase = true) || it.equals(local, ignoreCase = true) }) {
+                val value = parser.getAttributeValue(i)
+                if (!value.isNullOrBlank()) return value
+            }
+        }
+        return null
+    }
+
+    fun probeDashQualities(mpdUrl: String, xmlContent: String, preferAudio: Boolean): List<StreamQualityOption> {
         val parser = Xml.newPullParser()
         parser.setInput(StringReader(xmlContent))
         var periodDurationSec = 0.0
+        var mpdBaseUrl = mpdUrl
+        var periodBaseUrl: String? = null
+        var inPeriod = false
         var inSet = false
         var inRep = false
+
+        var setId = ""
         var setMime = ""
         var setContentType = ""
         var setCodecs = ""
         var setLang = ""
         var setLabel = ""
         var setRole = ""
+        var setBaseUrl: String? = null
+        var setTemplateMedia = ""
         var setProtected = false
         var setHasAudioConfig = false
+
+        var repId = ""
+        var repBandwidth = 0L
+        var repHeight = 0
+        var repMime = ""
+        var repContentType = ""
+        var repCodecs = ""
+        var repLang = ""
+        var repLabel = ""
+        var repRole = ""
+        var repBaseUrl: String? = null
+        var repTemplateMedia = ""
         var repProtected = false
+        var repHasAudioConfig = false
+
         val results = mutableListOf<StreamQualityOption>()
         val muxerFriendlyAudioResults = mutableListOf<StreamQualityOption>()
 
@@ -1791,11 +1939,13 @@ class MediaStreamParser(private val client: OkHttpClient) {
             when (event) {
                 XmlPullParser.START_TAG -> when (parser.name) {
                     "MPD" -> {
-                        val durAttr = parser.getAttributeValue(null, "mediaPresentationDuration")
+                        val durAttr = getXmlAttr(parser, "mediaPresentationDuration")
                         periodDurationSec = parseIsoDurationSeconds(durAttr)
                     }
                     "Period" -> {
-                        val pDur = parseIsoDurationSeconds(parser.getAttributeValue(null, "duration"))
+                        inPeriod = true
+                        periodBaseUrl = null
+                        val pDur = parseIsoDurationSeconds(getXmlAttr(parser, "duration"))
                         if (pDur > 0.0 && periodDurationSec == 0.0) {
                             periodDurationSec = pDur
                         }
@@ -1803,72 +1953,122 @@ class MediaStreamParser(private val client: OkHttpClient) {
                     "AdaptationSet" -> {
                         inSet = true
                         inRep = false
-                        setMime = parser.getAttributeValue(null, "mimeType")?.lowercase().orEmpty()
-                        setContentType = parser.getAttributeValue(null, "contentType")?.lowercase().orEmpty()
-                        setCodecs = parser.getAttributeValue(null, "codecs")?.lowercase().orEmpty()
-                        setLang = parser.getAttributeValue(null, "lang").orEmpty()
-                        setLabel = parser.getAttributeValue(null, "label").orEmpty()
+                        setId = getXmlAttr(parser, "id").orEmpty()
+                        setMime = getXmlAttr(parser, "mimeType")?.lowercase().orEmpty()
+                        setContentType = getXmlAttr(parser, "contentType")?.lowercase().orEmpty()
+                        setCodecs = getXmlAttr(parser, "codecs")?.lowercase().orEmpty()
+                        setLang = getXmlAttr(parser, "xml:lang", "lang").orEmpty()
+                        setLabel = getXmlAttr(parser, "label").orEmpty()
                         setRole = ""
+                        setBaseUrl = null
+                        setTemplateMedia = ""
                         setProtected = false
                         setHasAudioConfig = false
                         repProtected = false
                     }
                     "Label" -> {
-                        if (inSet && !inRep) {
-                            val txt = runCatching { parser.nextText().trim() }.getOrNull().orEmpty()
-                            if (txt.isNotBlank()) setLabel = txt
+                        val txt = runCatching { parser.nextText().trim() }.getOrNull().orEmpty()
+                        if (txt.isNotBlank()) {
+                            if (inRep) repLabel = txt else if (inSet) setLabel = txt
                         }
                     }
                     "Role" -> {
-                        if (inSet && !inRep) {
-                            val roleVal = parser.getAttributeValue(null, "value").orEmpty()
-                            if (roleVal.isNotBlank()) setRole = roleVal
+                        val roleVal = getXmlAttr(parser, "value").orEmpty()
+                        if (roleVal.isNotBlank()) {
+                            if (inRep) repRole = roleVal else if (inSet) setRole = roleVal
                         }
                     }
                     "AudioChannelConfiguration" -> {
-                        if (inSet && !inRep) setHasAudioConfig = true
+                        if (inRep) repHasAudioConfig = true else if (inSet) setHasAudioConfig = true
                     }
                     "ContentProtection" -> {
-                        val scheme = parser.getAttributeValue(null, "schemeIdUri")?.lowercase().orEmpty()
+                        val scheme = getXmlAttr(parser, "schemeIdUri")?.lowercase().orEmpty()
                         if (scheme.contains("edef8ba9") || scheme.contains("widevine") || scheme.contains("playready") || scheme.contains("mp4protection")) {
                             if (inRep) repProtected = true else if (inSet) setProtected = true
+                        }
+                    }
+                    "SegmentTemplate" -> {
+                        val mediaAttr = getXmlAttr(parser, "media").orEmpty()
+                        if (mediaAttr.isNotBlank()) {
+                            if (inRep) repTemplateMedia = mediaAttr else if (inSet) setTemplateMedia = mediaAttr
+                        }
+                    }
+                    "BaseURL" -> {
+                        val text = runCatching { parser.nextText().trim() }.getOrNull().orEmpty()
+                        if (text.isNotEmpty()) {
+                            when {
+                                inRep -> if (repBaseUrl == null) repBaseUrl = resolveUrl(setBaseUrl ?: periodBaseUrl ?: mpdBaseUrl, text)
+                                inSet -> if (setBaseUrl == null) setBaseUrl = resolveUrl(periodBaseUrl ?: mpdBaseUrl, text)
+                                inPeriod -> if (periodBaseUrl == null) periodBaseUrl = resolveUrl(mpdBaseUrl, text)
+                                else -> mpdBaseUrl = resolveUrl(mpdUrl, text)
+                            }
                         }
                     }
                     "Representation" -> {
                         if (inSet) {
                             inRep = true
                             repProtected = setProtected
-                            val repId = parser.getAttributeValue(null, "id").orEmpty()
-                            val bw = parser.getAttributeValue(null, "bandwidth")?.toLongOrNull() ?: 0L
-                            val h = parser.getAttributeValue(null, "height")?.toIntOrNull() ?: 0
-                            val repMime = parser.getAttributeValue(null, "mimeType")?.takeIf { it.isNotBlank() }?.lowercase() ?: setMime
-                            val repContentType = parser.getAttributeValue(null, "contentType")?.takeIf { it.isNotBlank() }?.lowercase() ?: setContentType
-                            val repCodecs = parser.getAttributeValue(null, "codecs")?.takeIf { it.isNotBlank() }?.lowercase() ?: setCodecs
-                            val repLang = parser.getAttributeValue(null, "lang")?.takeIf { it.isNotBlank() } ?: setLang
-                            val isAudio = isDashAudioTrack(repMime, repContentType, repCodecs, h) || (setHasAudioConfig && h == 0 && !repMime.startsWith("video"))
+                            repHasAudioConfig = setHasAudioConfig
+                            repId = getXmlAttr(parser, "id").orEmpty()
+                            repBandwidth = getXmlAttr(parser, "bandwidth")?.toLongOrNull() ?: 0L
+                            repHeight = getXmlAttr(parser, "height")?.toIntOrNull() ?: 0
+                            repMime = getXmlAttr(parser, "mimeType")?.takeIf { it.isNotBlank() }?.lowercase() ?: setMime
+                            repContentType = getXmlAttr(parser, "contentType")?.takeIf { it.isNotBlank() }?.lowercase() ?: setContentType
+                            repCodecs = getXmlAttr(parser, "codecs")?.takeIf { it.isNotBlank() }?.lowercase() ?: setCodecs
+                            repLang = getXmlAttr(parser, "xml:lang", "lang")?.takeIf { it.isNotBlank() } ?: setLang
+                            repLabel = getXmlAttr(parser, "label")?.takeIf { it.isNotBlank() } ?: setLabel
+                            repRole = setRole
+                            repBaseUrl = null
+                            repTemplateMedia = setTemplateMedia
+                        }
+                    }
+                }
+                XmlPullParser.END_TAG -> when (parser.name) {
+                    "Representation" -> {
+                        if (inSet && inRep) {
+                            val isAudio = isDashAudioTrack(repMime, repContentType, repCodecs, repHeight) ||
+                                (repHasAudioConfig && repHeight == 0 && !repMime.startsWith("video"))
                             if (!repProtected && preferAudio == isAudio && repId.isNotEmpty()) {
-                                val audioKbps = if (isAudio && bw > 0) normalizeAudioBitrateKbps((bw / 1000).toInt()) else 0
-                                val langCode = if (isAudio) normalizeLanguageCode(repLang, setLabel) else ""
-                                val langLabel = if (isAudio) formatAudioLanguageTag(repLang, setLabel, setRole) else ""
+                                val audioKbps = if (isAudio && repBandwidth > 0) normalizeAudioBitrateKbps((repBandwidth / 1000).toInt()) else 0
+                                val effectiveBaseUrl = repBaseUrl ?: setBaseUrl
+                                val (urlLangCode, urlLangLabel) = if (isAudio) {
+                                    listOfNotNull(effectiveBaseUrl, repTemplateMedia.takeIf { it.isNotBlank() })
+                                        .map { inferAudioLanguageFromUrl(it) }
+                                        .firstOrNull { it.first.isNotBlank() || it.second.isNotBlank() }
+                                        ?: ("" to "")
+                                } else ("" to "")
+                                val idFallback = if (isAudio && repLang.isBlank() && repLabel.isBlank() && urlLangCode.isBlank()) {
+                                    inferLanguageFromFreeText(setId) ?: inferLanguageFromFreeText(repId)
+                                } else null
+                                val langCode = if (isAudio) {
+                                    normalizeLanguageCode(repLang, repLabel)
+                                        .ifBlank { urlLangCode }
+                                        .ifBlank { idFallback?.first.orEmpty() }
+                                } else ""
+                                val langLabel = if (isAudio) {
+                                    formatAudioLanguageTag(repLang.ifBlank { langCode }, repLabel, repRole)
+                                        .ifBlank { urlLangLabel }
+                                        .ifBlank { idFallback?.second.orEmpty() }
+                                } else ""
                                 val label = when {
                                     isAudio && langLabel.isNotBlank() && audioKbps > 0 -> "$langLabel • $audioKbps kbps"
                                     isAudio && langLabel.isNotBlank() -> langLabel
                                     isAudio -> if (audioKbps > 0) "$audioKbps kbps" else "Audio"
-                                    h > 0 -> "${h}p"
-                                    bw > 0 -> "${bw / 1000} kbps"
+                                    repHeight > 0 -> "${repHeight}p"
+                                    repBandwidth > 0 -> "${repBandwidth / 1000} kbps"
                                     else -> "Auto"
                                 }
-                                val estBytes = if (bw > 0L && periodDurationSec > 0.0) {
-                                    ((bw * periodDurationSec) / 8.0).toLong()
+                                val estBytes = if (repBandwidth > 0L && periodDurationSec > 0.0) {
+                                    ((repBandwidth * periodDurationSec) / 8.0).toLong()
                                 } else 0L
                                 val opt = StreamQualityOption(
-                                    height = h,
+                                    height = repHeight,
                                     titleLabel = label,
-                                    bandwidthBps = bw,
+                                    bandwidthBps = repBandwidth,
                                     targetUrl = "${mpdUrl.substringBefore("#vd_rep=")}#vd_rep=$repId",
                                     formatTag = when {
                                         isAudio && audioKbps > 0 -> "${audioKbps}k • mp3"
-                                        h > 0 -> "${h}p • mpd"
+                                        repHeight > 0 -> "${repHeight}p • mpd"
                                         else -> "mpd"
                                     },
                                     audioBitrateKbps = audioKbps,
@@ -1876,7 +2076,7 @@ class MediaStreamParser(private val client: OkHttpClient) {
                                     durationSec = periodDurationSec,
                                     audioLanguageLabel = langLabel,
                                     languageCode = langCode,
-                                    isRecommended = isAudio && setRole.equals("main", ignoreCase = true)
+                                    isRecommended = isAudio && repRole.equals("main", ignoreCase = true)
                                 )
                                 results.add(opt)
                                 if (isAudio && isMuxerFriendlyAudioCodec(repCodecs)) {
@@ -1884,11 +2084,15 @@ class MediaStreamParser(private val client: OkHttpClient) {
                                 }
                             }
                         }
+                        inRep = false
+                        repId = ""
                     }
-                }
-                XmlPullParser.END_TAG -> when (parser.name) {
-                    "Representation" -> inRep = false
                     "AdaptationSet" -> {
+                        inSet = false
+                        inRep = false
+                    }
+                    "Period" -> {
+                        inPeriod = false
                         inSet = false
                         inRep = false
                     }
@@ -1927,6 +2131,7 @@ class MediaStreamParser(private val client: OkHttpClient) {
         userAgent: String? = null,
         preferAudio: Boolean = false
     ): ParsedPlaylist {
+        val preferredAudioTrackIndex = extractPreferredAudioTrackIndex(streamUrl)
         val (cleanUrl, selectedDashRepId, pairedAudioUrl) = extractInternalFragments(streamUrl)
         if (preferAudio && !pairedAudioUrl.isNullOrBlank()) {
             return parseStreamPlaylist(pairedAudioUrl, referer, userAgent, preferAudio = true)
@@ -1952,7 +2157,8 @@ class MediaStreamParser(private val client: OkHttpClient) {
                 url = cleanUrl,
                 formatTag = format,
                 isAudio = isAudio,
-                pairedAudioUrl = if (!preferAudio && !isAudio) pairedAudioUrl else null
+                pairedAudioUrl = if (!preferAudio && !isAudio) pairedAudioUrl else null,
+                preferredAudioTrackIndex = preferredAudioTrackIndex
             )
         }
 

@@ -41,6 +41,7 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.example.data.local.MediaOutputType
 import com.example.download.MediaStoreSaver
+import com.example.download.MediaStreamParser
 import com.example.download.StreamQualityOption
 import com.example.ui.i18n.LocalAppStrings
 import com.example.ui.theme.DarkSurface
@@ -75,7 +76,8 @@ fun QualityPickerDialog(
 ) {
     if (!state.isVisible) return
     val strings = LocalAppStrings.current
-    val hasMultiAudioChoice = state.outputType == MediaOutputType.VIDEO && state.audioOptions.size > 1
+    val hasMultiAudioChoice = state.outputType == MediaOutputType.VIDEO &&
+        MediaStreamParser.hasMultipleAudioLanguages(state.audioOptions)
     val selectedAudio = state.audioOptions.getOrNull(state.selectedAudioIndex)
 
     AlertDialog(
@@ -153,10 +155,13 @@ fun QualityPickerDialog(
                         ) {
                             state.audioOptions.forEachIndexed { aIdx, audioOpt ->
                                 val isAudioSel = aIdx == state.selectedAudioIndex
+                                val langText = audioOpt.audioLanguageLabel.ifBlank {
+                                    audioOpt.languageCode.takeIf { it.isNotBlank() }?.uppercase().orEmpty()
+                                }
                                 val chipLabel = when {
-                                    audioOpt.audioLanguageLabel.isNotBlank() && audioOpt.audioBitrateKbps > 0 ->
-                                        "${audioOpt.audioLanguageLabel} (${audioOpt.audioBitrateKbps}k)"
-                                    audioOpt.audioLanguageLabel.isNotBlank() -> audioOpt.audioLanguageLabel
+                                    langText.isNotBlank() && audioOpt.audioBitrateKbps > 0 ->
+                                        "$langText (${audioOpt.audioBitrateKbps}k)"
+                                    langText.isNotBlank() -> langText
                                     audioOpt.titleLabel.isNotBlank() -> audioOpt.titleLabel
                                     else -> "Audio #${aIdx + 1}"
                                 }

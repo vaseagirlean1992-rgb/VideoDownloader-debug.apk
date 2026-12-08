@@ -753,7 +753,11 @@ class DownloadEngine(
                             it.start()
                             directMuxReporter = it
                         }
-                        MediaMuxerHelper.extractAudioFromVideoFile(tempFile, workDir) { f ->
+                        MediaMuxerHelper.extractAudioFromVideoFile(
+                            inputFile = tempFile,
+                            workDir = workDir,
+                            preferredAudioTrackIndex = parsed.preferredAudioTrackIndex
+                        ) { f ->
                             reporter.report(f * 0.78f)
                         }
                     }
@@ -777,6 +781,21 @@ class DownloadEngine(
                             }
                         } else {
                             tempFile to ext
+                        }
+                    }
+                    !wantAudio && !isAlreadyAudio && parsed.preferredAudioTrackIndex != null -> {
+                        task = task.copy(status = DownloadStatus.MUXING.name, progressPercent = 95)
+                        dao.updateTask(task)
+                        val reporter = MuxProgressReporter(taskId, task.title, isAudio = false).also {
+                            it.start()
+                            directMuxReporter = it
+                        }
+                        MediaMuxerHelper.selectAudioTrackInVideoFile(
+                            inputFile = tempFile,
+                            workDir = workDir,
+                            preferredAudioTrackIndex = parsed.preferredAudioTrackIndex
+                        ) { f ->
+                            reporter.report(f * 0.78f)
                         }
                     }
                     else -> tempFile to ext
