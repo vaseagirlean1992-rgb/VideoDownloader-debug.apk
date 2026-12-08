@@ -2064,7 +2064,10 @@ class MediaStreamParser(private val client: OkHttpClient) {
                     }
                     "ContentProtection" -> {
                         val scheme = getXmlAttr(parser, "schemeIdUri")?.lowercase().orEmpty()
-                        if (scheme.contains("edef8ba9") || scheme.contains("widevine") || scheme.contains("playready") || scheme.contains("mp4protection")) {
+                        val cpValue = getXmlAttr(parser, "value")?.lowercase().orEmpty()
+                        if (cpValue != "none" && cpValue != "clear" &&
+                            (scheme.contains("edef8ba9") || scheme.contains("widevine") || scheme.contains("playready") || scheme.contains("mp4protection"))
+                        ) {
                             hasDrmProtection = true
                             if (inRep) repProtected = true else if (inSet) setProtected = true
                         }
@@ -2114,9 +2117,12 @@ class MediaStreamParser(private val client: OkHttpClient) {
                                     !repMime.startsWith("image/") && !repMime.startsWith("text/"))
                             val isVideo = !isAudio && isDashVideoTrack(repMime, repContentType, repCodecs, repHeight, repWidth)
                             val wantsTrack = (preferAudio && isAudio) || (!preferAudio && isVideo)
-                            if (!repProtected && wantsTrack && repId.isNotEmpty()) {
+                            val effectiveBaseUrl = repBaseUrl ?: setBaseUrl
+                            val effectiveRepId = repId.ifBlank {
+                                if (effectiveBaseUrl != null || repTemplateMedia.isNotBlank()) "rep_${results.size}" else ""
+                            }
+                            if (!repProtected && wantsTrack && effectiveRepId.isNotEmpty()) {
                                 val audioKbps = if (isAudio && repBandwidth > 0) normalizeAudioBitrateKbps((repBandwidth / 1000).toInt()) else 0
-                                val effectiveBaseUrl = repBaseUrl ?: setBaseUrl
                                 val (urlLangCode, urlLangLabel) = if (isAudio) {
                                     listOfNotNull(effectiveBaseUrl, repTemplateMedia.takeIf { it.isNotBlank() })
                                         .map { inferAudioLanguageFromUrl(it) }
@@ -2155,7 +2161,7 @@ class MediaStreamParser(private val client: OkHttpClient) {
                                     height = if (repHeight > 0) repHeight else estHeight,
                                     titleLabel = label,
                                     bandwidthBps = repBandwidth,
-                                    targetUrl = "${mpdUrl.substringBefore("#vd_rep=")}#vd_rep=$repId",
+                                    targetUrl = "${mpdUrl.substringBefore("#vd_rep=")}#vd_rep=$effectiveRepId",
                                     formatTag = when {
                                         isAudio && audioKbps > 0 -> "${audioKbps}k • mp3"
                                         repHeight > 0 -> "${repHeight}p • mpd"
@@ -2603,11 +2609,13 @@ class MediaStreamParser(private val client: OkHttpClient) {
                         }
                         "ContentProtection" -> {
                             val scheme = parser.getAttributeValue(null, "schemeIdUri")?.lowercase().orEmpty()
-                            if (scheme.contains("edef8ba9-79d6-4ace-a3c8-27dcd51d21ed") ||
-                                scheme.contains("9a04f079-9840-4286-ab92-e65be0885f95") ||
-                                scheme.contains("mp4protection") ||
-                                scheme.contains("widevine") ||
-                                scheme.contains("playready")
+                            val cpValue = parser.getAttributeValue(null, "value")?.lowercase().orEmpty()
+                            if (cpValue != "none" && cpValue != "clear" &&
+                                (scheme.contains("edef8ba9-79d6-4ace-a3c8-27dcd51d21ed") ||
+                                    scheme.contains("9a04f079-9840-4286-ab92-e65be0885f95") ||
+                                    scheme.contains("mp4protection") ||
+                                    scheme.contains("widevine") ||
+                                    scheme.contains("playready"))
                             ) {
                                 hasDrmProtection = true
                                 if (inRepresentation) {
