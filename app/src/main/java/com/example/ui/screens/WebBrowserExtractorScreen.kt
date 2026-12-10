@@ -473,7 +473,7 @@ fun WebBrowserExtractorScreen(
                 } catch(e) {}
             }
             function collectAudioTrackArrays(node, out, depth) {
-                if (!node || depth > 8 || typeof node !== 'object') return;
+                if (!node || depth > 16 || typeof node !== 'object') return;
                 if (Array.isArray(node)) {
                     for (var i = 0; i < node.length; i++) collectAudioTrackArrays(node[i], out, depth + 1);
                     return;
@@ -486,17 +486,24 @@ fun WebBrowserExtractorScreen(
                     if (Array.isArray(val) && val.length > 1 &&
                         (kl === 'audio_tracks' || kl === 'audiotracks' || kl === 'audios' || kl === 'audio' ||
                          kl === 'audio_list' || kl === 'audio_streams' || kl === 'audio_variants' ||
-                         kl === 'soundtracks' || kl === 'voices' || kl === 'translators' || kl === 'translations' || kl === 'dubs')) {
+                         kl === 'audio_langs' || kl === 'audiolangs' || kl === 'languages' || kl === 'langs' ||
+                         kl === 'available_audios' || kl === 'available_audio_tracks' || kl === 'audio_options' ||
+                         kl === 'soundtracks' || kl === 'voices' || kl === 'translators' || kl === 'translations' || kl === 'dubs' || kl === 'dubbing')) {
                         out.push(val);
                     } else if (val && typeof val === 'object') {
                         collectAudioTrackArrays(val, out, depth + 1);
                     }
                 }
             }
-            function maybeProbeSiblingAudioTracks(parsed, apiUrl, reqMethod, rawFetchFn) {
+            function maybeProbeSiblingAudioTracks(parsed, apiUrl, reqMeta, rawFetchFn) {
                 try {
                     if (!parsed || typeof parsed !== 'object' || typeof rawFetchFn !== 'function') return;
-                    if (!apiUrl || apiUrl.indexOf('http') !== 0 || (reqMethod || 'GET').toUpperCase() !== 'GET') return;
+                    if (!apiUrl || apiUrl.indexOf('http') !== 0) return;
+                    var method = ((reqMeta && reqMeta.method) || 'GET').toUpperCase();
+                    var lowerApi = apiUrl.toLowerCase();
+                    var isSafeStreamApiPost = method === 'POST' &&
+                        /(?:\/info|\/stream|\/player|\/video|\/vod|\/playlist|\/manifest|\/p\/info|\/get_file|\/play|\/media|\/cdn|\/tracks|\/audio|\/ajax\/)/i.test(lowerApi);
+                    if (method !== 'GET' && !isSafeStreamApiPost) return;
                     var arrays = [];
                     collectAudioTrackArrays(parsed, arrays, 0);
                     if (arrays.length === 0) return;
@@ -507,18 +514,26 @@ fun WebBrowserExtractorScreen(
                         for (var i = 0; i < arr.length; i++) {
                             var t = arr[i];
                             if (!t || typeof t !== 'object') continue;
-                            var tid = t.id || t.audio_id || t.audioId || t.track_id || t.trackId || t.voice_id || t.voiceId || t.translator_id || t.translatorId || t.dub_id || t.lang_id;
-                            if (tid === undefined || tid === null || String(tid).trim() === '') continue;
-                            var hasDirectUrl = (typeof t.src === 'string' && t.src.indexOf('http') === 0) ||
-                                (typeof t.url === 'string' && t.url.indexOf('http') === 0) ||
-                                (typeof t.hls === 'string' && t.hls.indexOf('http') === 0) ||
-                                (typeof t.mpd === 'string' && t.mpd.indexOf('http') === 0);
-                            if (hasDirectUrl) continue;
+                            var tKind = String(t.kind || t.type || '').toLowerCase();
+                            if (tKind === 'subtitles' || tKind === 'subtitle' || tKind === 'captions' || tKind === 'chapters') continue;
+                            var directCand = (typeof t.hls === 'string' && t.hls) ||
+                                (typeof t.mpd === 'string' && t.mpd) ||
+                                (typeof t.src === 'string' && t.src) ||
+                                (typeof t.stream_url === 'string' && t.stream_url) ||
+                                (typeof t.info_url === 'string' && t.info_url) ||
+                                (typeof t.url === 'string' && t.url) || '';
+                            var absCand = directCand ? toAbs(directCand) : '';
+                            if (absCand && looksLikeMediaUrl(absCand)) continue;
+                            var directApiUrl = (absCand && absCand.indexOf('http') === 0 && absCand !== apiUrl) ? absCand : '';
+                            var tid = t.id || t.audio_id || t.audioId || t.track_id || t.trackId ||
+                                t.audio_track_id || t.audioTrackId || t.stream_id || t.streamId ||
+                                t.voice_id || t.voiceId || t.translator_id || t.translatorId || t.dub_id || t.lang_id || t.langId;
+                            if ((tid === undefined || tid === null || String(tid).trim() === '') && !directApiUrl) continue;
                             var langHint = cleanLangStr(
                                 t.lang || t.lang_short || t.lang_iso || t.iso_639_1 || t.lang_orig ||
                                 t.display_name || t.audio_title || t.voice_name || t.title || t.name || t.label || ''
                             );
-                            tracks.push({ id: String(tid), lang: langHint });
+                            tracks.push({ id: tid !== undefined && tid !== null ? String(tid) : '', lang: langHint, directApiUrl: directApiUrl });
                         }
                     }
                     if (tracks.length === 0) return;
@@ -535,22 +550,68 @@ fun WebBrowserExtractorScreen(
                     for (var ti = 0; ti < tracks.length && fetchedCount < 5; ti++) {
                         (function(tr) {
                             try {
-                                var uObj = new URL(apiUrl, window.location.href);
-                                var candidateKeys = ['audio_id', 'audioId', 'audio', 'track_id', 'trackId', 'voice_id', 'voiceId', 'translator_id', 'translatorId', 'dub_id'];
-                                var paramKey = 'audio_id';
-                                for (var pk = 0; pk < candidateKeys.length; pk++) {
-                                    if (uObj.searchParams.has(candidateKeys[pk])) {
-                                        paramKey = candidateKeys[pk];
-                                        break;
+                                var fetchOpts = { method: method, credentials: 'include' };
+                                if (reqMeta && reqMeta.headers) fetchOpts.headers = reqMeta.headers;
+                                var targetHref = '';
+                                var dedupKey = '';
+                                if (tr.directApiUrl) {
+                                    targetHref = tr.directApiUrl;
+                                    dedupKey = targetHref;
+                                    fetchOpts.method = 'GET';
+                                } else {
+                                    var uObj = new URL(apiUrl, window.location.href);
+                                    var vidParam = uObj.searchParams.get('video_id') || uObj.searchParams.get('movie_id');
+                                    if (vidParam && vidParam === tr.id) return;
+                                    var candidateKeys = ['audio_id', 'audioId', 'audio_track_id', 'audioTrackId', 'audio_track', 'audioTrack', 'audio', 'audio_lang', 'audioLang', 'lang_id', 'langId', 'lang', 'track_id', 'trackId', 'stream_id', 'streamId', 'aid', 'voice_id', 'voiceId', 'translator_id', 'translatorId', 'dub_id'];
+                                    if (method === 'GET') {
+                                        var paramKey = 'audio_id';
+                                        for (var pk = 0; pk < candidateKeys.length; pk++) {
+                                            if (uObj.searchParams.has(candidateKeys[pk])) {
+                                                paramKey = candidateKeys[pk];
+                                                break;
+                                            }
+                                        }
+                                        if (uObj.searchParams.get(paramKey) === tr.id) return;
+                                        uObj.searchParams.set(paramKey, tr.id);
+                                        targetHref = uObj.href;
+                                        dedupKey = targetHref;
+                                    } else if (reqMeta && typeof reqMeta.body === 'string' && reqMeta.body.trim().charAt(0) === '{') {
+                                        var bodyObj = JSON.parse(reqMeta.body);
+                                        var bKey = 'audio_id';
+                                        for (var bk = 0; bk < candidateKeys.length; bk++) {
+                                            if (Object.prototype.hasOwnProperty.call(bodyObj, candidateKeys[bk])) {
+                                                bKey = candidateKeys[bk];
+                                                break;
+                                            }
+                                        }
+                                        if (String(bodyObj[bKey] || '') === tr.id) return;
+                                        bodyObj[bKey] = /^\d+${'$'}/.test(tr.id) ? Number(tr.id) : tr.id;
+                                        fetchOpts.body = JSON.stringify(bodyObj);
+                                        targetHref = uObj.href;
+                                        dedupKey = targetHref + '#' + tr.id;
+                                    } else if (reqMeta && typeof reqMeta.body === 'string' && reqMeta.body.indexOf('=') !== -1) {
+                                        var formParams = new URLSearchParams(reqMeta.body);
+                                        var fKey = '';
+                                        for (var fk = 0; fk < candidateKeys.length; fk++) {
+                                            if (formParams.has(candidateKeys[fk])) {
+                                                fKey = candidateKeys[fk];
+                                                break;
+                                            }
+                                        }
+                                        if (!fKey) return;
+                                        if (formParams.get(fKey) === tr.id) return;
+                                        formParams.set(fKey, tr.id);
+                                        fetchOpts.body = formParams.toString();
+                                        targetHref = uObj.href;
+                                        dedupKey = targetHref + '#form#' + tr.id;
+                                    } else {
+                                        return;
                                     }
                                 }
-                                if (uObj.searchParams.get(paramKey) === tr.id) return;
-                                uObj.searchParams.set(paramKey, tr.id);
-                                var nextUrl = uObj.href;
-                                if (window.__vdSiblingAudioProbed[nextUrl]) return;
-                                window.__vdSiblingAudioProbed[nextUrl] = 1;
+                                if (window.__vdSiblingAudioProbed[dedupKey]) return;
+                                window.__vdSiblingAudioProbed[dedupKey] = 1;
                                 fetchedCount++;
-                                rawFetchFn(nextUrl, { credentials: 'include' }).then(function(r) {
+                                rawFetchFn(targetHref, fetchOpts).then(function(r) {
                                     if (!r || !r.ok) return '';
                                     return r.text();
                                 }).then(function(bodyTxt) {
@@ -567,7 +628,7 @@ fun WebBrowserExtractorScreen(
                     }
                 } catch(e) {}
             }
-            function scanJsonText(txt, sourceUrl, reqMethod, rawFetchFn) {
+            function scanJsonText(txt, sourceUrl, reqMeta, rawFetchFn) {
                 try {
                     if (!txt || txt.length > 2500000) return;
                     var trimmed = txt.trim();
@@ -582,7 +643,7 @@ fun WebBrowserExtractorScreen(
                         try {
                             var parsed = JSON.parse(trimmed);
                             walkJsonForMedia(parsed, '', false, 0);
-                            maybeProbeSiblingAudioTracks(parsed, sourceUrl, reqMethod, rawFetchFn);
+                            maybeProbeSiblingAudioTracks(parsed, sourceUrl, reqMeta, rawFetchFn);
                             return;
                         } catch(e) {}
                     }
@@ -624,7 +685,7 @@ fun WebBrowserExtractorScreen(
                                      stxt.indexOf('translators') !== -1 || stxt.indexOf('translations') !== -1 || stxt.indexOf('Playerjs') !== -1 ||
                                      stxt.indexOf('playerjs') !== -1 || stxt.indexOf('vcdn') !== -1 ||
                                      stxt.indexOf('lang_short_name') !== -1 || stxt.indexOf('content_format') !== -1 || stxt.indexOf('soundtrack') !== -1)) {
-                                    scanJsonText(stxt);
+                                    scanJsonText(stxt, docHref, { method: 'GET' }, window.__vdRawFetch || null);
                                 }
                             } catch(e) {}
                         });
@@ -700,12 +761,32 @@ fun WebBrowserExtractorScreen(
                         return origLoad.apply(this, arguments);
                     };
                 } catch(e) {}
+                function extractHeadersObj(h) {
+                    if (!h) return null;
+                    var out = {};
+                    var count = 0;
+                    try {
+                        if (typeof h.forEach === 'function') {
+                            h.forEach(function(val, key) { out[key] = val; count++; });
+                        } else if (typeof h === 'object') {
+                            var ks = Object.keys(h);
+                            for (var hi = 0; hi < ks.length; hi++) { out[ks[hi]] = h[ks[hi]]; count++; }
+                        }
+                    } catch(e) {}
+                    return count > 0 ? out : null;
+                }
                 var rawFetchRef = window.fetch ? window.fetch.bind(window) : null;
                 if (window.fetch) {
                     var origFetch = window.fetch;
                     rawFetchRef = function(u, opts) { return origFetch.call(window, u, opts); };
+                    window.__vdRawFetch = rawFetchRef;
                     window.fetch = function() {
-                        var fReqMethod = ((arguments[1] && arguments[1].method) || (arguments[0] && arguments[0].method) || 'GET').toUpperCase();
+                        var arg0 = arguments[0];
+                        var arg1 = arguments[1] || {};
+                        var fReqMethod = (arg1.method || (arg0 && arg0.method) || 'GET').toUpperCase();
+                        var fReqBody = (typeof arg1.body === 'string') ? arg1.body : null;
+                        var fReqHeaders = extractHeadersObj(arg1.headers) || extractHeadersObj(arg0 && arg0.headers);
+                        var fMeta = { method: fReqMethod, body: fReqBody, headers: fReqHeaders };
                         var p = origFetch.apply(this || window, arguments);
                         try {
                             p.then(function(resp) {
@@ -716,7 +797,9 @@ fun WebBrowserExtractorScreen(
                                     var ct = (resp.headers && resp.headers.get ? (resp.headers.get('content-type') || '') : '').toLowerCase();
                                     if (ct.indexOf('audio/') === 0 || ct.indexOf('video/') === 0 || ct.indexOf('mpegurl') !== -1 || ct.indexOf('dash+xml') !== -1) {
                                         report(rUrl, ct.indexOf('audio/') === 0);
-                                    } else if ((ct.indexOf('json') !== -1 || ct.indexOf('text') !== -1) && resp.ok && resp.type !== 'opaque' && !resp.bodyUsed &&
+                                    } else if ((ct.indexOf('json') !== -1 || ct.indexOf('text') !== -1 ||
+                                            (ct === '' && (rl.indexOf('megogo') !== -1 || rl.indexOf('kinopoisk') !== -1 || rl.indexOf('ivi.') !== -1 || rl.indexOf('ok.ru') !== -1 || rl.indexOf('vk.') !== -1))) &&
+                                        resp.ok && resp.type !== 'opaque' && !resp.bodyUsed &&
                                         typeof resp.clone === 'function' &&
                                         rl.indexOf('/_next/') === -1 && rl.indexOf('yastatic') === -1 &&
                                         rl.indexOf('metrika') === -1 && rl.indexOf('mc.yandex') === -1 &&
@@ -725,7 +808,7 @@ fun WebBrowserExtractorScreen(
                                         var cl = parseInt((resp.headers && resp.headers.get && resp.headers.get('content-length')) || '0', 10);
                                         if (!(cl > 2500000)) {
                                             resp.clone().text().then(function(bodyTxt) {
-                                                scanJsonText(bodyTxt, rUrl, fReqMethod, rawFetchRef);
+                                                scanJsonText(bodyTxt, rUrl, fMeta, rawFetchRef);
                                             }).catch(function(){});
                                         }
                                     }
@@ -738,12 +821,21 @@ fun WebBrowserExtractorScreen(
                 try {
                     var origOpen = XMLHttpRequest.prototype.open;
                     var origSend = XMLHttpRequest.prototype.send;
+                    var origSetHdr = XMLHttpRequest.prototype.setRequestHeader;
                     XMLHttpRequest.prototype.open = function(method, url) {
                         this.__vdMethod = (method || 'GET').toUpperCase();
                         this.__vdUrl = url;
+                        this.__vdHeaders = {};
                         return origOpen.apply(this, arguments);
                     };
-                    XMLHttpRequest.prototype.send = function() {
+                    XMLHttpRequest.prototype.setRequestHeader = function(k, v) {
+                        try {
+                            if (this.__vdHeaders && k) this.__vdHeaders[k] = v;
+                        } catch(e) {}
+                        return origSetHdr.apply(this, arguments);
+                    };
+                    XMLHttpRequest.prototype.send = function(body) {
+                        this.__vdBody = (typeof body === 'string') ? body : null;
                         this.addEventListener('load', function() {
                             try {
                                 var ct = (this.getResponseHeader('content-type') || '').toLowerCase();
@@ -760,7 +852,7 @@ fun WebBrowserExtractorScreen(
                                         txt = this.responseText || '';
                                     }
                                     if (txt && txt.length <= 2500000) {
-                                        scanJsonText(txt, toAbs(rUrl), this.__vdMethod || 'GET', rawFetchRef);
+                                        scanJsonText(txt, toAbs(rUrl), { method: this.__vdMethod || 'GET', body: this.__vdBody || null, headers: this.__vdHeaders || null }, rawFetchRef);
                                     }
                                 }
                             } catch(e) {}
@@ -1360,7 +1452,7 @@ fun WebBrowserExtractorScreen(
                                 val resUrl = request?.url?.toString()
                                 val isMain = request?.isForMainFrame == true
                                 if (resUrl != null && WebAdBlocker.isAdOrTrackerRequest(resUrl, isMain, latestBlockedUrlPatterns, latestPageUrl)) {
-                                    return WebAdBlocker.emptyAdBlockResponse()
+                                    return WebAdBlocker.emptyAdBlockResponse(resUrl)
                                 }
                                 val isPost = request?.method?.equals("POST", ignoreCase = true) == true
                                 if (resUrl != null && !isPost) {

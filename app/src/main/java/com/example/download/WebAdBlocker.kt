@@ -19,6 +19,7 @@ object WebAdBlocker {
         "challenges.cloudflare.com",
         "strm.yandex",
         "strm-playlists.",
+        "vcdn.biz",
         "googlevideo.com"
     )
 
@@ -48,7 +49,13 @@ object WebAdBlocker {
         "direct.yandex.ru",
         "direct.yandex.com",
         "yabs.yandex.ru",
+        "an.yandex.net",
         "ads.kinopoisk.ru",
+        "ads.megogo.net",
+        "ad.megogo.net",
+        "ads-api.megogo.net",
+        "adv.megogo.net",
+        "vast.megogo.net",
         "yandexadexchange.net",
         "ads.vk.com",
         "ad.mail.ru",
@@ -57,6 +64,17 @@ object WebAdBlocker {
         "top-fwz1.mail.ru",
         "target.my.com",
         "adriver.ru",
+        "ad.adriver.ru",
+        "content.adriver.ru",
+        "videonow.ru",
+        "nativeroll.tv",
+        "viads.ru",
+        "moe.video",
+        "pladform.ru",
+        "digitaltarget.ru",
+        "dsp-rambler.ru",
+        "ad.rambler.ru",
+        "getintent.com",
         "adnxs.com",
         "criteo.com",
         "criteo.net",
@@ -100,6 +118,7 @@ object WebAdBlocker {
 
     private val AD_URL_SUBSTRINGS = listOf(
         "yastatic.net/pcode/adfox",
+        "yastatic.net/pcode/video",
         "yastatic.net/s3/home/direct",
         "avatars.mds.yandex.net/get-direct",
         "avatars.mds.yandex.net/get-adfox",
@@ -108,12 +127,23 @@ object WebAdBlocker {
         "avatars.mds.yandex.net/get-banner",
         "yandex.ru/ads/",
         "yandex.ru/an/",
+        "megogo.net/p/ads",
+        "megogo.net/ads/",
+        "megogo.net/v1/ads",
+        "megogo.net/v2/ads",
         "facebook.com/tr?",
         "facebook.com/tr/",
         "/adfox/",
         "/pagead/",
         "/vast.xml",
         "/vast?",
+        "/vast/",
+        "/vmap.xml",
+        "/vmap?",
+        "/vmap/",
+        "/ad_vast",
+        "/adtag",
+        "/ad_tag",
         "/vpaid",
         "/preroll",
         "/midroll",
@@ -199,14 +229,25 @@ object WebAdBlocker {
         }
     }
 
-    fun emptyAdBlockResponse(): WebResourceResponse {
+    fun emptyAdBlockResponse(url: String? = null): WebResourceResponse {
+        val lower = url.orEmpty().lowercase()
+        val (mime, body) = when {
+            lower.contains("vast") || lower.contains("vmap") || lower.contains(".xml") ->
+                "application/xml" to "<?xml version=\"1.0\" encoding=\"UTF-8\"?><VAST version=\"3.0\"/>"
+            lower.contains(".js") || lower.contains("callback=") ->
+                "application/javascript" to "/* blocked */"
+            lower.contains("/meta") || lower.contains("getcode") || lower.contains("json") ->
+                "application/json" to "{}"
+            else ->
+                "text/plain" to ""
+        }
         return WebResourceResponse(
-            "text/plain",
+            mime,
             "utf-8",
             200,
             "OK",
             mapOf("Access-Control-Allow-Origin" to "*"),
-            ByteArrayInputStream(ByteArray(0))
+            ByteArrayInputStream(body.toByteArray(Charsets.UTF_8))
         )
     }
 
@@ -398,9 +439,57 @@ object WebAdBlocker {
                 } catch(e) {}
             }
 
+            var preRollCueRe = /(?:эта реклама помогает|перейти на сайт рекламодателя|пропустить рекламу|ролик\s+\d+\s+из\s+\d+|skip\s+ad|skip\s+ads|ad\s+\d+\s+of\s+\d+)/i;
+
+            function autoSkipVideoPreRollAds() {
+                try {
+                    if (!document.body) return;
+                    var videos = document.querySelectorAll('video');
+                    if (!videos || videos.length === 0) return;
+                    var hasPreRollCue = false;
+                    var skipTarget = null;
+                    var uiNodes = document.body.querySelectorAll('button, a, div, span, p, [role="button"]');
+                    for (var i = 0; i < uiNodes.length; i++) {
+                        var el = uiNodes[i];
+                        if (!el || el.childElementCount > 2) continue;
+                        var txt = (el.textContent || '').replace(/\s+/g, ' ').trim();
+                        if (!txt || txt.length > 90) continue;
+                        if (preRollCueRe.test(txt)) {
+                            var st = window.getComputedStyle(el);
+                            if (st && st.display !== 'none' && st.visibility !== 'hidden') {
+                                hasPreRollCue = true;
+                            }
+                        }
+                        if (/^(?:пропустить(?:\s+рекламу)?|skip(?:\s+ads?)?)$/i.test(txt) && !el.disabled) {
+                            var est = window.getComputedStyle(el);
+                            if (est && est.display !== 'none' && est.visibility !== 'hidden') {
+                                skipTarget = el;
+                            }
+                        }
+                    }
+                    if (!hasPreRollCue && !skipTarget) return;
+                    if (skipTarget && skipTarget.getAttribute('data-vd-skipped') !== '1') {
+                        skipTarget.setAttribute('data-vd-skipped', '1');
+                        setTimeout(function() { try { skipTarget.removeAttribute('data-vd-skipped'); } catch(e) {} }, 600);
+                        skipTarget.click();
+                    }
+                    for (var v = 0; v < videos.length; v++) {
+                        var vid = videos[v];
+                        if (isFinite(vid.duration) && vid.duration > 0 && vid.duration <= 180) {
+                            vid.muted = true;
+                            if (vid.playbackRate < 12) vid.playbackRate = 16;
+                            if (vid.currentTime < vid.duration - 0.25) {
+                                vid.currentTime = Math.max(0, vid.duration - 0.08);
+                            }
+                        }
+                    }
+                } catch(e) {}
+            }
+
             function sweepAds() {
                 try {
                     if (!document.body) return;
+                    autoSkipVideoPreRollAds();
                     var candidates = document.body.querySelectorAll('span, div, p, a, button, label, strong');
                     for (var i = 0; i < candidates.length; i++) {
                         var el = candidates[i];
@@ -449,7 +538,7 @@ object WebAdBlocker {
                     });
                     obs.observe(document.documentElement || document.body, { childList: true, subtree: true });
                 } catch(e) {}
-                setInterval(sweepAds, 1800);
+                setInterval(sweepAds, 600);
             }
             sweepAds();
         })();

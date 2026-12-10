@@ -422,4 +422,79 @@ class MediaStreamParserBehaviorTest {
         assertEquals(1, secondAudio.size)
         assertEquals(callsAfterFirst, networkCalls.get())
     }
+
+    @Test
+    fun collapseVideoOptionsForDisplay_filtersBySelectedAudioLanguageAcrossSeparateMasters() {
+        val en1080 = com.example.download.StreamQualityOption(
+            height = 1080,
+            titleLabel = "1080p",
+            bandwidthBps = 4_400_000L,
+            targetUrl = "https://vs51.vcdn.biz/en/v1080.m3u8",
+            formatTag = "1080p • m3u8",
+            audioBitrateKbps = 64,
+            audioLanguageLabel = "EN • English",
+            languageCode = "en",
+            isMuxedVideoSource = false
+        )
+        val ru1080 = com.example.download.StreamQualityOption(
+            height = 1080,
+            titleLabel = "1080p",
+            bandwidthBps = 4_300_000L,
+            targetUrl = "https://vs51.vcdn.biz/ru/v1080.m3u8",
+            formatTag = "1080p • m3u8",
+            audioBitrateKbps = 64,
+            audioLanguageLabel = "RU • Русский",
+            languageCode = "ru",
+            isMuxedVideoSource = false
+        )
+        val lt1080 = com.example.download.StreamQualityOption(
+            height = 1080,
+            titleLabel = "1080p",
+            bandwidthBps = 4_200_000L,
+            targetUrl = "https://vs51.vcdn.biz/lt/v1080.m3u8",
+            formatTag = "1080p • m3u8",
+            audioBitrateKbps = 64,
+            audioLanguageLabel = "LT • lietuvių kalba",
+            languageCode = "lt",
+            isMuxedVideoSource = false
+        )
+        val ruAudio = com.example.download.StreamQualityOption(
+            height = 0,
+            titleLabel = "RU • Русский",
+            bandwidthBps = 64_000L,
+            targetUrl = "https://vs51.vcdn.biz/ru/a64.m3u8",
+            formatTag = "m3u8",
+            audioBitrateKbps = 64,
+            audioLanguageLabel = "RU • Русский",
+            languageCode = "ru",
+            isMuxedVideoSource = false
+        )
+        val roAudio = com.example.download.StreamQualityOption(
+            height = 0,
+            titleLabel = "RO • Română",
+            bandwidthBps = 64_000L,
+            targetUrl = "https://vs51.vcdn.biz/ro/a64.m3u8",
+            formatTag = "m3u8",
+            audioBitrateKbps = 64,
+            audioLanguageLabel = "RO • Română",
+            languageCode = "ro",
+            isMuxedVideoSource = false
+        )
+
+        val collapsedRu = com.example.ui.MainViewModel.collapseVideoOptionsForDisplay(
+            listOf(en1080, ru1080, lt1080),
+            ruAudio
+        )
+        assertEquals(1, collapsedRu.size)
+        assertEquals("ru", collapsedRu.first().languageCode)
+        assertEquals("https://vs51.vcdn.biz/ru/v1080.m3u8", collapsedRu.first().targetUrl)
+
+        // Single-master multi-audio fallback (no RO video variant exists) keeps highest shared video variant
+        val collapsedFallback = com.example.ui.MainViewModel.collapseVideoOptionsForDisplay(
+            listOf(en1080, ru1080),
+            roAudio
+        )
+        assertEquals(1, collapsedFallback.size)
+        assertEquals(1080, collapsedFallback.first().height)
+    }
 }

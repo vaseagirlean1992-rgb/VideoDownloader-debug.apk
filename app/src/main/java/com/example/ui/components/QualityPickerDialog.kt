@@ -209,12 +209,21 @@ fun QualityPickerDialog(
                             val primaryColor = if (isSelected) MintSection else MaterialTheme.colorScheme.onSurface
                             val secondaryColor = if (isSelected) MintSection else TextSecondary
 
+                            val displayLangLabel = selectedAudio
+                                ?.takeIf { hasMultiAudioChoice && it.audioLanguageLabel.isNotBlank() }
+                                ?.audioLanguageLabel
+                                ?: option.audioLanguageLabel
+                            val displayAudioKbps = selectedAudio
+                                ?.takeIf { hasMultiAudioChoice && it.audioBitrateKbps > 0 }
+                                ?.audioBitrateKbps
+                                ?: option.audioBitrateKbps
+
                             val baseDesc = when {
-                                option.audioLanguageLabel.isNotBlank() && option.audioBitrateKbps > 0 ->
-                                    "${option.audioLanguageLabel} • ${strings.describeAudioBitrate(option.audioBitrateKbps)}"
-                                option.audioLanguageLabel.isNotBlank() ->
-                                    option.audioLanguageLabel
-                                option.audioBitrateKbps > 0 -> strings.describeAudioBitrate(option.audioBitrateKbps)
+                                displayLangLabel.isNotBlank() && displayAudioKbps > 0 ->
+                                    "$displayLangLabel • ${strings.describeAudioBitrate(displayAudioKbps)}"
+                                displayLangLabel.isNotBlank() ->
+                                    displayLangLabel
+                                displayAudioKbps > 0 -> strings.describeAudioBitrate(displayAudioKbps)
                                 option.height > 0 -> strings.describeHeight(option.height)
                                 state.outputType == MediaOutputType.AUDIO -> strings.formatAudioMp3
                                 else -> strings.qualityOriginal
