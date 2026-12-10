@@ -411,6 +411,8 @@ class MediaStreamParser(private val client: OkHttpClient) {
             "hun" to ("HU" to "Magyar"),
             "nl" to ("NL" to "Nederlands"),
             "nld" to ("NL" to "Nederlands"),
+            "lt" to ("LT" to "Lietuvių"),
+            "lit" to ("LT" to "Lietuvių"),
             "el" to ("EL" to "Ελληνικά"),
             "ell" to ("EL" to "Ελληνικά")
         )
@@ -423,26 +425,38 @@ class MediaStreamParser(private val client: OkHttpClient) {
                 return code.lowercase() to "$code • $name"
             }
             return when {
-                lower.contains("рус") || lower.contains("russian") || Regex("""\b(ru|rus)\b""").containsMatchIn(lower) ->
+                lower.contains("рус") || lower.contains("russian") || lower.contains("rusă") || lower.contains("rusa") || Regex("""\b(ru|rus)\b""").containsMatchIn(lower) ->
                     "ru" to "RU • $clean"
                 lower.contains("англ") || lower.contains("engl") || lower.contains("english") || Regex("""\b(en|eng)\b""").containsMatchIn(lower) ->
                     "en" to "EN • $clean"
                 lower.contains("румын") || lower.contains("român") || lower.contains("roman") || lower.contains("mold") || Regex("""\b(ro|ron|rum)\b""").containsMatchIn(lower) ->
                     "ro" to "RO • $clean"
-                lower.contains("укра") || lower.contains("ukrain") || Regex("""\b(uk|ukr|ua)\b""").containsMatchIn(lower) ->
+                lower.contains("укра") || lower.contains("ukrain") || lower.contains("ucrain") || Regex("""\b(uk|ukr|ua)\b""").containsMatchIn(lower) ->
                     "uk" to "UK • $clean"
-                lower.contains("исп") || lower.contains("espan") || lower.contains("spanish") ->
+                lower.contains("литов") || lower.contains("lituan") || lower.contains("lietuvi") || lower.contains("lithuan") || Regex("""\b(lt|lit)\b""").containsMatchIn(lower) ->
+                    "lt" to "LT • $clean"
+                lower.contains("исп") || lower.contains("espan") || lower.contains("spanish") || lower.contains("spaniol") ->
                     "es" to "ES • $clean"
-                lower.contains("фран") || lower.contains("franç") || lower.contains("french") ->
+                lower.contains("фран") || lower.contains("franç") || lower.contains("french") || lower.contains("francez") ->
                     "fr" to "FR • $clean"
                 lower.contains("нем") || lower.contains("deutsch") || lower.contains("german") ->
                     "de" to "DE • $clean"
                 lower.contains("итал") || lower.contains("italian") ->
                     "it" to "IT • $clean"
-                lower.contains("турец") || lower.contains("турк") || lower.contains("türk") || lower.contains("turk") ->
+                lower.contains("португ") || lower.contains("portug") ->
+                    "pt" to "PT • $clean"
+                lower.contains("турец") || lower.contains("турк") || lower.contains("türk") || lower.contains("turk") || lower.contains("turc") ->
                     "tr" to "TR • $clean"
-                lower.contains("польск") || lower.contains("polsk") || lower.contains("polish") ->
+                lower.contains("польск") || lower.contains("polsk") || lower.contains("polish") || lower.contains("polonez") ->
                     "pl" to "PL • $clean"
+                lower.contains("япон") || lower.contains("japan") || lower.contains("japonez") ->
+                    "ja" to "JA • $clean"
+                lower.contains("коре") || lower.contains("korean") || lower.contains("coreean") ->
+                    "ko" to "KO • $clean"
+                lower.contains("кит") || lower.contains("chines") || lower.contains("chinez") ->
+                    "zh" to "ZH • $clean"
+                lower.contains("араб") || lower.contains("arab") ->
+                    "ar" to "AR • $clean"
                 lower.contains("дубл") || lower.contains("многоголос") || lower.contains("одноголос") ||
                     lower.contains("закадр") || lower.contains("озвуч") || lower.contains("профес") ||
                     lower.contains("lostfilm") || lower.contains("rhs") || lower.contains("red head sound") ||

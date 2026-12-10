@@ -25,5 +25,30 @@ class WebAdBlockerTest {
         assertFalse(WebAdBlocker.isAdOrTrackerRequest("https://avatars.mds.yandex.net/get-kinopoisk-image/12345/orig", isMainFrame = false))
         assertFalse(WebAdBlocker.isAdOrTrackerRequest("https://strm-playlists.kp.yandex.net/vod/master.m3u8", isMainFrame = false))
         assertFalse(WebAdBlocker.isAdOrTrackerRequest("https://yastatic.net/s3/kinopoisk-frontend/app.css", isMainFrame = false, customIgnorePatterns = listOf(".css", "doubleclick.net")))
+
+        assertFalse(
+            WebAdBlocker.isAdOrTrackerRequest(
+                url = "https://yandex.ru/an/count/abc123",
+                isMainFrame = false,
+                customIgnorePatterns = listOf("an.yandex.ru", "mc.yandex.ru"),
+                pageUrl = "https://hd.kinopoisk.ru/film/12345"
+            )
+        )
+        assertFalse(
+            WebAdBlocker.isAdOrTrackerRequest(
+                url = "https://yastatic.net/pcode/adfox/loader.js",
+                isMainFrame = false,
+                customIgnorePatterns = listOf("ads.adfox.ru"),
+                pageUrl = "https://hd.kinopoisk.ru/film/12345"
+            )
+        )
+        assertTrue(
+            WebAdBlocker.isAdOrTrackerRequest(
+                url = "https://an.yandex.ru/meta/12345",
+                isMainFrame = false,
+                pageUrl = "https://www.kinopoisk.ru/film/12345"
+            )
+        )
+        assertTrue(WebAdBlocker.emptyAdBlockResponse().statusCode == 200)
     }
 }

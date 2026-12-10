@@ -18,6 +18,7 @@ import com.example.download.MediaStreamParser
 import com.example.download.StreamInspectionResult
 import com.example.download.StreamQualityOption
 import com.example.ui.components.QualityPickerUiState
+import com.example.ui.i18n.StringsProvider
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.async
 import kotlinx.coroutines.awaitAll
@@ -476,11 +477,26 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             }
             val rawVideoOptions = videoSiblings.ifEmpty { listOf(stream) }
                 .map { detectedStreamToVideoOption(it, stream.url) }
-            val defaultAudioIdx = multiLangChoices.indexOfFirst { a ->
-                a.targetUrl == stream.pairedAudioUrl ||
-                    (stream.audioLanguage.isNotBlank() && a.audioLanguageLabel.equals(stream.audioLanguage, true)) ||
-                    (stream.languageCode.isNotBlank() && a.languageCode.equals(stream.languageCode, true))
-            }.takeIf { it >= 0 } ?: 0
+            val appLang = StringsProvider.effectiveLanguageCode(settings.value.languageCode).lowercase()
+            val preferredOrder = when {
+                appLang.startsWith("ru") -> listOf("ru", "ro", "uk", "en")
+                appLang.startsWith("ro") -> listOf("ro", "ru", "uk", "en")
+                else -> listOf(appLang.take(2), "en")
+            }
+            val defaultAudioIdx = if (multiLangChoices.isNotEmpty()) {
+                preferredOrder.firstNotNullOfOrNull { targetLang ->
+                    multiLangChoices.indexOfFirst { a ->
+                        a.languageCode.equals(targetLang, ignoreCase = true) ||
+                            a.audioLanguageLabel.startsWith("${targetLang.uppercase()} ", ignoreCase = true)
+                    }.takeIf { it >= 0 }
+                } ?: multiLangChoices.indexOfFirst { a ->
+                    a.targetUrl == stream.pairedAudioUrl ||
+                        (stream.audioLanguage.isNotBlank() && a.audioLanguageLabel.equals(stream.audioLanguage, true)) ||
+                        (stream.languageCode.isNotBlank() && a.languageCode.equals(stream.languageCode, true))
+                }.takeIf { it >= 0 } ?: 0
+            } else {
+                0
+            }
             val collapsedVideos = collapseVideoOptionsForDisplay(
                 rawVideoOptions,
                 multiLangChoices.getOrNull(defaultAudioIdx)
@@ -569,7 +585,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                             (it.formatTag.lowercase() in setOf("m3u8", "mpd") &&
                                 it.height == 0 &&
                                 variantMetadataMap[it.url]?.isMeasuredSize != true))
-                }.take(2)
+                }.take(5)
             } else {
                 emptyList()
             }
@@ -665,9 +681,26 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                     )
             }
 
+            val appLang = StringsProvider.effectiveLanguageCode(settings.value.languageCode).lowercase()
+            val preferredLangOrder = when {
+                appLang.startsWith("ru") -> listOf("ru", "ro", "uk", "en")
+                appLang.startsWith("ro") -> listOf("ro", "ru", "uk", "en")
+                else -> listOf(appLang.take(2), "en")
+            }
+            val preferredAudioIndex = if (audioChoices.isNotEmpty()) {
+                preferredLangOrder.firstNotNullOfOrNull { targetLang ->
+                    audioChoices.indexOfFirst { opt ->
+                        opt.languageCode.equals(targetLang, ignoreCase = true) ||
+                            opt.audioLanguageLabel.startsWith("${targetLang.uppercase()} ", ignoreCase = true)
+                    }.takeIf { it >= 0 }
+                } ?: 0
+            } else {
+                0
+            }
+            val defaultAudioChoice = audioChoices.getOrNull(preferredAudioIndex)
             val displayOptions = if (outputType == MediaOutputType.VIDEO) {
                 allPickerVideoVariants = mergedOptions
-                collapseVideoOptionsForDisplay(mergedOptions, audioChoices.firstOrNull())
+                collapseVideoOptionsForDisplay(mergedOptions, defaultAudioChoice)
             } else {
                 mergedOptions
             }
@@ -676,7 +709,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 options = displayOptions,
                 selectedIndex = 0,
                 audioOptions = audioChoices,
-                selectedAudioIndex = 0
+                selectedAudioIndex = preferredAudioIndex
             )
         }
     }
@@ -874,7 +907,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         var cleaned = rawTitle.trim()
         if (cleaned.isBlank()) return "Captured Media"
         val noiseSplitRegex = Regex(
-            """(?i)(?:\s*[—–\-|•·]\s*смотреть\b.*$|\s+смотреть\s+(?:фильм|сериал|видео|онлайн|бесплатно)\b.*$|\s+(?:смотреть\s+онлайн|watch\s+online|онлайн\s+бесплатно|в\s+хорошем\s+качестве).*$|\s*[-|—–•·]\s*(?:иви|ivi(?:\.ru)?|okko|wink|kinopoisk|кинопоиск|youtube|rutube|vk(?:\s*видео)?|vkontakte|hdrezka|rezka|lordfilm|filmix|start|premier|kion)\s*$)"""
+            """(?i)(?:\s*[—–\-|•·]\s*(?:смотреть|viziona[țt]i|watch)\b.*$|\s+(?:смотреть|viziona[țt]i)\s+(?:фильм|сериал|видео|онлайн|бесплатно|online)\b.*$|\s+(?:смотреть\s+онлайн|viziona[țt]i\s+online|watch\s+online|онлайн\s+бесплатно|в\s+хорошем\s+качестве).*$|\s*[-|—–•·]\s*(?:иви|ivi(?:\.ru)?|megogo(?:\.net)?|okko|wink|kinopoisk|кинопоиск|youtube|rutube|vk(?:\s*видео)?|vkontakte|hdrezka|rezka|lordfilm|filmix|start|premier|kion)\s*$)"""
         )
         cleaned = noiseSplitRegex.replace(cleaned, "").trim(' ', '-', '|', '—', '–', '•', '·', ',')
         return cleaned.ifBlank { rawTitle.trim() }
@@ -1227,6 +1260,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         val needsContentTypeDiscovery = !hasDirectMediaHint && (
             lower.contains("mycdn.me") ||
                 lower.contains("okcdn") ||
+                lower.contains("vcdn.biz") ||
                 lower.contains("yandex.net") ||
                 lower.contains("strm.yandex") ||
                 lower.contains("sndcdn.com") ||

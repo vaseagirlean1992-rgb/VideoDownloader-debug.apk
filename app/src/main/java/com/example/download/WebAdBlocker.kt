@@ -101,7 +101,6 @@ object WebAdBlocker {
     private val AD_URL_SUBSTRINGS = listOf(
         "yastatic.net/pcode/adfox",
         "yastatic.net/s3/home/direct",
-        "yastatic.net/partner-code-bundles",
         "avatars.mds.yandex.net/get-direct",
         "avatars.mds.yandex.net/get-adfox",
         "avatars.mds.yandex.net/get-bs-",
@@ -109,8 +108,6 @@ object WebAdBlocker {
         "avatars.mds.yandex.net/get-banner",
         "yandex.ru/ads/",
         "yandex.ru/an/",
-        "yandex.ru/clck/",
-        "yandex.ru/watch/",
         "facebook.com/tr?",
         "facebook.com/tr/",
         "/adfox/",
@@ -123,6 +120,12 @@ object WebAdBlocker {
         "/postroll"
     )
 
+    private val VIDEO_PLAYER_PAGE_HOSTS = listOf(
+        "hd.kinopoisk.ru",
+        "ott-widget.kinopoisk.ru",
+        "runtime.video.cloud.yandex.net"
+    )
+
     private val NON_AD_ASSET_EXTENSIONS = setOf(
         ".css", ".woff", ".woff2", ".ttf", ".svg", "favicon.ico"
     )
@@ -131,10 +134,22 @@ object WebAdBlocker {
         return host == domain || host.endsWith(".$domain")
     }
 
+    fun isVideoPlayerPage(pageUrl: String?): Boolean {
+        if (pageUrl.isNullOrBlank()) return false
+        val lower = pageUrl.lowercase()
+        val host = runCatching { Uri.parse(lower).host.orEmpty() }.getOrDefault("")
+        if (host.isBlank()) return false
+        return VIDEO_PLAYER_PAGE_HOSTS.any { hostMatchesDomain(host, it) } ||
+            lower.contains("/video_ext") ||
+            lower.contains("/videoembed") ||
+            lower.contains("/play/embed")
+    }
+
     fun isAdOrTrackerRequest(
         url: String,
         isMainFrame: Boolean,
-        customIgnorePatterns: List<String> = emptyList()
+        customIgnorePatterns: List<String> = emptyList(),
+        pageUrl: String? = null
     ): Boolean {
         if (isMainFrame) return false
         val lower = url.lowercase()
@@ -147,6 +162,25 @@ object WebAdBlocker {
             }
         ) {
             return false
+        }
+
+        // Dedicated OTT/streaming video players (e.g. hd.kinopoisk.ru) rely on Yandex player SDK,
+        // VAST/ad-pod initialization, and telemetry responses; blocking those stalls playback on a spinner.
+        if (isVideoPlayerPage(pageUrl)) {
+            if (hostMatchesDomain(host, "yandex.ru") ||
+                hostMatchesDomain(host, "yandex.com") ||
+                hostMatchesDomain(host, "yandex.net") ||
+                hostMatchesDomain(host, "yastatic.net") ||
+                hostMatchesDomain(host, "adfox.ru") ||
+                hostMatchesDomain(host, "kinopoisk.ru") ||
+                lower.contains("/vast") ||
+                lower.contains("/vpaid") ||
+                lower.contains("/preroll") ||
+                lower.contains("/midroll") ||
+                lower.contains("/postroll")
+            ) {
+                return false
+            }
         }
 
         if (host.isNotBlank() && AD_HOSTS.any { domain -> hostMatchesDomain(host, domain) }) {
@@ -169,8 +203,8 @@ object WebAdBlocker {
         return WebResourceResponse(
             "text/plain",
             "utf-8",
-            404,
-            "Blocked",
+            200,
+            "OK",
             mapOf("Access-Control-Allow-Origin" to "*"),
             ByteArrayInputStream(ByteArray(0))
         )
@@ -178,6 +212,13 @@ object WebAdBlocker {
 
     val AD_BLOCK_JS: String = """
         (function() {
+            try {
+                var pageHost = (window.location && window.location.hostname || '').toLowerCase();
+                if (pageHost === 'hd.kinopoisk.ru' || pageHost.endsWith('.hd.kinopoisk.ru') ||
+                    pageHost === 'ott-widget.kinopoisk.ru' || pageHost.endsWith('.ott-widget.kinopoisk.ru')) {
+                    return;
+                }
+            } catch(e) {}
             try {
                 if (!document.getElementById('__vdAdBlockStyle')) {
                     var style = document.createElement('style');
@@ -281,7 +322,7 @@ object WebAdBlocker {
 
             function cleanupEmptyFixedBackdropsAndUnlockScroll() {
                 try {
-                    if (!document.body) return;
+                    if (!document.body || !didBlockAd) return;
                     if (document.fullscreenElement || document.webkitFullscreenElement) return;
                     var vw = window.innerWidth || document.documentElement.clientWidth || 360;
                     var vh = window.innerHeight || document.documentElement.clientHeight || 640;
@@ -291,12 +332,14 @@ object WebAdBlocker {
                         var el = fixedEls[i];
                         if (!el || el.getAttribute('data-vd-ad-hidden') === '1') continue;
                         if (el.id === '__next' || el.id === 'root' || el.id === 'app') continue;
+                        var idCls = ((el.id || '') + ' ' + (typeof el.className === 'string' ? el.className : '')).toLowerCase();
+                        if (idCls.indexOf('player') !== -1 || idCls.indexOf('spinner') !== -1 || idCls.indexOf('loader') !== -1) continue;
                         var st = window.getComputedStyle(el);
                         if (!st || st.display === 'none' || st.visibility === 'hidden' || parseFloat(st.opacity) <= 0.02) continue;
                         if (st.position === 'fixed') {
                             var r = el.getBoundingClientRect();
                             var txtLen = (el.innerText || '').trim().length;
-                            var hasCoreUi = !!(el.querySelector && el.querySelector('video, audio, h1, input, form, nav, main'));
+                            var hasCoreUi = !!(el.querySelector && el.querySelector('video, audio, canvas, svg, h1, input, form, nav, main, [role="progressbar"]'));
                             if (r.width >= vw * 0.55 && r.height >= vh * 0.55 && (hasCoreUi || txtLen >= 16)) {
                                 hasActiveRealModal = true;
                                 continue;
@@ -384,6 +427,9 @@ object WebAdBlocker {
                                 hideNode(container);
                             }
                         }
+                    }
+                    if (!didBlockAd && document.body.querySelector('[id^="yandex_rtb_"], [id^="adfox_"], [class*="adfox"], ins.adsbygoogle, iframe[src*="an.yandex"], iframe[src*="adfox"], [class*="BannerAd"], [class*="PromoAd"]')) {
+                        didBlockAd = true;
                     }
                     cleanupEmptyFixedBackdropsAndUnlockScroll();
                 } catch(e) {}

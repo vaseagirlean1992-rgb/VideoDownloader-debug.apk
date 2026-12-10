@@ -88,6 +88,9 @@ class MediaStreamParserBehaviorTest {
         assertEquals("EN • English", MediaStreamParser.formatAudioLanguageTag("en"))
         assertEquals("RO • Română", MediaStreamParser.formatAudioLanguageTag("ro"))
         assertEquals("HI • हिन्दी", MediaStreamParser.formatAudioLanguageTag("hi"))
+        assertEquals("RU • Rusă", MediaStreamParser.formatAudioLanguageTag("", "Rusă"))
+        assertEquals("EN • Engleză", MediaStreamParser.formatAudioLanguageTag("", "Engleză"))
+        assertEquals("LT • Lituaniană", MediaStreamParser.formatAudioLanguageTag("", "Lituaniană"))
     }
 
     @Test
