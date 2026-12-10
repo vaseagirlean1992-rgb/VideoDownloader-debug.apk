@@ -166,7 +166,14 @@ object WebAdBlocker {
     }
 
     fun emptyAdBlockResponse(): WebResourceResponse {
-        return WebResourceResponse("text/plain", "utf-8", ByteArrayInputStream(ByteArray(0)))
+        return WebResourceResponse(
+            "text/plain",
+            "utf-8",
+            404,
+            "Blocked",
+            mapOf("Access-Control-Allow-Origin" to "*"),
+            ByteArrayInputStream(ByteArray(0))
+        )
     }
 
     val AD_BLOCK_JS: String = """
@@ -191,9 +198,6 @@ object WebAdBlocker {
                         'iframe[src*="googlesyndication"]',
                         'iframe[src*="adriver"]',
                         '[data-testid*="banner-ad"]',
-                        '[data-test-id*="ad-banner"]',
-                        '[class*="AdBanner"]',
-                        '[class*="ad-banner"]',
                         '[class*="BannerAd"]',
                         '[class*="PromoAd"]',
                         'a[href*="yabs.yandex"]',
@@ -204,16 +208,40 @@ object WebAdBlocker {
                 }
             } catch(e) {}
 
-            var exactAdLabelRe = /^(?:реклама|advertisement|sponsored|промо)(?:\s*[•·:]\s*.*)?${'$'}/i;
+            var exactAdLabelRe = /^(?:реклама|advertisement|sponsored)(?:\s*[•·:]\s*.*)?${'$'}/i;
             var linkAdHostsRe = /(?:^|\/|\.)(?:an\.yandex|yabs\.yandex|adfox\.|ads\.adfox|doubleclick\.net|googlesyndication\.com|adservice\.google|adriver\.ru)/i;
+            var adClassWordRe = /\b(?:ad|ads|advert|advertisement|adfox|adbanner|yandex_rtb)\b|BannerAd|PromoAd|AdBanner/i;
+            var didBlockAd = false;
 
             function hideNode(el) {
                 if (!el || el.nodeType !== 1) return;
+                if (el === document.body || el === document.documentElement) return;
                 if (el.getAttribute('data-vd-ad-hidden') === '1') return;
                 el.setAttribute('data-vd-ad-hidden', '1');
                 el.style.setProperty('display', 'none', 'important');
                 el.style.setProperty('visibility', 'hidden', 'important');
                 el.style.setProperty('pointer-events', 'none', 'important');
+                didBlockAd = true;
+            }
+
+            function tryClickCloseButton(container) {
+                try {
+                    if (!container || !container.querySelectorAll) return;
+                    var btns = container.querySelectorAll('button, [role="button"], a');
+                    for (var i = 0; i < btns.length; i++) {
+                        var b = btns[i];
+                        if (b.getAttribute('data-vd-closed') === '1') continue;
+                        var aria = (b.getAttribute('aria-label') || '').toLowerCase();
+                        var cls = (typeof b.className === 'string' ? b.className : '').toLowerCase();
+                        var txt = (b.textContent || '').trim();
+                        if (aria.indexOf('закры') !== -1 || aria.indexOf('close') !== -1 ||
+                            cls.indexOf('close') !== -1 || txt === '×' || txt === '✕' || txt === '✖') {
+                            b.setAttribute('data-vd-closed', '1');
+                            b.click();
+                            return;
+                        }
+                    }
+                } catch(e) {}
             }
 
             function findCohesiveAdContainer(startEl) {
@@ -221,24 +249,27 @@ object WebAdBlocker {
                 var vh = window.innerHeight || document.documentElement.clientHeight || 640;
                 var cur = startEl;
                 var best = startEl;
-                for (var depth = 0; depth < 7 && cur && cur.nodeType === 1; depth++) {
+                for (var depth = 0; depth < 6 && cur && cur.nodeType === 1; depth++) {
                     var tag = cur.tagName;
-                    if (tag === 'BODY' || tag === 'HTML' || tag === 'MAIN' || tag === 'HEADER' || tag === 'NAV' || tag === 'FORM') {
+                    if (tag === 'BODY' || tag === 'HTML' || tag === 'MAIN' || tag === 'HEADER' || tag === 'NAV' || tag === 'FORM' || tag === 'ARTICLE') {
                         break;
                     }
-                    if (cur.querySelector && cur.querySelector('video, audio, h1, input')) {
+                    if (cur.id === '__next' || cur.id === 'root' || cur.id === 'app') {
+                        break;
+                    }
+                    if (cur.querySelector && cur.querySelector('video, audio, h1, input, main, nav')) {
                         break;
                     }
                     var rect = cur.getBoundingClientRect ? cur.getBoundingClientRect() : null;
                     if (!rect) break;
-                    if (rect.width > vw * 0.96 && rect.height > vh * 0.72) {
+                    if (rect.width > vw * 0.94 && rect.height > vh * 0.68) {
                         break;
                     }
-                    var cls = (typeof cur.className === 'string' ? cur.className : '').toLowerCase();
+                    var cls = typeof cur.className === 'string' ? cur.className : '';
                     var st = window.getComputedStyle ? window.getComputedStyle(cur) : null;
                     var isFloating = st && (st.position === 'fixed' || st.position === 'sticky' || st.position === 'absolute');
                     best = cur;
-                    if (isFloating || cls.indexOf('ad') !== -1 || cls.indexOf('banner') !== -1 || cls.indexOf('direct') !== -1 || cls.indexOf('popup') !== -1 || cls.indexOf('promo') !== -1) {
+                    if (isFloating || adClassWordRe.test(cls)) {
                         if (rect.width >= 100 && rect.height >= 40) {
                             return cur;
                         }
@@ -246,6 +277,82 @@ object WebAdBlocker {
                     cur = cur.parentElement;
                 }
                 return best;
+            }
+
+            function cleanupEmptyFixedBackdropsAndUnlockScroll() {
+                try {
+                    if (!document.body) return;
+                    if (document.fullscreenElement || document.webkitFullscreenElement) return;
+                    var vw = window.innerWidth || document.documentElement.clientWidth || 360;
+                    var vh = window.innerHeight || document.documentElement.clientHeight || 640;
+                    var hasActiveRealModal = false;
+                    var fixedEls = document.body.querySelectorAll('div, section, aside');
+                    for (var i = 0; i < fixedEls.length; i++) {
+                        var el = fixedEls[i];
+                        if (!el || el.getAttribute('data-vd-ad-hidden') === '1') continue;
+                        if (el.id === '__next' || el.id === 'root' || el.id === 'app') continue;
+                        var st = window.getComputedStyle(el);
+                        if (!st || st.display === 'none' || st.visibility === 'hidden' || parseFloat(st.opacity) <= 0.02) continue;
+                        if (st.position === 'fixed') {
+                            var r = el.getBoundingClientRect();
+                            var txtLen = (el.innerText || '').trim().length;
+                            var hasCoreUi = !!(el.querySelector && el.querySelector('video, audio, h1, input, form, nav, main'));
+                            if (r.width >= vw * 0.55 && r.height >= vh * 0.55 && (hasCoreUi || txtLen >= 16)) {
+                                hasActiveRealModal = true;
+                                continue;
+                            }
+                            if (r.width >= vw * 0.85 && r.height >= vh * 0.80 && !hasCoreUi && txtLen === 0) {
+                                var hasLoadedImg = false;
+                                var imgs = el.querySelectorAll('img');
+                                for (var k = 0; k < imgs.length; k++) {
+                                    var img = imgs[k];
+                                    var ir = img.getBoundingClientRect();
+                                    var ist = window.getComputedStyle(img);
+                                    if (ist && ist.display !== 'none' && ist.visibility !== 'hidden' &&
+                                        img.complete && img.naturalWidth > 24 && ir.width > 24 && ir.height > 24) {
+                                        hasLoadedImg = true;
+                                        break;
+                                    }
+                                }
+                                if (!hasLoadedImg) {
+                                    tryClickCloseButton(el);
+                                    hideNode(el);
+                                }
+                            }
+                        }
+                    }
+                    if (!hasActiveRealModal) {
+                        var dialogs = document.body.querySelectorAll('[role="dialog"], dialog[open], [aria-modal="true"]');
+                        for (var d = 0; d < dialogs.length; d++) {
+                            var dlg = dialogs[d];
+                            if (dlg.getAttribute('data-vd-ad-hidden') === '1') continue;
+                            var dst = window.getComputedStyle(dlg);
+                            if (dst && dst.display !== 'none' && dst.visibility !== 'hidden' && parseFloat(dst.opacity) > 0.02) {
+                                var dr = dlg.getBoundingClientRect();
+                                if (dr.width > 40 && dr.height > 40 && ((dlg.innerText || '').trim().length > 0 || dlg.querySelector('input, video, nav, form'))) {
+                                    hasActiveRealModal = true;
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                    if (!hasActiveRealModal) {
+                        [document.documentElement, document.body].forEach(function(root) {
+                            if (!root) return;
+                            var rcs = window.getComputedStyle(root);
+                            if (rcs.overflow === 'hidden' || rcs.overflowY === 'hidden') {
+                                root.style.setProperty('overflow', 'auto', 'important');
+                                root.style.setProperty('overflow-y', 'auto', 'important');
+                            }
+                            if (rcs.touchAction === 'none') {
+                                root.style.setProperty('touch-action', 'pan-y pinch-zoom', 'important');
+                            }
+                            if (root === document.body && rcs.position === 'fixed') {
+                                root.style.setProperty('position', 'static', 'important');
+                            }
+                        });
+                    }
+                } catch(e) {}
             }
 
             function sweepAds() {
@@ -261,6 +368,7 @@ object WebAdBlocker {
                         if (exactAdLabelRe.test(txt)) {
                             var target = findCohesiveAdContainer(el);
                             if (target && target !== document.body && target !== document.documentElement) {
+                                tryClickCloseButton(target);
                                 hideNode(target);
                             }
                         }
@@ -272,10 +380,12 @@ object WebAdBlocker {
                         if (linkAdHostsRe.test(href)) {
                             var container = findCohesiveAdContainer(a);
                             if (container && container !== document.body && container !== document.documentElement) {
+                                tryClickCloseButton(container);
                                 hideNode(container);
                             }
                         }
                     }
+                    cleanupEmptyFixedBackdropsAndUnlockScroll();
                 } catch(e) {}
             }
 
