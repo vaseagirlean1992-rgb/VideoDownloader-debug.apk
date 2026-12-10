@@ -259,9 +259,13 @@ object StringsProvider {
         }
     }
 
+    private val systemBootLanguage: String by lazy {
+        Locale.getDefault().language.lowercase().ifBlank { "en" }
+    }
+
     fun effectiveLanguageCode(languageCode: String): String {
         return if (languageCode == AppLanguage.SYSTEM.code) {
-            Locale.getDefault().language
+            systemBootLanguage
         } else {
             languageCode
         }.lowercase()

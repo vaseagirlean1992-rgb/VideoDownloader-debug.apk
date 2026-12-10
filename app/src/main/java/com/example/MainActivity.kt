@@ -5,6 +5,7 @@ import android.content.Intent
 import android.content.pm.PackageManager
 import android.os.Build
 import android.os.Bundle
+import android.os.LocaleList
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.compose.setContent
@@ -175,6 +176,18 @@ private fun VideoDownloaderRoot(viewModel: MainViewModel) {
         }
     }
 
+    val effectiveLangCode = remember(settings.languageCode) {
+        val code = StringsProvider.effectiveLanguageCode(settings.languageCode)
+        val locales = when {
+            code.startsWith("ru") -> LocaleList.forLanguageTags("ru-RU,ru,ro-RO,ro")
+            code.startsWith("ro") -> LocaleList.forLanguageTags("ro-RO,ro,ru-RU,ru")
+            code.startsWith("en") -> LocaleList.forLanguageTags("en-US,en")
+            else -> LocaleList.forLanguageTags("$code,ru,en")
+        }
+        LocaleList.setDefault(locales)
+        code
+    }
+
     val appStrings = remember(settings.languageCode) {
         StringsProvider.resolve(settings.languageCode)
     }
@@ -184,14 +197,20 @@ private fun VideoDownloaderRoot(viewModel: MainViewModel) {
         Box(modifier = Modifier.fillMaxSize()) {
         when (val route = overlayRoute) {
         is OverlayRoute.WebBrowser -> {
+            val blockedPatterns = remember(ignoreRules) {
+                ignoreRules.filter { it.isEnabled }.map { it.pattern }
+            }
             WebBrowserExtractorScreen(
                 initialUrl = viewModel.normalizeUrl(route.url),
+                preferredLanguageCode = effectiveLangCode,
                 preferredOutputType = selectedOutputType,
                 detectedStreams = detectedStreams,
                 autoCloseOnDetect = settings.autoCloseBrowserOnDetect,
+                blockedUrlPatterns = blockedPatterns,
                 onResourceSeen = { resUrl, pageUrl, pageTitle, ua, hintIsAudio, hintLang ->
                     viewModel.onWebResourceSeen(resUrl, pageUrl, pageTitle, ua, hintIsAudio, hintLang)
                 },
+                onPageChanged = { newUrl -> viewModel.onBrowserPageChanged(newUrl) },
                 onPageTitleChanged = { viewModel.updateBrowserPageTitle(it) },
                 onDownloadStream = { stream, outType ->
                     ensureNotificationPermission()

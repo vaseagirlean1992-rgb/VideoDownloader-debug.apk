@@ -19,6 +19,9 @@ import com.example.download.StreamInspectionResult
 import com.example.download.StreamQualityOption
 import com.example.ui.components.QualityPickerUiState
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.async
+import kotlinx.coroutines.awaitAll
+import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.StateFlow
@@ -353,6 +356,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         vid: DetectedStream,
         preferredUrl: String
     ): StreamQualityOption {
+        val mapped = variantMetadataMap[vid.url]
         return StreamQualityOption(
             height = vid.height,
             titleLabel = vid.qualityLabel.ifBlank {
@@ -367,7 +371,8 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             pairedAudioUrl = vid.pairedAudioUrl,
             audioLanguageLabel = vid.audioLanguage.takeUnless { MediaStreamParser.isStreamProfileNotLanguage(it) }.orEmpty(),
             languageCode = vid.languageCode.takeUnless { MediaStreamParser.isStreamProfileNotLanguage(it) }.orEmpty(),
-            isRecommended = vid.url == preferredUrl
+            isRecommended = vid.url == preferredUrl,
+            isMeasuredSize = mapped?.isMeasuredSize == true || measuredTrackBytesMap.containsKey(vid.url)
         )
     }
 
@@ -389,9 +394,29 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         val audioSiblings = groupMembers.filter { it.isAudioOnly }
         val resolvedTitle = _customTitleInput.value.trim().ifBlank { cleanDisplayTitle(stream.title) }
 
-        val needsManifestProbe = stream.isMultiVariant ||
-            (stream.isProbing && stream.height == 0 && stream.audioBitrateKbps == 0) ||
-            videoSiblings.any { it.isMultiVariant || it.formatTag.lowercase() in setOf("m3u8", "mpd") }
+        val hasUnexpandedOrProbingVideo = videoSiblings.any { s ->
+            s.isMultiVariant ||
+                s.isProbing ||
+                (s.formatTag.lowercase() in setOf("m3u8", "mpd") &&
+                    s.height == 0 &&
+                    variantMetadataMap[s.url] == null &&
+                    !expandedMasterUrls.contains(s.url))
+        }
+        val hasProbingAudio = outputType == MediaOutputType.AUDIO &&
+            audioSiblings.any { it.isProbing }
+        val singleUnexpandedContainer = videoSiblings.size == 1 &&
+            videoSiblings.first().let { onlyVid ->
+                onlyVid.formatTag.lowercase() in setOf("m3u8", "mpd") &&
+                    !expandedMasterUrls.contains(onlyVid.url) &&
+                    variantMetadataMap[onlyVid.url] == null &&
+                    onlyVid.sizeBytes == 0L
+            }
+        val needsManifestProbe = (stream.isProbing && stream.height == 0 && stream.audioBitrateKbps == 0) ||
+            hasUnexpandedOrProbingVideo ||
+            hasProbingAudio ||
+            singleUnexpandedContainer ||
+            (videoSiblings.isEmpty() && audioSiblings.isEmpty() &&
+                (stream.isMultiVariant || stream.formatTag.lowercase() in setOf("m3u8", "mpd")))
 
         if (needsManifestProbe) {
             requestStreamQualityPicker(stream, outputType, groupMembers)
@@ -536,42 +561,55 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             userAgent = stream.userAgent
         )
         viewModelScope.launch(Dispatchers.IO) {
-            val probeTargets = if (outputType == MediaOutputType.VIDEO) {
-                (listOf(stream) + groupMembers.filter {
-                    !it.isAudioOnly && it.url != stream.url &&
-                        (it.isMultiVariant || it.formatTag.lowercase() in setOf("m3u8", "mpd"))
-                }).distinctBy { it.url }.take(3)
+            val extraTargets = if (outputType == MediaOutputType.VIDEO) {
+                groupMembers.filter {
+                    !it.isAudioOnly &&
+                        it.url != stream.url &&
+                        (it.isMultiVariant ||
+                            (it.formatTag.lowercase() in setOf("m3u8", "mpd") &&
+                                it.height == 0 &&
+                                variantMetadataMap[it.url]?.isMeasuredSize != true))
+                }.take(2)
             } else {
-                listOf(stream)
+                emptyList()
             }
+            val probeTargets = (listOf(stream) + extraTargets).distinctBy { it.url }
 
-            val probed = mutableListOf<StreamQualityOption>()
-            for (target in probeTargets) {
-                val res = try {
-                    engine.parser.probeAvailableQualities(
-                        streamUrl = target.url,
-                        referer = target.refererUrl,
-                        userAgent = target.userAgent,
-                        preferAudio = outputType == MediaOutputType.AUDIO
-                    )
-                } catch (_: Exception) {
-                    emptyList()
-                }
-                probed.addAll(res)
+            val probed = coroutineScope {
+                probeTargets.map { target ->
+                    async {
+                        try {
+                            engine.parser.probeAvailableQualities(
+                                streamUrl = target.url,
+                                referer = target.refererUrl,
+                                userAgent = target.userAgent,
+                                preferAudio = outputType == MediaOutputType.AUDIO
+                            )
+                        } catch (_: Exception) {
+                            emptyList()
+                        }
+                    }
+                }.awaitAll().flatten()
             }
 
             val audioChoices = if (outputType == MediaOutputType.VIDEO && !stream.isAudioOnly) {
-                val probedAudio = try {
-                    engine.parser.probeAvailableAudioTracks(
-                        streamUrl = stream.url,
-                        referer = stream.refererUrl,
-                        userAgent = stream.userAgent
-                    )
-                } catch (_: Exception) {
+                val existingAudioChoices = getAudioChoicesForStream(stream)
+                val isContainerStream = stream.formatTag.lowercase() in setOf("m3u8", "mpd")
+                val probedAudio = if (existingAudioChoices.isEmpty() && isContainerStream) {
+                    try {
+                        engine.parser.probeAvailableAudioTracks(
+                            streamUrl = stream.url,
+                            referer = stream.refererUrl,
+                            userAgent = stream.userAgent
+                        )
+                    } catch (_: Exception) {
+                        emptyList()
+                    }
+                } else {
                     emptyList()
                 }
                 val combinedAudio = MediaStreamParser.deduplicateAudioTracksByLanguage(
-                    (probedAudio + getAudioChoicesForStream(stream)).distinctBy { opt ->
+                    (probedAudio + existingAudioChoices).distinctBy { opt ->
                         val langKey = opt.audioLanguageLabel.lowercase().ifBlank { opt.languageCode.lowercase() }
                         "${opt.targetUrl}#$langKey"
                     }
@@ -763,6 +801,51 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         _qualityPickerState.value = QualityPickerUiState()
     }
 
+    private var lastBrowserPageIdentity: String = ""
+
+    private fun browserPageIdentity(url: String): String {
+        val raw = url.trim()
+        if (!raw.startsWith("http://", true) && !raw.startsWith("https://", true)) return ""
+        val uri = runCatching { Uri.parse(raw) }.getOrNull() ?: return ""
+        val host = uri.host?.lowercase().orEmpty()
+        if (host.isBlank() ||
+            host.startsWith("passport.") || host.contains(".passport.") ||
+            host.startsWith("sso.") || host.contains(".sso.") ||
+            host.startsWith("oauth.") || host.startsWith("login.") ||
+            host.startsWith("accounts.google.") || host.contains("captcha")
+        ) {
+            return ""
+        }
+        val path = uri.path?.trimEnd('/')?.lowercase().orEmpty()
+        val idParams = listOf(
+            "v", "film", "id", "movie", "episode",
+            "contentid", "playingcontentid", "watch", "track", "album", "list", "q"
+        )
+        val qParts = idParams.mapNotNull { key ->
+            val actualVal = runCatching {
+                uri.queryParameterNames.firstOrNull { it.equals(key, ignoreCase = true) }?.let { origKey ->
+                    uri.getQueryParameter(origKey)?.takeIf { v -> v.isNotBlank() }?.let { v -> "$key=$v" }
+                }
+            }.getOrNull()
+            actualVal
+        }
+        return if (qParts.isNotEmpty()) "$host$path?${qParts.joinToString("&")}" else "$host$path"
+    }
+
+    fun onBrowserPageChanged(pageUrl: String) {
+        val identity = browserPageIdentity(pageUrl)
+        if (identity.isBlank()) return
+        if (lastBrowserPageIdentity.isNotEmpty() && identity != lastBrowserPageIdentity) {
+            seenStreamUrls.clear()
+            expandedMasterUrls.clear()
+            variantMetadataMap.clear()
+            measuredTrackBytesMap.clear()
+            _rawDetectedStreams.value = emptyList()
+            _browserTitle.value = ""
+        }
+        lastBrowserPageIdentity = identity
+    }
+
     fun clearDetectedStreams() {
         seenStreamUrls.clear()
         expandedMasterUrls.clear()
@@ -770,6 +853,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         measuredTrackBytesMap.clear()
         _rawDetectedStreams.value = emptyList()
         _browserTitle.value = ""
+        lastBrowserPageIdentity = ""
     }
 
     fun updateBrowserPageTitle(title: String) {
@@ -790,7 +874,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         var cleaned = rawTitle.trim()
         if (cleaned.isBlank()) return "Captured Media"
         val noiseSplitRegex = Regex(
-            """(?i)(?:\s+(?:смотреть\s+онлайн|watch\s+online|онлайн\s+бесплатно|в\s+хорошем\s+качестве).*$|\s*[-|—–•·]\s*(?:иви|ivi(?:\.ru)?|okko|wink|kinopoisk|кинопоиск|youtube|rutube|vk(?:\s*видео)?|vkontakte|hdrezka|rezka|lordfilm|filmix|start|premier|kion)\s*$)"""
+            """(?i)(?:\s*[—–\-|•·]\s*смотреть\b.*$|\s+смотреть\s+(?:фильм|сериал|видео|онлайн|бесплатно)\b.*$|\s+(?:смотреть\s+онлайн|watch\s+online|онлайн\s+бесплатно|в\s+хорошем\s+качестве).*$|\s*[-|—–•·]\s*(?:иви|ivi(?:\.ru)?|okko|wink|kinopoisk|кинопоиск|youtube|rutube|vk(?:\s*видео)?|vkontakte|hdrezka|rezka|lordfilm|filmix|start|premier|kion)\s*$)"""
         )
         cleaned = noiseSplitRegex.replace(cleaned, "").trim(' ', '-', '|', '—', '–', '•', '·', ',')
         return cleaned.ifBlank { rawTitle.trim() }
@@ -800,6 +884,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         val clean = title.trim().lowercase()
         if (clean.isBlank() || clean == "captured media" || clean == "video" || clean == "audio") return true
         if (clean.startsWith("http://") || clean.startsWith("https://")) return true
+        if (clean.contains("фильмы и сериалы по подписке") || clean == "кинопоиск") return true
         val refererHost = refererUrl?.let { runCatching { Uri.parse(it).host?.lowercase() }.getOrNull() }.orEmpty()
         if (refererHost.isNotBlank() && (clean == refererHost || clean == refererHost.removePrefix("www."))) {
             return true
@@ -811,6 +896,11 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         var t = cleanDisplayTitle(rawTitle).lowercase()
         // Strip parenthesized release tags like "(фильм 2022)" / "(2022)" so movie title variants merge cleanly
         t = t.replace(Regex("""[\(\[]\s*(?:фильм|сериал|movie|film)?\s*\d{4}\s*[\)\]]"""), " ")
+        // Unify "Title, 2021, Country..." and "Title, 2021 — ..." into "title 2021"
+        val yearMetaMatch = Regex("""^(.+?),\s*((?:19|20)\d{2})(?:\s*[,—–\-].*)?$""").find(t)
+        if (yearMetaMatch != null) {
+            t = "${yearMetaMatch.groupValues[1].trim()} ${yearMetaMatch.groupValues[2]}"
+        }
         t = t.replace(Regex("""\s+"""), " ").trim(' ', '-', '|', '—', '–', '•', '·', ',')
         return t
     }
@@ -854,6 +944,13 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     private fun buildGroupedStreamsForDisplay(raw: List<DetectedStream>): List<DetectedStream> {
         if (raw.isEmpty()) return emptyList()
         val preferAudioFirst = _selectedOutputType.value == MediaOutputType.AUDIO
+        val activeTitleNorm = _browserTitle.value
+            .takeIf { it.isNotBlank() && !isGenericStreamTitle(cleanDisplayTitle(it)) }
+            ?.let { normalizeGroupTitle(it) }
+            .orEmpty()
+        val activePageId = browserPageIdentity(
+            raw.maxByOrNull { it.detectedAt }?.refererUrl.orEmpty()
+        )
         val nonDrmLongMovieReferers = raw
             .filter { !it.isAudioOnly && !it.isDrmProtected && it.durationSec >= 1200.0 }
             .mapNotNull { it.refererUrl?.substringBefore('#')?.trimEnd('/')?.lowercase()?.takeIf { r -> r.isNotBlank() } }
@@ -950,7 +1047,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                             "${opt.targetUrl}#$langKey"
                         }
                 )
-                val earliestDetectedAt = members.minOf { it.detectedAt }
+                val latestDetectedAt = members.maxOf { it.detectedAt }
                 val hasMultiVariants = videoMembers.size > 1 ||
                     pool.any { it.isMultiVariant } ||
                     MediaStreamParser.hasMultipleAudioLanguages(mergedAudioTracks)
@@ -971,13 +1068,47 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                     pairedAudioUrl = if (allPoolDrm) null else (rep.pairedAudioUrl ?: bestAudioStream?.url),
                     isMultiVariant = if (allPoolDrm) false else (rep.isMultiVariant || hasMultiVariants),
                     isProbing = rep.isProbing && pool.all { it.isProbing },
-                    detectedAt = earliestDetectedAt
+                    detectedAt = latestDetectedAt
                 )
             }
             .filter { card ->
                 val refKey = card.refererUrl?.substringBefore('#')?.trimEnd('/')?.lowercase().orEmpty()
                 !(refKey in nonDrmLongMovieReferers && card.durationSec in 1.0..240.0)
             }
+
+        val videoCards = groupedCards.filter { !it.isAudioOnly }
+        if (videoCards.isNotEmpty()) {
+            fun titleMatchesActive(card: DetectedStream): Boolean {
+                if (activeTitleNorm.isBlank()) return false
+                val cardNorm = normalizeGroupTitle(card.title)
+                return cardNorm.isNotBlank() && (
+                    cardNorm == activeTitleNorm ||
+                        cardNorm.contains(activeTitleNorm) ||
+                        activeTitleNorm.contains(cardNorm)
+                    )
+            }
+            fun primaryVideoRank(card: DetectedStream): Int = when {
+                !card.isDrmProtected && card.durationSec >= 300.0 -> 4
+                !card.isDrmProtected && card.durationSec == 0.0 -> 3
+                !card.isDrmProtected -> 2
+                titleMatchesActive(card) && card.durationSec >= 1200.0 -> 2
+                else -> 1
+            }
+            val singleMovie = videoCards.maxWithOrNull(
+                compareBy<DetectedStream> { primaryVideoRank(it) }
+                    .thenBy { if (titleMatchesActive(it)) 1 else 0 }
+                    .thenBy {
+                        val cardPage = browserPageIdentity(it.refererUrl.orEmpty())
+                        if (activePageId.isNotBlank() && cardPage == activePageId) 1 else 0
+                    }
+                    .thenBy { durationRank(it.durationSec) }
+                    .thenBy { it.detectedAt }
+                    .thenBy { it.height }
+                    .thenBy { it.sizeBytes }
+            )
+            return listOfNotNull(singleMovie)
+        }
+
         return groupedCards.sortedWith(
             compareByDescending<DetectedStream> {
                 if (preferAudioFirst) {
@@ -993,7 +1124,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                         else -> 0
                     }
                 }
-                .thenBy { it.detectedAt }
+                .thenByDescending { it.detectedAt }
                 .thenByDescending { it.height }
                 .thenByDescending { it.sizeBytes }
         )
@@ -1516,6 +1647,9 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                             }
                         } else {
                             val only = result.variants.firstOrNull()
+                            if (only != null) {
+                                variantMetadataMap[resourceUrl] = only
+                            }
                             _rawDetectedStreams.update { current ->
                                 sortStreams(
                                     current.map { item ->

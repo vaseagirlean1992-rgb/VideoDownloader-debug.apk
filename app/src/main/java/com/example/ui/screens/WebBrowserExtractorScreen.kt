@@ -105,6 +105,7 @@ import com.example.data.local.MediaOutputType
 import com.example.download.DetectedStream
 import com.example.download.MediaStoreSaver
 import com.example.download.MediaStreamParser
+import com.example.download.WebAdBlocker
 import com.example.ui.i18n.LocalAppStrings
 import com.example.ui.theme.CyanAccent
 import com.example.ui.theme.DarkBackground
@@ -127,10 +128,13 @@ import kotlinx.coroutines.delay
 @Composable
 fun WebBrowserExtractorScreen(
     initialUrl: String,
+    preferredLanguageCode: String = "en",
     preferredOutputType: MediaOutputType,
     detectedStreams: List<DetectedStream>,
     autoCloseOnDetect: Boolean,
+    blockedUrlPatterns: List<String> = emptyList(),
     onResourceSeen: (resourceUrl: String, pageUrl: String, pageTitle: String, userAgent: String?, hintIsAudio: Boolean, hintLanguage: String?) -> Unit,
+    onPageChanged: (String) -> Unit = {},
     onPageTitleChanged: (String) -> Unit,
     onDownloadStream: (DetectedStream, MediaOutputType) -> Unit,
     onClose: () -> Unit
@@ -147,15 +151,60 @@ fun WebBrowserExtractorScreen(
     var isBlankPageHintVisible by remember { mutableStateOf(false) }
     var lastJsError by remember { mutableStateOf<String?>(null) }
     var isWebViewDisposed by remember { mutableStateOf(false) }
+    var lastHeaderInjectedUrl by remember { mutableStateOf<String?>(null) }
 
     val latestOnResourceSeen by rememberUpdatedState(onResourceSeen)
+    val latestOnPageChanged by rememberUpdatedState(onPageChanged)
     val latestOnPageTitleChanged by rememberUpdatedState(onPageTitleChanged)
     val latestPageUrl by rememberUpdatedState(currentPageUrl)
     val latestPageTitle by rememberUpdatedState(currentPageTitle)
+    val latestLanguageCode by rememberUpdatedState(preferredLanguageCode)
+    val latestBlockedUrlPatterns by rememberUpdatedState(blockedUrlPatterns)
 
-    val compatShimJs = remember {
+    fun isCisHostPreferringRussianOverEn(url: String): Boolean {
+        val host = runCatching { Uri.parse(url).host?.lowercase().orEmpty() }.getOrDefault("")
+        return host.contains("yandex.") ||
+            host.contains("kinopoisk.") ||
+            host.endsWith("vk.com") || host.contains(".vk.com") ||
+            host.endsWith("vk.ru") || host.contains(".vk.ru") ||
+            host.endsWith("ok.ru") || host.contains(".ok.ru") ||
+            host.contains("rutube.") ||
+            host.contains("ivi.ru") ||
+            host.contains("mail.ru") ||
+            host.contains("dzen.ru")
+    }
+
+    fun acceptLanguageHeaderFor(url: String, langCode: String): String {
+        val norm = langCode.lowercase()
+        return when {
+            norm.startsWith("ru") -> "ru-RU,ru;q=0.9,ro-RO;q=0.8,ro;q=0.7"
+            norm.startsWith("ro") && isCisHostPreferringRussianOverEn(url) ->
+                "ru-RU,ru;q=0.9,ro-RO;q=0.8,ro;q=0.7"
+            norm.startsWith("ro") -> "ro-RO,ro;q=0.9,ru-RU;q=0.8,ru;q=0.7"
+            norm.startsWith("en") -> "en-US,en;q=0.9"
+            else -> "$norm,ru;q=0.8,en;q=0.6"
+        }
+    }
+
+    val compatShimJs = remember(preferredLanguageCode) {
+        val normLang = preferredLanguageCode.lowercase()
+        val navLangsJson = when {
+            normLang.startsWith("ru") -> """["ru-RU","ru","ro-RO","ro"]"""
+            normLang.startsWith("ro") -> """["ro-RO","ro","ru-RU","ru"]"""
+            normLang.startsWith("en") -> """["en-US","en"]"""
+            else -> """["$normLang","ru-RU","en-US"]"""
+        }
+        val preferRuOnCis = normLang.startsWith("ro") || normLang.startsWith("ru")
         """
         (function() {
+            try {
+                var h = (window.location && window.location.hostname || '').toLowerCase();
+                var isCis = $preferRuOnCis && /(^|\.)(yandex\.|kinopoisk\.|vk\.com|vk\.ru|ok\.ru|rutube\.|ivi\.ru|mail\.ru|dzen\.ru)/.test(h);
+                var langs = isCis ? ["ru-RU","ru","ro-RO","ro"] : $navLangsJson;
+                var primary = langs[0];
+                Object.defineProperty(navigator, 'language', { get: function() { return primary; }, configurable: true });
+                Object.defineProperty(navigator, 'languages', { get: function() { return langs; }, configurable: true });
+            } catch(e) {}
             if (window.__vdCompatInstalled) return;
             window.__vdCompatInstalled = true;
             try {
@@ -776,6 +825,13 @@ fun WebBrowserExtractorScreen(
         }
     }
 
+    fun loadUrlWithLanguageHeaders(targetUrl: String) {
+        if (isWebViewDisposed) return
+        val acceptLang = acceptLanguageHeaderFor(targetUrl, latestLanguageCode)
+        lastHeaderInjectedUrl = targetUrl
+        webView.loadUrl(targetUrl, mapOf("Accept-Language" to acceptLang))
+    }
+
     fun applyDesktopModeAndReload(enableDesktop: Boolean) {
         isDesktopMode = enableDesktop
         pageErrorMessage = null
@@ -784,7 +840,12 @@ fun WebBrowserExtractorScreen(
         webView.settings.userAgentString = if (enableDesktop) desktopBrowserUa else mobileBrowserUa
         webView.settings.useWideViewPort = true
         webView.settings.loadWithOverviewMode = true
-        webView.reload()
+        val cur = currentPageUrl
+        if (cur.startsWith("http://") || cur.startsWith("https://")) {
+            loadUrlWithLanguageHeaders(cur)
+        } else {
+            webView.reload()
+        }
     }
 
     fun clearSiteDataAndReload() {
@@ -797,7 +858,7 @@ fun WebBrowserExtractorScreen(
         webView.evaluateJavascript(
             "(function(){try{if(navigator.serviceWorker){navigator.serviceWorker.getRegistrations().then(function(rs){rs.forEach(function(r){r.unregister();});});}if(window.caches){caches.keys().then(function(ks){ks.forEach(function(k){caches.delete(k);});});}}catch(e){}})()"
         ) {
-            webView.loadUrl(currentPageUrl.ifBlank { initialUrl })
+            loadUrlWithLanguageHeaders(currentPageUrl.ifBlank { initialUrl })
         }
     }
 
@@ -845,12 +906,12 @@ fun WebBrowserExtractorScreen(
             initClean.isNotBlank() && !curClean.equals(initClean, ignoreCase = true) -> {
                 pageErrorMessage = null
                 isBlankPageHintVisible = false
-                webView.loadUrl(initialUrl)
+                loadUrlWithLanguageHeaders(initialUrl)
             }
             !rootUrl.isNullOrBlank() && !curClean.equals(rootUrl, ignoreCase = true) -> {
                 pageErrorMessage = null
                 isBlankPageHintVisible = false
-                webView.loadUrl(rootUrl)
+                loadUrlWithLanguageHeaders(rootUrl)
             }
             exitIfAtRoot -> onClose()
         }
@@ -926,7 +987,7 @@ fun WebBrowserExtractorScreen(
                                     val target = if (addressText.startsWith("http")) addressText else "https://$addressText"
                                     pageErrorMessage = null
                                     isBlankPageHintVisible = false
-                                    webView.loadUrl(target)
+                                    loadUrlWithLanguageHeaders(target)
                                 }
                             ),
                             modifier = Modifier.fillMaxWidth()
@@ -949,7 +1010,12 @@ fun WebBrowserExtractorScreen(
                     onClick = {
                         pageErrorMessage = null
                         isBlankPageHintVisible = false
-                        webView.reload()
+                        val cur = currentPageUrl
+                        if (cur.startsWith("http://") || cur.startsWith("https://")) {
+                            loadUrlWithLanguageHeaders(cur)
+                        } else {
+                            webView.reload()
+                        }
                     },
                     modifier = Modifier.testTag("browser_reload_button")
                 ) {
@@ -1038,9 +1104,10 @@ fun WebBrowserExtractorScreen(
                                     webViewClient = object : WebViewClient() {
                                         private fun forwardUrl(target: String?) {
                                             if (!target.isNullOrBlank() &&
-                                                (target.startsWith("http://") || target.startsWith("https://"))
+                                                (target.startsWith("http://") || target.startsWith("https://")) &&
+                                                !WebAdBlocker.isAdOrTrackerRequest(target, isMainFrame = false, latestBlockedUrlPatterns)
                                             ) {
-                                                mainView.post { mainView.loadUrl(target) }
+                                                mainView.post { loadUrlWithLanguageHeaders(target) }
                                             }
                                             post {
                                                 stopLoading()
@@ -1077,7 +1144,20 @@ fun WebBrowserExtractorScreen(
                             ): Boolean {
                                 val uri = request?.url ?: return false
                                 val scheme = uri.scheme?.lowercase().orEmpty()
-                                if (scheme == "http" || scheme == "https" || scheme == "about" ||
+                                if (scheme == "http" || scheme == "https") {
+                                    val targetUrl = uri.toString()
+                                    val method = request.method.orEmpty().uppercase()
+                                    if (request.isForMainFrame &&
+                                        !request.isRedirect &&
+                                        (method.isBlank() || method == "GET") &&
+                                        targetUrl != lastHeaderInjectedUrl
+                                    ) {
+                                        view?.post { loadUrlWithLanguageHeaders(targetUrl) }
+                                        return true
+                                    }
+                                    return false
+                                }
+                                if (scheme == "about" ||
                                     scheme == "data" || scheme == "blob" || scheme == "javascript"
                                 ) {
                                     return false
@@ -1089,7 +1169,7 @@ fun WebBrowserExtractorScreen(
                                     if (!fallback.isNullOrBlank()) {
                                         val decoded = Uri.decode(fallback)
                                         if (decoded.startsWith("http://") || decoded.startsWith("https://")) {
-                                            view?.post { view.loadUrl(decoded) }
+                                            view?.post { loadUrlWithLanguageHeaders(decoded) }
                                         }
                                     }
                                 }
@@ -1103,13 +1183,16 @@ fun WebBrowserExtractorScreen(
                                     pageErrorMessage = null
                                     isBlankPageHintVisible = false
                                     lastJsError = null
+                                    latestOnPageChanged(url)
                                 }
                                 view?.evaluateJavascript(compatShimJs, null)
+                                view?.evaluateJavascript(WebAdBlocker.AD_BLOCK_JS, null)
                             }
 
                             override fun onPageCommitVisible(view: WebView?, url: String?) {
                                 super.onPageCommitVisible(view, url)
                                 view?.evaluateJavascript(compatShimJs, null)
+                                view?.evaluateJavascript(WebAdBlocker.AD_BLOCK_JS, null)
                                 view?.evaluateJavascript(snifferJs, null)
                             }
 
@@ -1118,9 +1201,10 @@ fun WebBrowserExtractorScreen(
                                 if (url != null) {
                                     currentPageUrl = url
                                     addressText = url
+                                    latestOnPageChanged(url)
                                 }
                                 view?.evaluateJavascript(
-                                    "if(window.__vdSnifferScan){window.__vdSnifferScan();}",
+                                    "if(window.__vdAdBlockSweep){window.__vdAdBlockSweep();}if(window.__vdSnifferScan){window.__vdSnifferScan();}",
                                     null
                                 )
                             }
@@ -1130,6 +1214,10 @@ fun WebBrowserExtractorScreen(
                                 request: WebResourceRequest?
                             ): WebResourceResponse? {
                                 val resUrl = request?.url?.toString()
+                                val isMain = request?.isForMainFrame == true
+                                if (resUrl != null && WebAdBlocker.isAdOrTrackerRequest(resUrl, isMain, latestBlockedUrlPatterns)) {
+                                    return WebAdBlocker.emptyAdBlockResponse()
+                                }
                                 val isPost = request?.method?.equals("POST", ignoreCase = true) == true
                                 if (resUrl != null && !isPost) {
                                     val ua = request.requestHeaders?.get("User-Agent")
@@ -1143,6 +1231,7 @@ fun WebBrowserExtractorScreen(
                                 super.onPageFinished(view, url)
                                 runCatching { CookieManager.getInstance().flush() }
                                 view?.evaluateJavascript(compatShimJs, null)
+                                view?.evaluateJavascript(WebAdBlocker.AD_BLOCK_JS, null)
                                 view?.evaluateJavascript(snifferJs, null)
                             }
 
@@ -1201,7 +1290,7 @@ fun WebBrowserExtractorScreen(
                                 return true
                             }
                         }
-                        loadUrl(initialUrl)
+                        loadUrlWithLanguageHeaders(initialUrl)
                     }
                 }
             )

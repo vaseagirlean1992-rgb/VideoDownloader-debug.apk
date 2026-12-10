@@ -369,4 +369,54 @@ class MediaStreamParserBehaviorTest {
         // 3,800,000 bps * 6000s / 8 = 2,850,000,000 bytes (NOT ~6.9e9 from peak BANDWIDTH=9200000)
         assertEquals(2_850_000_000L, top.contentLengthBytes)
     }
+
+    @Test
+    fun probeAvailableQualities_reusesCachedMeasurementsWithoutDuplicateNetworkCalls() {
+        val networkCalls = java.util.concurrent.atomic.AtomicInteger(0)
+        val masterM3u8 = """
+            #EXTM3U
+            #EXT-X-MEDIA:TYPE=AUDIO,GROUP-ID="aud",NAME="Русский",LANGUAGE="ru",DEFAULT=YES,AUTOSELECT=YES,URI="https://cdn.example.com/a_ru.m3u8"
+            #EXT-X-STREAM-INF:BANDWIDTH=6000000,RESOLUTION=1280x720,AUDIO="aud"
+            https://cdn.example.com/v_720.m3u8
+        """.trimIndent()
+        val mediaPlaylist = buildString {
+            appendLine("#EXTM3U")
+            for (i in 0 until 20) {
+                appendLine("#EXTINF:5.0,")
+                appendLine("https://cdn.example.com/seg_$i.ts")
+            }
+            appendLine("#EXT-X-ENDLIST")
+        }
+        val interceptor = Interceptor { chain ->
+            networkCalls.incrementAndGet()
+            val req = chain.request()
+            val url = req.url.toString()
+            when {
+                url.endsWith("master.m3u8") -> Response.Builder()
+                    .request(req).protocol(Protocol.HTTP_1_1).code(200).message("OK")
+                    .body(masterM3u8.toResponseBody("application/vnd.apple.mpegurl".toMediaType()))
+                    .build()
+                url.endsWith(".m3u8") -> Response.Builder()
+                    .request(req).protocol(Protocol.HTTP_1_1).code(200).message("OK")
+                    .body(mediaPlaylist.toResponseBody("application/vnd.apple.mpegurl".toMediaType()))
+                    .build()
+                else -> Response.Builder()
+                    .request(req).protocol(Protocol.HTTP_1_1).code(200).message("OK")
+                    .header("Content-Length", "1000000")
+                    .body(ByteArray(0).toResponseBody("video/mp2t".toMediaType()))
+                    .build()
+            }
+        }
+        val mockedParser = MediaStreamParser(OkHttpClient.Builder().addInterceptor(interceptor).build())
+        val first = mockedParser.inspectDetectedStream("https://cdn.example.com/master.m3u8")
+        assertTrue(first is StreamInspectionResult.MasterVariants)
+        val callsAfterFirst = networkCalls.get()
+        assertTrue(callsAfterFirst > 0)
+
+        val secondQualities = mockedParser.probeAvailableQualities("https://cdn.example.com/master.m3u8", preferAudio = false)
+        val secondAudio = mockedParser.probeAvailableAudioTracks("https://cdn.example.com/master.m3u8")
+        assertEquals(1, secondQualities.size)
+        assertEquals(1, secondAudio.size)
+        assertEquals(callsAfterFirst, networkCalls.get())
+    }
 }

@@ -14,7 +14,10 @@ import java.io.StringReader
 import java.net.URI
 import java.nio.ByteBuffer
 import java.util.concurrent.Callable
+import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.CountDownLatch
 import java.util.concurrent.Executors
+import java.util.concurrent.TimeUnit
 import javax.crypto.Cipher
 import javax.crypto.spec.IvParameterSpec
 import javax.crypto.spec.SecretKeySpec
@@ -142,6 +145,76 @@ data class ProbedMediaType(
 )
 
 class MediaStreamParser(private val client: OkHttpClient) {
+
+    private data class CachedEntry<T>(val value: T, val timestampMs: Long)
+
+    private class InFlightSlot<T> {
+        val latch = CountDownLatch(1)
+        @Volatile var value: T? = null
+        @Volatile var error: Throwable? = null
+    }
+
+    private val probeHttpClient: OkHttpClient by lazy {
+        client.newBuilder()
+            .connectTimeout(4, TimeUnit.SECONDS)
+            .readTimeout(4, TimeUnit.SECONDS)
+            .writeTimeout(4, TimeUnit.SECONDS)
+            .callTimeout(6, TimeUnit.SECONDS)
+            .build()
+    }
+
+    private val probePlaylistClient: OkHttpClient by lazy {
+        client.newBuilder()
+            .connectTimeout(5, TimeUnit.SECONDS)
+            .readTimeout(8, TimeUnit.SECONDS)
+            .writeTimeout(5, TimeUnit.SECONDS)
+            .callTimeout(12, TimeUnit.SECONDS)
+            .build()
+    }
+
+    private val playlistTextCache = ConcurrentHashMap<String, CachedEntry<String>>()
+    private val inFlightPlaylistText = ConcurrentHashMap<String, InFlightSlot<String>>()
+
+    private val hlsMeasurementCache = ConcurrentHashMap<String, CachedEntry<HlsMediaPlaylistMeasurement>>()
+    private val inFlightHlsMeasurement = ConcurrentHashMap<String, InFlightSlot<HlsMediaPlaylistMeasurement>>()
+
+    private val dashInspectionCache = ConcurrentHashMap<String, CachedEntry<StreamInspectionResult>>()
+    private val inFlightDashInspection = ConcurrentHashMap<String, InFlightSlot<StreamInspectionResult>>()
+
+    private val contentLengthCache = ConcurrentHashMap<String, CachedEntry<Long>>()
+
+    private fun <T> runDeduplicated(
+        inFlightMap: ConcurrentHashMap<String, InFlightSlot<T>>,
+        cacheMap: ConcurrentHashMap<String, CachedEntry<T>>,
+        key: String,
+        ttlMs: Long = 180_000L,
+        block: () -> T
+    ): T {
+        val now = System.currentTimeMillis()
+        cacheMap[key]?.let { cached ->
+            if (now - cached.timestampMs < ttlMs) return cached.value
+        }
+        val mySlot = InFlightSlot<T>()
+        val existing = inFlightMap.putIfAbsent(key, mySlot)
+        if (existing != null) {
+            existing.latch.await(15, TimeUnit.SECONDS)
+            existing.error?.let { throw it }
+            existing.value?.let { return it }
+        }
+        return try {
+            val result = block()
+            mySlot.value = result
+            if (cacheMap.size > 64) cacheMap.clear()
+            cacheMap[key] = CachedEntry(result, System.currentTimeMillis())
+            result
+        } catch (t: Throwable) {
+            mySlot.error = t
+            throw t
+        } finally {
+            mySlot.latch.countDown()
+            inFlightMap.remove(key, mySlot)
+        }
+    }
 
     companion object {
         const val DEFAULT_USER_AGENT =
@@ -643,6 +716,19 @@ class MediaStreamParser(private val client: OkHttpClient) {
         }
     }
 
+    private fun fetchTextForProbe(url: String, referer: String? = null, userAgent: String? = null): String {
+        val cacheKey = stripInternalFragments(url)
+        return runDeduplicated(inFlightPlaylistText, playlistTextCache, cacheKey) {
+            val builder = applyHeaders(Request.Builder().url(url), url, referer, userAgent)
+            probePlaylistClient.newCall(builder.build()).execute().use { response ->
+                if (!response.isSuccessful) {
+                    throw IllegalStateException("HTTP ${response.code} while loading $url")
+                }
+                response.body?.string().orEmpty()
+            }
+        }
+    }
+
     fun fetchBytes(url: String, referer: String? = null, userAgent: String? = null): ByteArray {
         val builder = applyHeaders(Request.Builder().url(url), url, referer, userAgent)
         client.newCall(builder.build()).execute().use { response ->
@@ -758,32 +844,58 @@ class MediaStreamParser(private val client: OkHttpClient) {
             val clen = Regex("""[?&]clen=(\d+)""").find(url)?.groupValues?.getOrNull(1)?.toLongOrNull()
             if (clen != null && clen > 0L) return clen
         }
+        val now = System.currentTimeMillis()
+        contentLengthCache[url]?.let { cached ->
+            if (now - cached.timestampMs < 180_000L) return cached.value
+        }
+        var headCode = 0
+        var headTimedOut = false
         val headLen = try {
             val builder = applyHeaders(Request.Builder().url(url).head(), url, referer, userAgent)
-            client.newCall(builder.build()).execute().use { resp ->
-                resp.header("Content-Length")?.toLongOrNull() ?: 0L
+            probeHttpClient.newCall(builder.build()).execute().use { resp ->
+                headCode = resp.code
+                if (resp.isSuccessful) resp.header("Content-Length")?.toLongOrNull() ?: 0L else 0L
             }
+        } catch (_: java.io.InterruptedIOException) {
+            headTimedOut = true
+            0L
         } catch (_: Exception) {
             0L
         }
-        if (headLen > 0L) return headLen
+        if (headLen > 0L) {
+            if (contentLengthCache.size > 128) contentLengthCache.clear()
+            contentLengthCache[url] = CachedEntry(headLen, now)
+            return headLen
+        }
+        if (headTimedOut || headCode == 404 || headCode == 410) {
+            return 0L
+        }
 
-        // Fallback: 1-byte Range request for CDNs that omit Content-Length on HEAD
-        return try {
+        // Fallback: 1-byte Range request for CDNs that omit Content-Length on HEAD or block HEAD
+        val rangeLen = try {
             val builder = applyHeaders(
                 Request.Builder().url(url).header("Range", "bytes=0-0"),
                 url,
                 referer,
                 userAgent
             )
-            client.newCall(builder.build()).execute().use { resp ->
-                val contentRange = resp.header("Content-Range").orEmpty()
-                val totalFromRange = contentRange.substringAfter('/', "").trim().toLongOrNull()
-                totalFromRange ?: resp.header("Content-Length")?.toLongOrNull() ?: 0L
+            probeHttpClient.newCall(builder.build()).execute().use { resp ->
+                if (resp.isSuccessful || resp.code == 206) {
+                    val contentRange = resp.header("Content-Range").orEmpty()
+                    val totalFromRange = contentRange.substringAfter('/', "").trim().toLongOrNull()
+                    totalFromRange ?: resp.header("Content-Length")?.toLongOrNull() ?: 0L
+                } else {
+                    0L
+                }
             }
         } catch (_: Exception) {
             0L
         }
+        if (rangeLen > 0L) {
+            if (contentLengthCache.size > 128) contentLengthCache.clear()
+            contentLengthCache[url] = CachedEntry(rangeLen, System.currentTimeMillis())
+        }
+        return rangeLen
     }
 
     private fun parseHlsBandwidthPair(line: String): Pair<Long, Long> {
@@ -808,7 +920,7 @@ class MediaStreamParser(private val client: OkHttpClient) {
         if (urls.size == 1) {
             return listOf(runCatching { probeContentLength(urls.first(), referer, userAgent) }.getOrDefault(0L))
         }
-        val executor = Executors.newFixedThreadPool(minOf(4, urls.size))
+        val executor = Executors.newFixedThreadPool(minOf(6, urls.size))
         return try {
             val futures = urls.map { targetUrl ->
                 executor.submit(Callable {
@@ -846,6 +958,27 @@ class MediaStreamParser(private val client: OkHttpClient) {
     )
 
     private fun inspectHlsMediaPlaylist(
+        playlistUrl: String,
+        lines: List<String>,
+        knownBandwidthBps: Long,
+        audioOnly: Boolean,
+        referer: String?,
+        userAgent: String?
+    ): HlsMediaPlaylistMeasurement {
+        val cacheKey = "$audioOnly|${stripInternalFragments(playlistUrl)}"
+        return runDeduplicated(inFlightHlsMeasurement, hlsMeasurementCache, cacheKey) {
+            inspectHlsMediaPlaylistUncached(
+                playlistUrl = playlistUrl,
+                lines = lines,
+                knownBandwidthBps = knownBandwidthBps,
+                audioOnly = audioOnly,
+                referer = referer,
+                userAgent = userAgent
+            )
+        }
+    }
+
+    private fun inspectHlsMediaPlaylistUncached(
         playlistUrl: String,
         lines: List<String>,
         knownBandwidthBps: Long,
@@ -946,10 +1079,7 @@ class MediaStreamParser(private val client: OkHttpClient) {
         } else if (!isDrm && segmentEntries.isNotEmpty()) {
             val n = segmentEntries.size
             val sampleIndices = when {
-                n >= 14 -> listOf(0.06, 0.20, 0.34, 0.48, 0.62, 0.78, 0.92)
-                    .map { ((n - 1) * it).toInt().coerceIn(0, n - 1) }
-                    .distinct()
-                n >= 7 -> listOf(0.08, 0.28, 0.50, 0.72, 0.92)
+                n >= 10 -> listOf(0.16, 0.50, 0.84)
                     .map { ((n - 1) * it).toInt().coerceIn(0, n - 1) }
                     .distinct()
                 n >= 3 -> listOf(0, n / 2, n - 1).distinct()
@@ -1047,12 +1177,12 @@ class MediaStreamParser(private val client: OkHttpClient) {
         if (allTargets.isEmpty()) return Triple(videoVariants, audioVariants, false)
 
         val measurements = HashMap<String, HlsMediaPlaylistMeasurement>()
-        val executor = Executors.newFixedThreadPool(minOf(4, allTargets.size))
+        val executor = Executors.newFixedThreadPool(minOf(6, allTargets.size))
         try {
             val futures = allTargets.map { spec ->
                 spec.cleanUrl to executor.submit(Callable {
                     runCatching {
-                        val text = fetchText(spec.rawUrl, referer, userAgent)
+                        val text = fetchTextForProbe(spec.rawUrl, referer, userAgent)
                         if (!text.trimStart().startsWith("#EXTM3U")) {
                             null
                         } else {
@@ -1188,15 +1318,22 @@ class MediaStreamParser(private val client: OkHttpClient) {
             }
         }
 
+        var headCode = 0
+        var headTimedOut = false
         val headResult = try {
             val builder = applyHeaders(Request.Builder().url(url).head(), url, referer, userAgent)
-            client.newCall(builder.build()).execute().use { resp ->
+            probeHttpClient.newCall(builder.build()).execute().use { resp ->
+                headCode = resp.code
                 if (resp.isSuccessful) parseMime(resp.header("Content-Type")) else null
             }
+        } catch (_: java.io.InterruptedIOException) {
+            headTimedOut = true
+            null
         } catch (_: Exception) {
             null
         }
         if (headResult != null) return headResult
+        if (headTimedOut || headCode == 404 || headCode == 410) return null
 
         return try {
             val builder = applyHeaders(
@@ -1205,7 +1342,7 @@ class MediaStreamParser(private val client: OkHttpClient) {
                 referer,
                 userAgent
             )
-            client.newCall(builder.build()).execute().use { resp ->
+            probeHttpClient.newCall(builder.build()).execute().use { resp ->
                 if (resp.isSuccessful || resp.code == 206) parseMime(resp.header("Content-Type")) else null
             }
         } catch (_: Exception) {
@@ -1318,12 +1455,12 @@ class MediaStreamParser(private val client: OkHttpClient) {
         }
 
         if (format == "mpd") {
-            val xml = fetchText(streamUrl, referer, userAgent)
+            val xml = fetchTextForProbe(streamUrl, referer, userAgent)
             val inspected = inspectDashManifest(streamUrl, xml)
             return enrichDashInspectionFromNetwork(streamUrl, xml, inspected, referer, userAgent)
         }
 
-        val body = fetchText(streamUrl, referer, userAgent)
+        val body = fetchTextForProbe(streamUrl, referer, userAgent)
         if (!body.trimStart().startsWith("#EXTM3U")) {
             val size = probeContentLength(streamUrl, referer, userAgent)
             val h = inferHeightFromUrl(streamUrl)
@@ -1978,7 +2115,7 @@ class MediaStreamParser(private val client: OkHttpClient) {
         }
 
         if (format == "mpd") {
-            val xml = fetchText(streamUrl, referer, userAgent)
+            val xml = fetchTextForProbe(streamUrl, referer, userAgent)
             val inspected = inspectDashManifest(streamUrl, xml)
             val enriched = enrichDashInspectionFromNetwork(streamUrl, xml, inspected, referer, userAgent)
             return when (enriched) {
@@ -2005,7 +2142,7 @@ class MediaStreamParser(private val client: OkHttpClient) {
             }
         }
 
-        val body = fetchText(streamUrl, referer, userAgent)
+        val body = fetchTextForProbe(streamUrl, referer, userAgent)
         if (!body.trimStart().startsWith("#EXTM3U")) {
             val size = probeContentLength(streamUrl, referer, userAgent)
             return listOf(
@@ -3249,6 +3386,25 @@ class MediaStreamParser(private val client: OkHttpClient) {
             }
         }
 
+        val dashKey = stripInternalFragments(mpdUrl)
+        return runDeduplicated(inFlightDashInspection, dashInspectionCache, dashKey) {
+            enrichDashInspectionFromNetworkUncached(
+                mpdUrl = mpdUrl,
+                xmlContent = xmlContent,
+                initial = initial,
+                referer = referer,
+                userAgent = userAgent
+            )
+        }
+    }
+
+    private fun enrichDashInspectionFromNetworkUncached(
+        mpdUrl: String,
+        xmlContent: String,
+        initial: StreamInspectionResult,
+        referer: String?,
+        userAgent: String?
+    ): StreamInspectionResult {
         val measuredByRepId = HashMap<String, Pair<Long, Long>>() // repId -> (bytes, bps)
         val initialVariants = when (initial) {
             is StreamInspectionResult.MasterVariants -> initial.variants + initial.audioVariants
@@ -3273,50 +3429,64 @@ class MediaStreamParser(private val client: OkHttpClient) {
                     .distinctBy { extractInternalFragments(it.targetUrl).second ?: it.targetUrl }
             else -> initialVariants.take(8)
         }
-        for (opt in targetsToProbe) {
-            val repId = extractInternalFragments(opt.targetUrl).second
-            val parsed = runCatching {
-                parseDashMpd(
-                    mpdUrl = mpdUrl,
-                    xmlContent = xmlContent,
-                    preferAudio = opt.height == 0 && opt.audioBitrateKbps > 0,
-                    preferredRepId = repId,
-                    pairedAudioUrl = null,
-                    referer = referer,
-                    userAgent = userAgent
-                )
-            }.getOrNull()
-            val measuredBytes = when (parsed) {
-                is ParsedPlaylist.DashMedia -> {
-                    val segs = parsed.segmentUrls
-                    if (segs.isNotEmpty()) {
-                        val n = segs.size
-                        val sampleIndices = when {
-                            n >= 14 -> listOf(0.06, 0.25, 0.50, 0.75, 0.92)
-                                .map { ((n - 1) * it).toInt().coerceIn(0, n - 1) }
-                                .distinct()
-                            n >= 3 -> listOf(0, n / 2, n - 1).distinct()
-                            else -> segs.indices.toList()
+        if (targetsToProbe.isNotEmpty()) {
+            val executor = Executors.newFixedThreadPool(minOf(6, targetsToProbe.size))
+            try {
+                val futures = targetsToProbe.map { opt ->
+                    executor.submit(Callable {
+                        val repId = extractInternalFragments(opt.targetUrl).second
+                        val parsed = runCatching {
+                            parseDashMpd(
+                                mpdUrl = mpdUrl,
+                                xmlContent = xmlContent,
+                                preferAudio = opt.height == 0 && opt.audioBitrateKbps > 0,
+                                preferredRepId = repId,
+                                pairedAudioUrl = null,
+                                referer = referer,
+                                userAgent = userAgent
+                            )
+                        }.getOrNull()
+                        val measuredBytes = when (parsed) {
+                            is ParsedPlaylist.DashMedia -> {
+                                val segs = parsed.segmentUrls
+                                if (segs.isNotEmpty()) {
+                                    val n = segs.size
+                                    val sampleIndices = when {
+                                        n >= 10 -> listOf(0.16, 0.50, 0.84)
+                                            .map { ((n - 1) * it).toInt().coerceIn(0, n - 1) }
+                                            .distinct()
+                                        n >= 3 -> listOf(0, n / 2, n - 1).distinct()
+                                        else -> segs.indices.toList()
+                                    }
+                                    val probeUrls = sampleIndices.map { segs[it] } +
+                                        listOfNotNull(parsed.initUrl)
+                                    val lens = probeContentLengthsConcurrently(probeUrls, referer, userAgent)
+                                    val validSegLens = sampleIndices.indices.mapNotNull { idx -> lens.getOrNull(idx)?.takeIf { it > 0L } }
+                                    val initLen = if (parsed.initUrl != null) lens.getOrElse(sampleIndices.size) { 0L } else 0L
+                                    if (validSegLens.isNotEmpty()) {
+                                        val avgSegBytes = validSegLens.average()
+                                        (avgSegBytes * n).toLong() + initLen
+                                    } else 0L
+                                } else 0L
+                            }
+                            is ParsedPlaylist.DirectMedia -> {
+                                runCatching { probeContentLength(parsed.url, referer, userAgent) }.getOrDefault(0L)
+                            }
+                            else -> 0L
                         }
-                        val probeUrls = sampleIndices.map { segs[it] } +
-                            listOfNotNull(parsed.initUrl)
-                        val lens = probeContentLengthsConcurrently(probeUrls, referer, userAgent)
-                        val validSegLens = sampleIndices.indices.mapNotNull { idx -> lens.getOrNull(idx)?.takeIf { it > 0L } }
-                        val initLen = if (parsed.initUrl != null) lens.getOrElse(sampleIndices.size) { 0L } else 0L
-                        if (validSegLens.isNotEmpty()) {
-                            val avgSegBytes = validSegLens.average()
-                            (avgSegBytes * n).toLong() + initLen
-                        } else 0L
-                    } else 0L
+                        if (measuredBytes > 0L && repId != null) {
+                            val bps = if (opt.durationSec > 0.1) ((measuredBytes * 8.0) / opt.durationSec).toLong() else opt.bandwidthBps
+                            repId to (measuredBytes to bps)
+                        } else null
+                    })
                 }
-                is ParsedPlaylist.DirectMedia -> {
-                    runCatching { probeContentLength(parsed.url, referer, userAgent) }.getOrDefault(0L)
+                futures.forEach { f ->
+                    runCatching { f.get() }.getOrNull()?.let { (id, pair) ->
+                        measuredByRepId[id] = pair
+                    }
                 }
-                else -> 0L
-            }
-            if (measuredBytes > 0L && repId != null) {
-                val bps = if (opt.durationSec > 0.1) ((measuredBytes * 8.0) / opt.durationSec).toLong() else opt.bandwidthBps
-                measuredByRepId[repId] = measuredBytes to bps
+            } finally {
+                executor.shutdownNow()
             }
         }
 

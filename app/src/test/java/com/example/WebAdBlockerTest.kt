@@ -1,0 +1,29 @@
+package com.example
+
+import com.example.download.WebAdBlocker
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertTrue
+import org.junit.Test
+import org.junit.runner.RunWith
+import org.robolectric.RobolectricTestRunner
+import org.robolectric.annotation.Config
+
+@RunWith(RobolectricTestRunner::class)
+@Config(sdk = [36])
+class WebAdBlockerTest {
+
+    @Test
+    fun blocksYandexAndGlobalAdRequestsButAllowsMainPagesAuthAndMedia() {
+        assertTrue(WebAdBlocker.isAdOrTrackerRequest("https://an.yandex.ru/meta/12345", isMainFrame = false))
+        assertTrue(WebAdBlocker.isAdOrTrackerRequest("https://ads.adfox.ru/2468/getCode", isMainFrame = false))
+        assertTrue(WebAdBlocker.isAdOrTrackerRequest("https://yastatic.net/pcode/adfox/loader.js", isMainFrame = false))
+        assertTrue(WebAdBlocker.isAdOrTrackerRequest("https://avatars.mds.yandex.net/get-direct/123/orig", isMainFrame = false))
+        assertTrue(WebAdBlocker.isAdOrTrackerRequest("https://securepubads.g.doubleclick.net/gampad/ads", isMainFrame = false))
+
+        assertFalse(WebAdBlocker.isAdOrTrackerRequest("https://www.kinopoisk.ru/film/1316601/", isMainFrame = true))
+        assertFalse(WebAdBlocker.isAdOrTrackerRequest("https://passport.yandex.ru/auth?retpath=https://hd.kinopoisk.ru", isMainFrame = false))
+        assertFalse(WebAdBlocker.isAdOrTrackerRequest("https://avatars.mds.yandex.net/get-kinopoisk-image/12345/orig", isMainFrame = false))
+        assertFalse(WebAdBlocker.isAdOrTrackerRequest("https://strm-playlists.kp.yandex.net/vod/master.m3u8", isMainFrame = false))
+        assertFalse(WebAdBlocker.isAdOrTrackerRequest("https://yastatic.net/s3/kinopoisk-frontend/app.css", isMainFrame = false, customIgnorePatterns = listOf(".css", "doubleclick.net")))
+    }
+}
