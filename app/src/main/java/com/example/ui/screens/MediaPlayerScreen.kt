@@ -64,6 +64,7 @@ import androidx.media3.exoplayer.ExoPlayer
 import com.example.data.local.DownloadTaskEntity
 import com.example.data.local.MediaOutputType
 import com.example.download.MediaStoreSaver
+import com.example.ui.i18n.LocalAppStrings
 import com.example.ui.theme.CyanAccent
 import com.example.ui.theme.DarkBackground
 import com.example.ui.theme.DarkSurfaceElevated
@@ -85,6 +86,7 @@ fun MediaPlayerScreen(
     BackHandler(onBack = onBack)
 
     val context = androidx.compose.ui.platform.LocalContext.current
+    val strings = LocalAppStrings.current
     val isAudio = media.outputType == MediaOutputType.AUDIO.name
     val exoPlayer = remember(media.id) { ExoPlayer.Builder(context).build() }
     var isPrepared by remember { mutableStateOf(false) }
@@ -135,27 +137,27 @@ fun MediaPlayerScreen(
             }
 
             override fun onPlayerError(error: PlaybackException) {
-                playerError = "Playback error (${error.errorCodeName}) — fișier invalid (${MediaStoreSaver.formatFileSize(media.totalBytes)})."
+                playerError = "${strings.playerInvalidFilePrefix} (${error.errorCodeName}) — ${MediaStoreSaver.formatFileSize(media.totalBytes)}."
             }
         }
         exoPlayer.addListener(listener)
 
         try {
             if (media.totalBytes in 1L..2048L && media.durationMs == 0L) {
-                playerError = "Fișierul este corupt sau incomplet (${MediaStoreSaver.formatFileSize(media.totalBytes)}). Șterge-l și descarcă din nou după ce pornești redarea în browser."
+                playerError = "${strings.playerCorruptFile} (${MediaStoreSaver.formatFileSize(media.totalBytes)})."
             } else {
                 val localPath = media.localFilePath?.takeIf { File(it).exists() }
                 val mediaUri = when {
                     localPath != null -> Uri.fromFile(File(localPath))
                     !media.mediaStoreUri.isNullOrBlank() -> Uri.parse(media.mediaStoreUri)
-                    else -> throw IllegalStateException("Media file path not found")
+                    else -> throw IllegalStateException(strings.playerFileNotFound)
                 }
                 exoPlayer.setMediaItem(MediaItem.fromUri(mediaUri))
                 exoPlayer.playWhenReady = true
                 exoPlayer.prepare()
             }
         } catch (e: Exception) {
-            playerError = e.message ?: "Unable to open media file"
+            playerError = e.message ?: strings.playerUnableToOpen
         }
 
         onDispose {
@@ -183,7 +185,7 @@ fun MediaPlayerScreen(
                 onClick = onBack,
                 modifier = Modifier.testTag("player_back_button")
             ) {
-                Icon(Icons.AutoMirrored.Filled.ArrowBack, contentDescription = "Back", tint = Color.White)
+                Icon(Icons.AutoMirrored.Filled.ArrowBack, contentDescription = strings.back, tint = Color.White)
             }
             Text(
                 text = media.title,
@@ -195,7 +197,7 @@ fun MediaPlayerScreen(
             )
             if (media.mediaStoreUri != null) {
                 IconButton(onClick = onShare) {
-                    Icon(Icons.Filled.Share, contentDescription = "Share media", tint = Color.White)
+                    Icon(Icons.Filled.Share, contentDescription = strings.share, tint = Color.White)
                 }
             }
         }
@@ -323,7 +325,7 @@ fun MediaPlayerScreen(
                             }
                         }
                     ) {
-                        Icon(Icons.Filled.Replay10, contentDescription = "Back 10s", tint = Color.White)
+                        Icon(Icons.Filled.Replay10, contentDescription = strings.playbackBack10s, tint = Color.White)
                     }
 
                     Surface(
@@ -347,7 +349,7 @@ fun MediaPlayerScreen(
                         ) {
                             Icon(
                                 imageVector = if (isPlaying) Icons.Filled.Pause else Icons.Filled.PlayArrow,
-                                contentDescription = if (isPlaying) "Pause" else "Play",
+                                contentDescription = if (isPlaying) strings.pause else strings.play,
                                 tint = Color.White,
                                 modifier = Modifier.size(32.dp)
                             )
@@ -363,7 +365,7 @@ fun MediaPlayerScreen(
                             }
                         }
                     ) {
-                        Icon(Icons.Filled.Forward10, contentDescription = "Forward 10s", tint = Color.White)
+                        Icon(Icons.Filled.Forward10, contentDescription = strings.playbackForward10s, tint = Color.White)
                     }
 
                     Spacer(Modifier.width(48.dp))

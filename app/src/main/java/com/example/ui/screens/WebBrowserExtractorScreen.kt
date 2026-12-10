@@ -893,7 +893,7 @@ fun WebBrowserExtractorScreen(
                 ) {
                     Icon(
                         imageVector = Icons.AutoMirrored.Filled.ArrowBack,
-                        contentDescription = "Back",
+                        contentDescription = strings.back,
                         tint = Color.White
                     )
                 }
@@ -955,7 +955,7 @@ fun WebBrowserExtractorScreen(
                 ) {
                     Icon(
                         imageVector = Icons.Filled.Refresh,
-                        contentDescription = "Reload",
+                        contentDescription = strings.reload,
                         tint = Color.White
                     )
                 }
@@ -1439,9 +1439,14 @@ fun WebBrowserExtractorScreen(
                             } else {
                                 ""
                             }
+                            val matchedAudioTrack = stream.availableAudioTracks.firstOrNull {
+                                !stream.pairedAudioUrl.isNullOrBlank() && it.targetUrl == stream.pairedAudioUrl
+                            } ?: stream.availableAudioTracks.firstOrNull()
                             val audioSizeBytes = when {
                                 stream.isDrmProtected -> 0L
                                 stream.isAudioOnly && stream.sizeBytes > 0L -> stream.sizeBytes
+                                matchedAudioTrack != null && matchedAudioTrack.contentLengthBytes > 0L ->
+                                    matchedAudioTrack.contentLengthBytes
                                 stream.audioBitrateKbps > 0 && stream.durationSec > 0.0 ->
                                     ((stream.audioBitrateKbps * 1000.0 * stream.durationSec) / 8.0).toLong()
                                 else -> 0L

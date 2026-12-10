@@ -136,7 +136,7 @@ fun LibraryScreen(
                     ) {
                         Icon(
                             imageVector = Icons.Filled.Refresh,
-                            contentDescription = "Refresh library",
+                            contentDescription = strings.refreshLibrary,
                             tint = TextSecondary
                         )
                     }
@@ -267,7 +267,7 @@ private fun LibraryMediaRow(
     }
 
     val dateFormatted = remember(item.completedAt, item.createdAt) {
-        val sdf = SimpleDateFormat("yyyy-MM-dd HH:mm:ss", Locale.getDefault())
+        val sdf = SimpleDateFormat("yyyy-MM-dd HH:mm", Locale.getDefault())
         sdf.format(Date(item.completedAt ?: item.createdAt))
     }
 
@@ -324,24 +324,29 @@ private fun LibraryMediaRow(
             Spacer(Modifier.height(6.dp))
             Row(
                 modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.SpaceBetween
+                horizontalArrangement = Arrangement.spacedBy(10.dp),
+                verticalAlignment = Alignment.CenterVertically
             ) {
                 Text(
-                    text = "${MediaStoreSaver.formatFileSize(item.totalBytes)}   ${MediaStoreSaver.formatDuration(item.durationMs)}",
+                    text = "${MediaStoreSaver.formatFileSize(item.totalBytes)} • ${MediaStoreSaver.formatDuration(item.durationMs)}",
                     style = MaterialTheme.typography.labelSmall,
-                    color = TextSecondary
+                    color = TextSecondary,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                    modifier = Modifier.weight(1f)
                 )
                 Text(
                     text = dateFormatted,
                     style = MaterialTheme.typography.labelSmall,
-                    color = TextMuted
+                    color = TextMuted,
+                    maxLines = 1
                 )
             }
         }
 
         Box {
             IconButton(onClick = { menuExpanded = true }) {
-                Icon(Icons.Filled.MoreVert, contentDescription = "More options", tint = TextSecondary)
+                Icon(Icons.Filled.MoreVert, contentDescription = strings.moreOptions, tint = TextSecondary)
             }
             DropdownMenu(
                 expanded = menuExpanded,

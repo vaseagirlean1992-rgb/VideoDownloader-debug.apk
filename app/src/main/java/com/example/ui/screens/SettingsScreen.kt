@@ -30,8 +30,6 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.ArrowBack
 import androidx.compose.material.icons.filled.Add
 import androidx.compose.material.icons.filled.Delete
-import androidx.compose.material.icons.filled.Language
-import androidx.compose.material.icons.filled.Search
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
@@ -60,6 +58,7 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import com.example.data.local.IgnoreRuleEntity
 import com.example.data.settings.DownloaderSettings
+import com.example.ui.components.LanguagePickerDialog
 import com.example.ui.i18n.AppLanguage
 import com.example.ui.i18n.LocalAppStrings
 import com.example.ui.theme.DarkBackground
@@ -120,7 +119,7 @@ fun SettingsScreen(
                 ) {
                     Icon(
                         imageVector = Icons.AutoMirrored.Filled.ArrowBack,
-                        contentDescription = "Back",
+                        contentDescription = strings.back,
                         tint = Color.White
                     )
                 }
@@ -149,9 +148,16 @@ fun SettingsScreen(
                 SectionHeader(strings.sectionGeneral)
 
                 val activeLanguage = AppLanguage.fromCode(settings.languageCode)
+                val activeLanguageSubtitle = if (activeLanguage == AppLanguage.SYSTEM) {
+                    strings.systemDefaultLabel
+                } else if (activeLanguage.nativeName != activeLanguage.englishName) {
+                    "${activeLanguage.nativeName} (${activeLanguage.englishName})"
+                } else {
+                    activeLanguage.nativeName
+                }
                 SettingsClickItem(
                     title = strings.languageTitle,
-                    subtitle = "${activeLanguage.nativeName} (${activeLanguage.englishName})",
+                    subtitle = activeLanguageSubtitle,
                     onClick = { showLanguageDialog = true },
                     testTag = "settings_language"
                 )
@@ -206,14 +212,14 @@ fun SettingsScreen(
 
                 SettingsClickItem(
                     title = strings.predefinedIgnoreTitle,
-                    subtitle = "${ignoreRules.count { it.isPredefined && it.isEnabled }} active filters",
+                    subtitle = "${ignoreRules.count { it.isPredefined && it.isEnabled }} ${strings.activeFiltersCountSuffix}",
                     onClick = { showPredefinedIgnoreDialog = true },
                     testTag = "settings_predefined_ignore"
                 )
 
                 SettingsClickItem(
                     title = strings.customIgnoreTitle,
-                    subtitle = "${ignoreRules.count { !it.isPredefined }} custom patterns",
+                    subtitle = "${ignoreRules.count { !it.isPredefined }} ${strings.customPatternsCountSuffix}",
                     onClick = { showCustomIgnoreDialog = true },
                     testTag = "settings_custom_ignore"
                 )
@@ -255,79 +261,10 @@ fun SettingsScreen(
     }
 
     if (showLanguageDialog) {
-        var searchQuery by remember { mutableStateOf("") }
-        val filteredLanguages = remember(searchQuery) {
-            if (searchQuery.isBlank()) {
-                AppLanguage.entries
-            } else {
-                AppLanguage.entries.filter {
-                    it.nativeName.contains(searchQuery, ignoreCase = true) ||
-                        it.englishName.contains(searchQuery, ignoreCase = true) ||
-                        it.code.contains(searchQuery, ignoreCase = true)
-                }
-            }
-        }
-        AlertDialog(
-            onDismissRequest = { showLanguageDialog = false },
-            icon = { Icon(Icons.Filled.Language, contentDescription = null, tint = MintSection) },
-            title = { Text(strings.selectLanguage) },
-            text = {
-                Column {
-                    OutlinedTextField(
-                        value = searchQuery,
-                        onValueChange = { searchQuery = it },
-                        placeholder = { Text(strings.searchLanguageHint) },
-                        leadingIcon = { Icon(Icons.Filled.Search, contentDescription = null) },
-                        singleLine = true,
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .testTag("language_search_input")
-                    )
-                    Spacer(Modifier.height(10.dp))
-                    LazyColumn(modifier = Modifier.heightIn(max = 340.dp)) {
-                        items(filteredLanguages, key = { it.code }) { lang ->
-                            Row(
-                                modifier = Modifier
-                                    .fillMaxWidth()
-                                    .clickable {
-                                        onUpdateLanguage(lang.code)
-                                        showLanguageDialog = false
-                                    }
-                                    .padding(vertical = 8.dp)
-                                    .testTag("language_option_${lang.code}"),
-                                verticalAlignment = Alignment.CenterVertically
-                            ) {
-                                RadioButton(
-                                    selected = settings.languageCode == lang.code,
-                                    onClick = {
-                                        onUpdateLanguage(lang.code)
-                                        showLanguageDialog = false
-                                    }
-                                )
-                                Spacer(Modifier.width(8.dp))
-                                Column {
-                                    Text(
-                                        text = lang.nativeName,
-                                        style = MaterialTheme.typography.bodyLarge
-                                    )
-                                    if (lang.nativeName != lang.englishName) {
-                                        Text(
-                                            text = lang.englishName,
-                                            style = MaterialTheme.typography.bodySmall,
-                                            color = TextSecondary
-                                        )
-                                    }
-                                }
-                            }
-                        }
-                    }
-                }
-            },
-            confirmButton = {
-                TextButton(onClick = { showLanguageDialog = false }) {
-                    Text(strings.close)
-                }
-            }
+        LanguagePickerDialog(
+            selectedLanguageCode = settings.languageCode,
+            onSelectLanguage = onUpdateLanguage,
+            onDismiss = { showLanguageDialog = false }
         )
     }
 
@@ -450,7 +387,7 @@ fun SettingsScreen(
                         OutlinedTextField(
                             value = newPattern,
                             onValueChange = { newPattern = it },
-                            placeholder = { Text("e.g. adserver.com") },
+                            placeholder = { Text(strings.customPatternHint) },
                             singleLine = true,
                             modifier = Modifier.weight(1f)
                         )
@@ -462,12 +399,12 @@ fun SettingsScreen(
                                 }
                             }
                         ) {
-                            Icon(Icons.Filled.Add, contentDescription = "Add pattern")
+                            Icon(Icons.Filled.Add, contentDescription = strings.addPattern)
                         }
                     }
                     Spacer(Modifier.height(10.dp))
                     if (custom.isEmpty()) {
-                        Text("No custom patterns added yet.", color = TextSecondary)
+                        Text(strings.noCustomPatterns, color = TextSecondary)
                     } else {
                         LazyColumn(modifier = Modifier.heightIn(max = 220.dp)) {
                             items(custom, key = { it.id }) { rule ->
@@ -478,7 +415,7 @@ fun SettingsScreen(
                                 ) {
                                     Text(rule.pattern, modifier = Modifier.weight(1f))
                                     IconButton(onClick = { onDeleteCustomIgnoreRule(rule.id) }) {
-                                        Icon(Icons.Filled.Delete, contentDescription = "Delete rule")
+                                        Icon(Icons.Filled.Delete, contentDescription = strings.deleteRule)
                                     }
                                 }
                             }

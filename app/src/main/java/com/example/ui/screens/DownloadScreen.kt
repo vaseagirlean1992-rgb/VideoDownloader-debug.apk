@@ -116,7 +116,7 @@ fun DownloadScreen(
                 ) {
                     Icon(
                         imageVector = Icons.AutoMirrored.Filled.HelpOutline,
-                        contentDescription = "Battery optimization info",
+                        contentDescription = strings.batteryOptTitle,
                         tint = WarningOrange
                     )
                 }
@@ -208,11 +208,9 @@ fun DownloadScreen(
     if (showBatteryHelpDialog) {
         AlertDialog(
             onDismissRequest = { showBatteryHelpDialog = false },
-            title = { Text("Background Downloads & Battery") },
+            title = { Text(strings.batteryDialogTitle) },
             text = {
-                Text(
-                    "Android may throttle background network connections when battery optimization is strict. You can exempt Video Downloader in system battery settings for uninterrupted large downloads."
-                )
+                Text(strings.batteryDialogBody)
             },
             confirmButton = {
                 TextButton(
@@ -226,12 +224,12 @@ fun DownloadScreen(
                         }
                     }
                 ) {
-                    Text("Open Battery Settings")
+                    Text(strings.openBatterySettings)
                 }
             },
             dismissButton = {
                 TextButton(onClick = { showBatteryHelpDialog = false }) {
-                    Text("Close")
+                    Text(strings.close)
                 }
             }
         )

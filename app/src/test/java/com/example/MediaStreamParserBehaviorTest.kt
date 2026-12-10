@@ -2,7 +2,13 @@ package com.example
 
 import com.example.download.MediaStreamParser
 import com.example.download.ParsedPlaylist
+import com.example.download.StreamInspectionResult
+import okhttp3.Interceptor
+import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.OkHttpClient
+import okhttp3.Protocol
+import okhttp3.Response
+import okhttp3.ResponseBody.Companion.toResponseBody
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertTrue
 import org.junit.Test
@@ -236,5 +242,131 @@ class MediaStreamParserBehaviorTest {
         assertEquals("960p", top.titleLabel)
         // 9,102,336 bps * 5400s / 8 = 6,144,076,800 bytes (~5.7 GiB / ~6.14 GB)
         assertTrue(top.contentLengthBytes > 6_000_000_000L)
+    }
+
+    @Test
+    fun inspectDetectedStream_measuresRealVbrHlsSegmentsPlusPairedAudioInsteadOfPeakBandwidth() {
+        // Simulate a ~114-minute movie (1140 * 6s = 6840s) with peak BANDWIDTH=9.1 Mbps (~7.2 GiB)
+        // whose actual fMP4 video segments average 2.75 MB/6s (~3.1 GB total with 192k audio)
+        val masterM3u8 = """
+            #EXTM3U
+            #EXT-X-MEDIA:TYPE=AUDIO,GROUP-ID="aud",NAME="Русский",LANGUAGE="ru",DEFAULT=YES,AUTOSELECT=YES,URI="https://cdn.example.com/audio_ru.m3u8"
+            #EXT-X-STREAM-INF:BANDWIDTH=9100000,RESOLUTION=1920x804,AUDIO="aud"
+            https://cdn.example.com/video_804p.m3u8
+        """.trimIndent()
+
+        val videoChild = buildString {
+            appendLine("#EXTM3U")
+            appendLine("#EXT-X-TARGETDURATION:6")
+            appendLine("#EXT-X-MAP:URI=\"https://cdn.example.com/v_init.mp4\"")
+            for (i in 0 until 1140) {
+                appendLine("#EXTINF:6.0,")
+                appendLine("https://cdn.example.com/v_seg_$i.m4s")
+            }
+            appendLine("#EXT-X-ENDLIST")
+        }
+
+        val audioChild = buildString {
+            appendLine("#EXTM3U")
+            appendLine("#EXT-X-TARGETDURATION:6")
+            appendLine("#EXT-X-MAP:URI=\"https://cdn.example.com/a_init.mp4\"")
+            for (i in 0 until 1140) {
+                appendLine("#EXTINF:6.0,")
+                appendLine("https://cdn.example.com/a_seg_$i.m4s")
+            }
+            appendLine("#EXT-X-ENDLIST")
+        }
+
+        val interceptor = Interceptor { chain ->
+            val req = chain.request()
+            val url = req.url.toString()
+            when {
+                url.endsWith("master.m3u8") -> Response.Builder()
+                    .request(req).protocol(Protocol.HTTP_1_1).code(200).message("OK")
+                    .body(masterM3u8.toResponseBody("application/vnd.apple.mpegurl".toMediaType()))
+                    .build()
+                url.endsWith("video_804p.m3u8") -> Response.Builder()
+                    .request(req).protocol(Protocol.HTTP_1_1).code(200).message("OK")
+                    .body(videoChild.toResponseBody("application/vnd.apple.mpegurl".toMediaType()))
+                    .build()
+                url.endsWith("audio_ru.m3u8") -> Response.Builder()
+                    .request(req).protocol(Protocol.HTTP_1_1).code(200).message("OK")
+                    .body(audioChild.toResponseBody("application/vnd.apple.mpegurl".toMediaType()))
+                    .build()
+                url.contains("v_init.mp4") || url.contains("a_init.mp4") -> Response.Builder()
+                    .request(req).protocol(Protocol.HTTP_1_1).code(200).message("OK")
+                    .header("Content-Length", "1024")
+                    .body(ByteArray(0).toResponseBody("video/mp4".toMediaType()))
+                    .build()
+                url.contains("v_seg_") -> Response.Builder()
+                    .request(req).protocol(Protocol.HTTP_1_1).code(200).message("OK")
+                    .header("Content-Length", "2750000")
+                    .body(ByteArray(0).toResponseBody("video/mp4".toMediaType()))
+                    .build()
+                url.contains("a_seg_") -> Response.Builder()
+                    .request(req).protocol(Protocol.HTTP_1_1).code(200).message("OK")
+                    .header("Content-Length", "144000")
+                    .body(ByteArray(0).toResponseBody("audio/mp4".toMediaType()))
+                    .build()
+                else -> Response.Builder()
+                    .request(req).protocol(Protocol.HTTP_1_1).code(404).message("Not Found")
+                    .body(ByteArray(0).toResponseBody(null))
+                    .build()
+            }
+        }
+        val mockedParser = MediaStreamParser(OkHttpClient.Builder().addInterceptor(interceptor).build())
+        val result = mockedParser.inspectDetectedStream("https://cdn.example.com/master.m3u8")
+        assertTrue(result is StreamInspectionResult.MasterVariants)
+        val mv = result as StreamInspectionResult.MasterVariants
+        val videoOpt = mv.variants.first()
+        assertTrue(videoOpt.isMeasuredSize)
+        assertEquals(804, videoOpt.height)
+        // Video (~3.135 GB decimal / 2.92 GiB) + Audio (~164 MB decimal / 156 MiB) = ~3.07 GiB (between 2.9 GiB and 3.4 GiB), NOT 7.2 GiB
+        assertTrue(videoOpt.contentLengthBytes in 3_100_000_000L..3_650_000_000L)
+
+        val qualityOpts = mockedParser.probeAvailableQualities("https://cdn.example.com/master.m3u8", preferAudio = false)
+        assertEquals(videoOpt.contentLengthBytes, qualityOpts.first().contentLengthBytes)
+    }
+
+    @Test
+    fun inspectDetectedStream_prefersAverageBandwidthWhenSegmentHeadUnavailable() {
+        val masterM3u8 = """
+            #EXTM3U
+            #EXT-X-STREAM-INF:BANDWIDTH=9200000,AVERAGE-BANDWIDTH=3800000,RESOLUTION=1920x1080
+            https://cdn.example.com/v1080.m3u8
+        """.trimIndent()
+        val child = buildString {
+            appendLine("#EXTM3U")
+            for (i in 0 until 600) {
+                appendLine("#EXTINF:10.0,")
+                appendLine("https://cdn.example.com/seg_$i.ts")
+            }
+            appendLine("#EXT-X-ENDLIST")
+        }
+        val interceptor = Interceptor { chain ->
+            val req = chain.request()
+            val url = req.url.toString()
+            when {
+                url.endsWith("master.m3u8") -> Response.Builder()
+                    .request(req).protocol(Protocol.HTTP_1_1).code(200).message("OK")
+                    .body(masterM3u8.toResponseBody("application/vnd.apple.mpegurl".toMediaType()))
+                    .build()
+                url.endsWith("v1080.m3u8") -> Response.Builder()
+                    .request(req).protocol(Protocol.HTTP_1_1).code(200).message("OK")
+                    .body(child.toResponseBody("application/vnd.apple.mpegurl".toMediaType()))
+                    .build()
+                else -> Response.Builder()
+                    .request(req).protocol(Protocol.HTTP_1_1).code(405).message("Method Not Allowed")
+                    .body(ByteArray(0).toResponseBody(null))
+                    .build()
+            }
+        }
+        val mockedParser = MediaStreamParser(OkHttpClient.Builder().addInterceptor(interceptor).build())
+        val result = mockedParser.inspectDetectedStream("https://cdn.example.com/master.m3u8")
+        assertTrue(result is StreamInspectionResult.MasterVariants)
+        val top = (result as StreamInspectionResult.MasterVariants).variants.first()
+        assertEquals(3_800_000L, top.bandwidthBps)
+        // 3,800,000 bps * 6000s / 8 = 2,850,000,000 bytes (NOT ~6.9e9 from peak BANDWIDTH=9200000)
+        assertEquals(2_850_000_000L, top.contentLengthBytes)
     }
 }

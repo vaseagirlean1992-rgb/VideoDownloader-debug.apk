@@ -82,6 +82,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     private val seenStreamUrls = ConcurrentHashMap.newKeySet<String>()
     private val expandedMasterUrls = ConcurrentHashMap.newKeySet<String>()
     private val variantMetadataMap = ConcurrentHashMap<String, StreamQualityOption>()
+    private val measuredTrackBytesMap = ConcurrentHashMap<String, Long>()
     private var allPickerVideoVariants: List<StreamQualityOption> = emptyList()
 
     fun setUrlInput(value: String) {
@@ -766,6 +767,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         seenStreamUrls.clear()
         expandedMasterUrls.clear()
         variantMetadataMap.clear()
+        measuredTrackBytesMap.clear()
         _rawDetectedStreams.value = emptyList()
         _browserTitle.value = ""
     }
@@ -883,12 +885,23 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 }
                 val bestDuration = pool.maxOfOrNull { it.durationSec } ?: rep.durationSec
                 val bestAudioKbps = pool.maxOfOrNull { it.audioBitrateKbps } ?: rep.audioBitrateKbps
-                val bestSizeBytes = rep.sizeBytes.takeIf { it > 0L }
+                val bestAudioStream = audioMembers.maxByOrNull {
+                    it.audioBitrateKbps.toLong().coerceAtLeast(it.bandwidthBps)
+                }
+                val rawBestSize = rep.sizeBytes.takeIf { it > 0L }
                     ?: videoMembers.maxOfOrNull { it.sizeBytes }
                     ?: audioMembers.maxOfOrNull { it.sizeBytes }
                     ?: 0L
-                val bestAudioStream = audioMembers.maxByOrNull {
-                    it.audioBitrateKbps.toLong().coerceAtLeast(it.bandwidthBps)
+                val bestSizeBytes = if (!useAudioRep &&
+                    rep.pairedAudioUrl.isNullOrBlank() &&
+                    rep.audioBitrateKbps == 0 &&
+                    bestAudioStream != null &&
+                    rawBestSize > 0L &&
+                    bestAudioStream.sizeBytes > 0L
+                ) {
+                    rawBestSize + bestAudioStream.sizeBytes
+                } else {
+                    rawBestSize
                 }
                 val directAudioOptions = audioMembers.map { aud ->
                     val safeLang = aud.audioLanguage.takeUnless { MediaStreamParser.isStreamProfileNotLanguage(it) }.orEmpty()
@@ -1294,6 +1307,9 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                         }
                         result.audioVariants.forEach { audioVar ->
                             variantMetadataMap[audioVar.targetUrl] = audioVar
+                            if (audioVar.isMeasuredSize && audioVar.contentLengthBytes > 0L) {
+                                measuredTrackBytesMap[audioVar.targetUrl] = audioVar.contentLengthBytes
+                            }
                         }
                         val bestAudioOption = result.audioVariants.firstOrNull()
                         val bestAudioFromMaster = bestAudioOption?.audioBitrateKbps ?: 0
@@ -1316,10 +1332,10 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                                         variant.audioBitrateKbps > 0 -> variant.audioBitrateKbps
                                         else -> bestAudioFromMaster
                                     }
-                                    if (resolvedAudioKbps == 0 && !pairedAudio.isNullOrBlank()) {
+                                    if ((resolvedAudioKbps == 0 || bestAudioOption?.isMeasuredSize != true) && !pairedAudio.isNullOrBlank()) {
                                         pairedAudioUrlsToProbe.add(pairedAudio)
                                     }
-                                    if ((resolvedAudioKbps == 0 && pairedAudio.isNullOrBlank()) || variant.contentLengthBytes == 0L) {
+                                    if ((resolvedAudioKbps == 0 && pairedAudio.isNullOrBlank()) || !variant.isMeasuredSize || variant.contentLengthBytes == 0L) {
                                         variantsToProbeAudio.add(variant.targetUrl to variant.bandwidthBps)
                                     }
                                     val masterParentLang = current.firstOrNull { it.url == resourceUrl }?.audioLanguage.orEmpty()
@@ -1402,6 +1418,9 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                                         null
                                     }
                                     if (single != null && (single.audioBitrateKbps > 0 || single.sizeBytes > 0L || single.durationSec > 0.0)) {
+                                        if (single.sizeBytes > 0L && single.isMeasuredSize) {
+                                            measuredTrackBytesMap[audioUrl] = single.sizeBytes
+                                        }
                                         _rawDetectedStreams.update { cur ->
                                             sortStreams(
                                                 cur.map { item ->
@@ -1422,10 +1441,22 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                                                                 qualityLabel = newLabel
                                                             )
                                                         }
-                                                        item.pairedAudioUrl == audioUrl -> item.copy(
-                                                            audioBitrateKbps = if (single.audioBitrateKbps > 0) single.audioBitrateKbps else item.audioBitrateKbps,
-                                                            durationSec = if (single.durationSec > 0.0 && item.durationSec == 0.0) single.durationSec else item.durationSec
-                                                        )
+                                                        item.pairedAudioUrl == audioUrl -> {
+                                                            val updatedTracks = item.availableAudioTracks.map { trk ->
+                                                                if (trk.targetUrl == audioUrl && single.sizeBytes > 0L) {
+                                                                    trk.copy(
+                                                                        contentLengthBytes = single.sizeBytes,
+                                                                        audioBitrateKbps = single.audioBitrateKbps.takeIf { it > 0 } ?: trk.audioBitrateKbps,
+                                                                        isMeasuredSize = single.isMeasuredSize
+                                                                    )
+                                                                } else trk
+                                                            }
+                                                            item.copy(
+                                                                audioBitrateKbps = if (single.audioBitrateKbps > 0) single.audioBitrateKbps else item.audioBitrateKbps,
+                                                                durationSec = if (single.durationSec > 0.0 && item.durationSec == 0.0) single.durationSec else item.durationSec,
+                                                                availableAudioTracks = updatedTracks
+                                                            )
+                                                        }
                                                         else -> item
                                                     }
                                                 }
@@ -1449,13 +1480,31 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                                         null
                                     }
                                     if (single != null && (single.audioBitrateKbps > 0 || single.sizeBytes > 0L || single.durationSec > 0.0)) {
+                                        val alreadyMeasuredFromMaster = variantMetadataMap[variantUrl]?.isMeasuredSize == true
                                         _rawDetectedStreams.update { cur ->
                                             sortStreams(
                                                 cur.map { item ->
                                                     if (item.url == variantUrl) {
+                                                        val updatedSize = when {
+                                                            alreadyMeasuredFromMaster && item.sizeBytes > 0L -> item.sizeBytes
+                                                            single.sizeBytes > 0L && single.isMeasuredSize -> {
+                                                                measuredTrackBytesMap[variantUrl] = single.sizeBytes
+                                                                val pairedBytes = if (!item.pairedAudioUrl.isNullOrBlank()) {
+                                                                    measuredTrackBytesMap[item.pairedAudioUrl]
+                                                                        ?: item.availableAudioTracks.firstOrNull { it.targetUrl == item.pairedAudioUrl }?.contentLengthBytes?.takeIf { it > 0L }
+                                                                        ?: if (item.audioBitrateKbps > 0 && single.durationSec > 0.0) {
+                                                                            ((item.audioBitrateKbps * 1000.0 * single.durationSec) / 8.0).toLong()
+                                                                        } else 0L
+                                                                } else 0L
+                                                                single.sizeBytes + pairedBytes
+                                                            }
+                                                            item.sizeBytes > 0L -> item.sizeBytes
+                                                            else -> single.sizeBytes
+                                                        }
                                                         item.copy(
                                                             audioBitrateKbps = if (single.audioBitrateKbps > 0) single.audioBitrateKbps else item.audioBitrateKbps,
-                                                            sizeBytes = if (single.sizeBytes > 0L) single.sizeBytes else item.sizeBytes,
+                                                            bandwidthBps = if (!alreadyMeasuredFromMaster && single.isMeasuredSize && single.bandwidthBps > 0L) single.bandwidthBps else item.bandwidthBps,
+                                                            sizeBytes = updatedSize,
                                                             durationSec = if (single.durationSec > 0.0) single.durationSec else item.durationSec
                                                         )
                                                     } else item

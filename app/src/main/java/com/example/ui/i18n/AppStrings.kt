@@ -151,7 +151,33 @@ data class AppStrings(
     val downloadedLabel: String = "Downloaded:",
     val segmentsLabel: String = "segments",
     val drmProtectedHint: String = "DRM protected",
-    val drmProtectedToast: String = "This stream uses hardware Widevine DRM protection and cannot be downloaded."
+    val drmProtectedToast: String = "This stream uses hardware Widevine DRM protection and cannot be downloaded.",
+    val systemDefaultLabel: String = "System Default",
+    val activeFiltersCountSuffix: String = "active filters",
+    val customPatternsCountSuffix: String = "custom patterns",
+    val customPatternHint: String = "e.g. adserver.com",
+    val noCustomPatterns: String = "No custom patterns added yet.",
+    val directUrlPlaceholder: String = "https://.../playlist.m3u8 or .mp4 / .mp3",
+    val helpStep1: String = "1. Press Play inside the In-App Browser: Many websites only load the .m3u8, .mp4, or .mp3 stream URL after you tap Play on the video or track.",
+    val helpStep2: String = "2. DRM-Protected Streaming Services: Paid platforms such as Netflix, Kinopoisk HD, Ivi, Okko, Wink, Megogo, and Spotify often encrypt streams with Widevine/CENC DRM. DRM-protected streams cannot be decrypted or saved offline, while non-DRM trailers, open streams, podcasts, and direct links download normally.",
+    val helpStep3: String = "3. Expired Token Links: If an .m3u8 link expired, re-open the webpage in the browser extractor to capture a fresh stream link.",
+    val batteryDialogTitle: String = "Background Downloads & Battery",
+    val batteryDialogBody: String = "Android may throttle background network connections when battery optimization is strict. You can exempt Video Downloader in system battery settings for uninterrupted large downloads.",
+    val openBatterySettings: String = "Open Battery Settings",
+    val playerInvalidFilePrefix: String = "Playback error",
+    val playerCorruptFile: String = "The file is corrupted or incomplete",
+    val playerFileNotFound: String = "Media file path not found",
+    val playerUnableToOpen: String = "Unable to open media file",
+    val back: String = "Back",
+    val reload: String = "Reload",
+    val moreOptions: String = "More options",
+    val refreshLibrary: String = "Refresh library",
+    val clearUrl: String = "Clear URL",
+    val pasteUrl: String = "Paste URL",
+    val addPattern: String = "Add pattern",
+    val deleteRule: String = "Delete rule",
+    val playbackBack10s: String = "Back 10s",
+    val playbackForward10s: String = "Forward 10s"
 ) {
     fun describeHeight(height: Int): String {
         return when {
@@ -205,11 +231,7 @@ val LocalAppStrings = staticCompositionLocalOf { AppStrings() }
 
 object StringsProvider {
     fun resolve(languageCode: String): AppStrings {
-        val effectiveCode = if (languageCode == AppLanguage.SYSTEM.code) {
-            Locale.getDefault().language
-        } else {
-            languageCode
-        }.lowercase()
+        val effectiveCode = effectiveLanguageCode(languageCode)
 
         return when {
             effectiveCode.startsWith("ro") -> romanianStrings
@@ -235,6 +257,14 @@ object StringsProvider {
             effectiveCode.startsWith("ko") -> koreanStrings
             else -> AppStrings()
         }
+    }
+
+    fun effectiveLanguageCode(languageCode: String): String {
+        return if (languageCode == AppLanguage.SYSTEM.code) {
+            Locale.getDefault().language
+        } else {
+            languageCode
+        }.lowercase()
     }
 
     private val romanianStrings = AppStrings(
@@ -329,7 +359,33 @@ object StringsProvider {
         downloadedLabel = "Descărcat:",
         segmentsLabel = "segmente",
         drmProtectedHint = "Protejat DRM",
-        drmProtectedToast = "Acest flux este protejat cu DRM (Widevine) și nu poate fi descărcat."
+        drmProtectedToast = "Acest flux este protejat cu DRM (Widevine) și nu poate fi descărcat.",
+        systemDefaultLabel = "Implicit sistem",
+        activeFiltersCountSuffix = "filtre active",
+        customPatternsCountSuffix = "șabloane personalizate",
+        customPatternHint = "ex. adserver.com",
+        noCustomPatterns = "Nu există șabloane personalizate adăugate.",
+        directUrlPlaceholder = "https://.../playlist.m3u8 sau .mp4 / .mp3",
+        helpStep1 = "1. Apăsați Redare (Play) în browserul integrat: Multe site-uri încarcă fluxul .m3u8, .mp4 sau .mp3 abia după ce porniți redarea video sau audio.",
+        helpStep2 = "2. Servicii cu protecție DRM: Platformele cu plată precum Netflix, Kinopoisk HD, Ivi, Okko, Wink, Megogo și Spotify criptează fluxurile cu Widevine/CENC DRM. Fluxurile protejate DRM nu pot fi decriptate sau salvate offline, în timp ce trailerele, fluxurile deschise și linkurile directe fără DRM se descarcă normal.",
+        helpStep3 = "3. Linkuri cu token expirat: Dacă un link .m3u8 a expirat, redeschideți pagina în browser pentru a capta un link nou.",
+        batteryDialogTitle = "Descărcări în fundal și baterie",
+        batteryDialogBody = "Android poate limita conexiunile în fundal când optimizarea bateriei este strictă. Puteți exclude Video Downloader în setările bateriei pentru descărcări mari fără întreruperi.",
+        openBatterySettings = "Deschide setările bateriei",
+        playerInvalidFilePrefix = "Eroare de redare",
+        playerCorruptFile = "Fișierul este corupt sau incomplet",
+        playerFileNotFound = "Calea fișierului media nu a fost găsită",
+        playerUnableToOpen = "Nu se poate deschide fișierul media",
+        back = "Înapoi",
+        reload = "Reîncarcă",
+        moreOptions = "Mai multe opțiuni",
+        refreshLibrary = "Actualizează biblioteca",
+        clearUrl = "Șterge URL",
+        pasteUrl = "Lipește URL",
+        addPattern = "Adaugă șablon",
+        deleteRule = "Șterge regula",
+        playbackBack10s = "Înapoi 10s",
+        playbackForward10s = "Înainte 10s"
     )
 
     private val russianStrings = AppStrings(
@@ -424,7 +480,33 @@ object StringsProvider {
         downloadedLabel = "Загружено:",
         segmentsLabel = "сегментов",
         drmProtectedHint = "Защита DRM",
-        drmProtectedToast = "Этот поток защищён аппаратным DRM (Widevine) и не может быть скачан."
+        drmProtectedToast = "Этот поток защищён аппаратным DRM (Widevine) и не может быть скачан.",
+        systemDefaultLabel = "Как в системе",
+        activeFiltersCountSuffix = "активных фильтров",
+        customPatternsCountSuffix = "своих шаблонов",
+        customPatternHint = "напр. adserver.com",
+        noCustomPatterns = "Пользовательские шаблоны ещё не добавлены.",
+        directUrlPlaceholder = "https://.../playlist.m3u8 или .mp4 / .mp3",
+        helpStep1 = "1. Нажмите «Воспроизвести» во встроенном браузере: многие сайты загружают ссылку .m3u8, .mp4 или .mp3 только после запуска видео или трека.",
+        helpStep2 = "2. Сервисы с защитой DRM: платные платформы вроде Netflix, Кинопоиск HD, Ivi, Okko, Wink, Megogo и Spotify шифруют потоки с помощью Widevine/CENC DRM. Защищённые DRM потоки невозможно расшифровать и сохранить, тогда как открытые потоки, трейлеры и прямые ссылки без DRM скачиваются без проблем.",
+        helpStep3 = "3. Устаревшая ссылка с токеном: если срок действия .m3u8 истёк, снова откройте страницу во встроенном браузере, чтобы перехватить свежую ссылку.",
+        batteryDialogTitle = "Фоновая загрузка и батарея",
+        batteryDialogBody = "Android может ограничивать сетевую активность в фоне при строгой оптимизации батареи. Добавьте Video Downloader в исключения настроек батареи для стабильной загрузки больших файлов.",
+        openBatterySettings = "Настройки батареи",
+        playerInvalidFilePrefix = "Ошибка воспроизведения",
+        playerCorruptFile = "Файл повреждён или загружен не полностью",
+        playerFileNotFound = "Путь к медиафайлу не найден",
+        playerUnableToOpen = "Не удалось открыть медиафайл",
+        back = "Назад",
+        reload = "Обновить",
+        moreOptions = "Дополнительно",
+        refreshLibrary = "Обновить медиатеку",
+        clearUrl = "Очистить URL",
+        pasteUrl = "Вставить URL",
+        addPattern = "Добавить шаблон",
+        deleteRule = "Удалить правило",
+        playbackBack10s = "Назад на 10с",
+        playbackForward10s = "Вперёд на 10с"
     )
 
     private val ukrainianStrings = AppStrings(

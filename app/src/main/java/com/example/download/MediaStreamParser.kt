@@ -13,6 +13,8 @@ import java.io.FileOutputStream
 import java.io.StringReader
 import java.net.URI
 import java.nio.ByteBuffer
+import java.util.concurrent.Callable
+import java.util.concurrent.Executors
 import javax.crypto.Cipher
 import javax.crypto.spec.IvParameterSpec
 import javax.crypto.spec.SecretKeySpec
@@ -57,7 +59,8 @@ sealed class StreamInspectionResult {
         val formatTag: String = "",
         val isAudioOnly: Boolean = false,
         val isDrmProtected: Boolean = false,
-        val audioTracks: List<StreamQualityOption> = emptyList()
+        val audioTracks: List<StreamQualityOption> = emptyList(),
+        val isMeasuredSize: Boolean = false
     ) : StreamInspectionResult()
 
     data object NotMedia : StreamInspectionResult()
@@ -76,7 +79,8 @@ data class StreamQualityOption(
     val audioLanguageLabel: String = "",
     val languageCode: String = "",
     val isRecommended: Boolean = false,
-    val isMuxedVideoSource: Boolean = false
+    val isMuxedVideoSource: Boolean = false,
+    val isMeasuredSize: Boolean = false
 )
 
 data class HlsVariant(
@@ -782,52 +786,364 @@ class MediaStreamParser(private val client: OkHttpClient) {
         }
     }
 
-    private data class HlsChildProbe(
-        val durationSec: Double,
-        val isDrmProtected: Boolean
-    )
+    private fun parseHlsBandwidthPair(line: String): Pair<Long, Long> {
+        val avg = Regex("""(?:^|[,\s])AVERAGE-BANDWIDTH=(\d+)""", RegexOption.IGNORE_CASE)
+            .find(line)?.groupValues?.getOrNull(1)?.toLongOrNull() ?: 0L
+        val peak = Regex("""(?:^|[,\s])BANDWIDTH=(\d+)""", RegexOption.IGNORE_CASE)
+            .find(line)?.groupValues?.getOrNull(1)?.toLongOrNull() ?: 0L
+        return avg to peak
+    }
 
-    private fun probeHlsPlaylistDurationAndDrm(
-        variantUrls: List<String>,
+    private fun effectiveHlsBandwidth(line: String): Long {
+        val (avg, peak) = parseHlsBandwidthPair(line)
+        return if (avg > 0L) avg else peak
+    }
+
+    private fun probeContentLengthsConcurrently(
+        urls: List<String>,
         referer: String?,
         userAgent: String?
-    ): HlsChildProbe {
-        var sawDrm = false
-        for (variantUrl in variantUrls.distinct().take(4)) {
-            val probed = try {
-                val text = fetchText(variantUrl, referer, userAgent)
-                if (!text.trimStart().startsWith("#EXTM3U")) {
-                    null
-                } else {
-                    var total = 0.0
-                    var childDrm = false
-                    for (line in text.lines()) {
-                        val t = line.trim()
-                        when {
-                            t.startsWith("#EXTINF:") -> {
-                                total += t.removePrefix("#EXTINF:").substringBefore(',').trim().toDoubleOrNull() ?: 0.0
-                            }
-                            t.startsWith("#EXT-X-KEY:") -> {
-                                val method = Regex("METHOD=([^,]+)").find(t)?.groupValues?.getOrNull(1)?.uppercase()
-                                if (method != null && method != "NONE" && method != "AES-128") {
-                                    childDrm = true
-                                }
-                                val u = Regex("""URI="([^"]+)"""").find(t)?.groupValues?.getOrNull(1).orEmpty()
-                                if (u.startsWith("skd://") || u.contains("widevine", true) || u.contains("playready", true)) {
-                                    childDrm = true
-                                }
-                            }
+    ): List<Long> {
+        if (urls.isEmpty()) return emptyList()
+        if (urls.size == 1) {
+            return listOf(runCatching { probeContentLength(urls.first(), referer, userAgent) }.getOrDefault(0L))
+        }
+        val executor = Executors.newFixedThreadPool(minOf(4, urls.size))
+        return try {
+            val futures = urls.map { targetUrl ->
+                executor.submit(Callable {
+                    runCatching { probeContentLength(targetUrl, referer, userAgent) }.getOrDefault(0L)
+                })
+            }
+            futures.map { f -> runCatching { f.get() }.getOrDefault(0L) }
+        } finally {
+            executor.shutdownNow()
+        }
+    }
+
+    private data class HlsSegEntry(
+        val url: String,
+        val durationSec: Double,
+        val brStart: Long?,
+        val brLen: Long?
+    )
+
+    private data class HlsMediaPlaylistMeasurement(
+        val durationSec: Double,
+        val totalBytes: Long,
+        val bandwidthBps: Long,
+        val height: Int,
+        val audioKbps: Int,
+        val isDrmProtected: Boolean,
+        val isMeasuredSize: Boolean,
+        val initSegUrl: String?,
+        val initBrStart: Long?,
+        val initBrLength: Long?,
+        val keyMethod: String?,
+        val keyUrl: String?,
+        val keyIv: String?,
+        val sampleSegment: HlsSegEntry?
+    )
+
+    private fun inspectHlsMediaPlaylist(
+        playlistUrl: String,
+        lines: List<String>,
+        knownBandwidthBps: Long,
+        audioOnly: Boolean,
+        referer: String?,
+        userAgent: String?
+    ): HlsMediaPlaylistMeasurement {
+        var height = inferHeightFromUrl(playlistUrl)
+        var audioKbps = if (audioOnly) inferAudioBitrateFromUrl(playlistUrl) else 0
+        var initSegUrl: String? = null
+        var initBrStart: Long? = null
+        var initBrLength: Long? = null
+        var keyMethod: String? = null
+        var keyUrl: String? = null
+        var keyIv: String? = null
+        var isDrm = false
+        var pendingDur = 0.0
+        var pendingByteRange: Pair<Long, Long>? = null
+        var nextContiguousOffset = 0L
+        var lastSegRawUrl = ""
+        var totalDurationSec = 0.0
+        val segmentEntries = mutableListOf<HlsSegEntry>()
+
+        for (line in lines) {
+            when {
+                line.startsWith("#EXT-X-KEY:") -> {
+                    val m = Regex("METHOD=([^,]+)").find(line)?.groupValues?.getOrNull(1)?.uppercase()
+                    keyMethod = m
+                    if (m != null && m != "NONE" && m != "AES-128") {
+                        isDrm = true
+                    }
+                    val u = Regex("""URI="([^"]+)"""").find(line)?.groupValues?.getOrNull(1)
+                    if (u != null) {
+                        if (u.startsWith("skd://") || u.contains("widevine", true) || u.contains("playready", true)) {
+                            isDrm = true
+                        } else {
+                            keyUrl = resolveUrl(playlistUrl, u)
                         }
                     }
-                    if (childDrm) sawDrm = true
-                    if (total > 0.0) HlsChildProbe(total, childDrm) else null
+                    keyIv = Regex("IV=0x([0-9a-fA-F]+)").find(line)?.groupValues?.getOrNull(1)
                 }
-            } catch (_: Exception) {
-                null
+                line.startsWith("#EXT-X-MAP:") -> {
+                    val u = Regex("""URI="([^"]+)"""").find(line)?.groupValues?.getOrNull(1)
+                    if (u != null) {
+                        initSegUrl = resolveUrl(playlistUrl, u)
+                        if (height == 0) height = inferHeightFromUrl(initSegUrl)
+                        val brAttr = Regex("""BYTERANGE="([^"]+)"""").find(line)?.groupValues?.getOrNull(1)
+                        val parsedInitBr = parseHlsByteRange(brAttr, 0L)
+                        initBrStart = parsedInitBr?.first
+                        initBrLength = parsedInitBr?.second
+                    }
+                }
+                line.startsWith("#EXT-X-BYTERANGE:") -> {
+                    val spec = line.removePrefix("#EXT-X-BYTERANGE:").trim()
+                    pendingByteRange = parseHlsByteRange(spec, nextContiguousOffset)
+                }
+                line.startsWith("#EXTINF:") -> {
+                    pendingDur = line.removePrefix("#EXTINF:").substringBefore(',').trim().toDoubleOrNull() ?: 0.0
+                }
+                !line.startsWith("#") -> {
+                    val segResolved = resolveUrl(playlistUrl, line)
+                    if (segResolved != lastSegRawUrl && pendingByteRange == null) {
+                        nextContiguousOffset = 0L
+                    }
+                    lastSegRawUrl = segResolved
+                    val br = pendingByteRange
+                    if (br != null) {
+                        nextContiguousOffset = br.first + br.second
+                    }
+                    segmentEntries.add(HlsSegEntry(segResolved, pendingDur, br?.first, br?.second))
+                    totalDurationSec += pendingDur
+                    if (segmentEntries.size == 1) {
+                        if (height == 0) height = inferHeightFromUrl(segResolved)
+                        if (audioKbps == 0 && audioOnly) audioKbps = inferAudioBitrateFromUrl(segResolved)
+                    }
+                    pendingDur = 0.0
+                    pendingByteRange = null
+                }
             }
-            if (probed != null) return probed
         }
-        return HlsChildProbe(0.0, sawDrm)
+
+        var bandwidthBps = knownBandwidthBps
+        var estimatedTotalBytes = 0L
+        var isMeasured = false
+        val exactByteRangeSum = segmentEntries.sumOf { it.brLen ?: 0L }
+        val isTsWithoutMap = initSegUrl == null && segmentEntries.firstOrNull()?.url
+            ?.substringBefore('?')?.substringBefore('#')?.lowercase()?.endsWith(".ts") == true
+        // MPEG-TS carries ~6% container/PES packet framing stripped when remuxed to MP4
+        val containerFactor = if (isTsWithoutMap && !audioOnly) 0.94 else 1.0
+
+        if (!isDrm && exactByteRangeSum > 0L) {
+            val rawTotal = exactByteRangeSum + (initBrLength ?: 0L)
+            estimatedTotalBytes = (rawTotal * containerFactor).toLong().coerceAtLeast(1L)
+            isMeasured = true
+            if (totalDurationSec > 0.1) {
+                bandwidthBps = ((estimatedTotalBytes * 8.0) / totalDurationSec).toLong()
+            }
+        } else if (!isDrm && segmentEntries.isNotEmpty()) {
+            val n = segmentEntries.size
+            val sampleIndices = when {
+                n >= 14 -> listOf(0.06, 0.20, 0.34, 0.48, 0.62, 0.78, 0.92)
+                    .map { ((n - 1) * it).toInt().coerceIn(0, n - 1) }
+                    .distinct()
+                n >= 7 -> listOf(0.08, 0.28, 0.50, 0.72, 0.92)
+                    .map { ((n - 1) * it).toInt().coerceIn(0, n - 1) }
+                    .distinct()
+                n >= 3 -> listOf(0, n / 2, n - 1).distinct()
+                else -> segmentEntries.indices.toList()
+            }
+            val needsInitProbe = initBrLength == null && !initSegUrl.isNullOrBlank()
+            val probeUrls = sampleIndices.map { segmentEntries[it].url } +
+                if (needsInitProbe) listOf(initSegUrl!!) else emptyList()
+            val probeResults = probeContentLengthsConcurrently(probeUrls, referer, userAgent)
+
+            var sampledBytes = 0L
+            var sampledDur = 0.0
+            var sampledCount = 0
+            sampleIndices.forEachIndexed { pos, segIdx ->
+                val sLen = probeResults.getOrElse(pos) { 0L }
+                if (sLen > 0L) {
+                    sampledBytes += sLen
+                    sampledDur += segmentEntries[segIdx].durationSec
+                    sampledCount++
+                }
+            }
+            val initBytes = when {
+                initBrLength != null -> initBrLength
+                needsInitProbe -> probeResults.getOrElse(sampleIndices.size) { 0L }
+                else -> 0L
+            }
+
+            if (sampledBytes > 0L) {
+                val rawSampledBps = if (sampledDur > 0.1) ((sampledBytes * 8.0) / sampledDur).toLong() else 0L
+                val validSampledBps = if (rawSampledBps >= 8_000L) rawSampledBps else 0L
+                val rawMediaBytes = if (totalDurationSec > 0.1 && validSampledBps > 0L) {
+                    (validSampledBps * totalDurationSec) / 8.0
+                } else {
+                    (sampledBytes.toDouble() / sampledCount.coerceAtLeast(1)) * segmentEntries.size
+                }
+                estimatedTotalBytes = (rawMediaBytes * containerFactor).toLong() + initBytes
+                isMeasured = estimatedTotalBytes > 0L
+                bandwidthBps = if (totalDurationSec > 0.1 && estimatedTotalBytes > 0L) {
+                    ((estimatedTotalBytes * 8.0) / totalDurationSec).toLong()
+                } else if (validSampledBps > 0L) {
+                    (validSampledBps * containerFactor).toLong()
+                } else {
+                    knownBandwidthBps
+                }
+            } else if (knownBandwidthBps > 0L && totalDurationSec > 0.1) {
+                estimatedTotalBytes = ((knownBandwidthBps * totalDurationSec) / 8.0).toLong()
+            }
+        } else if (!isDrm && knownBandwidthBps > 0L && totalDurationSec > 0.1) {
+            estimatedTotalBytes = ((knownBandwidthBps * totalDurationSec) / 8.0).toLong()
+        }
+
+        val probeTargetSeg = when {
+            segmentEntries.size >= 4 -> segmentEntries[segmentEntries.size / 2]
+            else -> segmentEntries.firstOrNull()
+        }
+
+        return HlsMediaPlaylistMeasurement(
+            durationSec = totalDurationSec,
+            totalBytes = estimatedTotalBytes,
+            bandwidthBps = bandwidthBps,
+            height = height,
+            audioKbps = audioKbps,
+            isDrmProtected = isDrm,
+            isMeasuredSize = isMeasured,
+            initSegUrl = initSegUrl,
+            initBrStart = initBrStart,
+            initBrLength = initBrLength,
+            keyMethod = keyMethod,
+            keyUrl = keyUrl,
+            keyIv = keyIv,
+            sampleSegment = probeTargetSeg
+        )
+    }
+
+    private fun measureMasterHlsVariants(
+        videoVariants: List<StreamQualityOption>,
+        audioVariants: List<StreamQualityOption>,
+        referer: String?,
+        userAgent: String?
+    ): Triple<List<StreamQualityOption>, List<StreamQualityOption>, Boolean> {
+        data class TargetSpec(val cleanUrl: String, val rawUrl: String, val knownBw: Long, val isAudio: Boolean)
+
+        val audioTargets = audioVariants.distinctBy { stripInternalFragments(it.targetUrl) }.take(4).map {
+            TargetSpec(stripInternalFragments(it.targetUrl), it.targetUrl, it.bandwidthBps, isAudio = true)
+        }
+        val audioCleanSet = audioTargets.map { it.cleanUrl }.toSet()
+        val videoTargets = videoVariants
+            .filter { stripInternalFragments(it.targetUrl) !in audioCleanSet }
+            .distinctBy { stripInternalFragments(it.targetUrl) }
+            .take(8)
+            .map {
+                TargetSpec(stripInternalFragments(it.targetUrl), it.targetUrl, it.bandwidthBps, isAudio = false)
+            }
+        val allTargets = audioTargets + videoTargets
+        if (allTargets.isEmpty()) return Triple(videoVariants, audioVariants, false)
+
+        val measurements = HashMap<String, HlsMediaPlaylistMeasurement>()
+        val executor = Executors.newFixedThreadPool(minOf(4, allTargets.size))
+        try {
+            val futures = allTargets.map { spec ->
+                spec.cleanUrl to executor.submit(Callable {
+                    runCatching {
+                        val text = fetchText(spec.rawUrl, referer, userAgent)
+                        if (!text.trimStart().startsWith("#EXTM3U")) {
+                            null
+                        } else {
+                            val childLines = text.lines().map { it.trim() }.filter { it.isNotEmpty() }
+                            if (childLines.any { it.startsWith("#EXT-X-STREAM-INF") || it.startsWith("#EXT-X-MEDIA:") }) {
+                                null
+                            } else {
+                                inspectHlsMediaPlaylist(
+                                    playlistUrl = spec.rawUrl,
+                                    lines = childLines,
+                                    knownBandwidthBps = spec.knownBw,
+                                    audioOnly = spec.isAudio,
+                                    referer = referer,
+                                    userAgent = userAgent
+                                )
+                            }
+                        }
+                    }.getOrNull()
+                })
+            }
+            for ((key, future) in futures) {
+                val m = runCatching { future.get() }.getOrNull()
+                if (m != null) measurements[key] = m
+            }
+        } finally {
+            executor.shutdownNow()
+        }
+
+        val anyDrm = measurements.values.any { it.isDrmProtected }
+        val fallbackDurationSec = measurements.values.maxOfOrNull { it.durationSec } ?: 0.0
+
+        val updatedAudio = audioVariants.map { opt ->
+            val m = measurements[stripInternalFragments(opt.targetUrl)]
+            val dur = m?.durationSec?.takeIf { it > 0.0 } ?: fallbackDurationSec
+            val bytes = when {
+                m != null && m.totalBytes > 0L -> m.totalBytes
+                opt.contentLengthBytes > 0L -> opt.contentLengthBytes
+                dur > 0.0 && opt.bandwidthBps > 0L -> ((opt.bandwidthBps * dur) / 8.0).toLong()
+                else -> 0L
+            }
+            val bw = m?.bandwidthBps?.takeIf { it > 0L } ?: opt.bandwidthBps
+            opt.copy(
+                durationSec = if (dur > 0.0) dur else opt.durationSec,
+                bandwidthBps = bw,
+                contentLengthBytes = bytes,
+                audioBitrateKbps = opt.audioBitrateKbps.takeIf { it > 0 } ?: (m?.audioKbps ?: 0),
+                isMeasuredSize = m?.isMeasuredSize == true
+            )
+        }
+
+        val audioBytesByCleanUrl = HashMap<String, Long>()
+        updatedAudio.forEach { aud ->
+            if (aud.contentLengthBytes > 0L) {
+                audioBytesByCleanUrl[stripInternalFragments(aud.targetUrl)] = aud.contentLengthBytes
+            }
+        }
+
+        val updatedVideo = videoVariants.map { opt ->
+            val cleanUrl = stripInternalFragments(opt.targetUrl)
+            val m = measurements[cleanUrl]
+            val dur = m?.durationSec?.takeIf { it > 0.0 } ?: fallbackDurationSec
+            val videoOnlyBytes = when {
+                m != null && m.totalBytes > 0L -> m.totalBytes
+                opt.contentLengthBytes > 0L -> opt.contentLengthBytes
+                dur > 0.0 && opt.bandwidthBps > 0L -> ((opt.bandwidthBps * dur) / 8.0).toLong()
+                else -> 0L
+            }
+            val pairedCleanUrl = opt.pairedAudioUrl?.let { stripInternalFragments(it) }?.takeIf { it != cleanUrl }
+            val pairedAudioBytes = if (!opt.isMuxedVideoSource && pairedCleanUrl != null && videoOnlyBytes > 0L) {
+                audioBytesByCleanUrl[pairedCleanUrl]
+                    ?: if (opt.audioBitrateKbps > 0 && dur > 0.0) {
+                        ((opt.audioBitrateKbps * 1000.0 * dur) / 8.0).toLong()
+                    } else 0L
+            } else 0L
+
+            val combinedBytes = if (videoOnlyBytes > 0L) videoOnlyBytes + pairedAudioBytes else 0L
+            val effectiveBw = when {
+                m?.isMeasuredSize == true && combinedBytes > 0L && dur > 0.1 ->
+                    ((combinedBytes * 8.0) / dur).toLong()
+                m != null && m.bandwidthBps > 0L -> m.bandwidthBps
+                else -> opt.bandwidthBps
+            }
+            opt.copy(
+                durationSec = if (dur > 0.0) dur else opt.durationSec,
+                bandwidthBps = effectiveBw,
+                contentLengthBytes = combinedBytes,
+                isMeasuredSize = m?.isMeasuredSize == true
+            )
+        }
+
+        return Triple(updatedVideo, updatedAudio, anyDrm)
     }
 
     fun probeContentTypeInfo(
@@ -1003,7 +1319,8 @@ class MediaStreamParser(private val client: OkHttpClient) {
 
         if (format == "mpd") {
             val xml = fetchText(streamUrl, referer, userAgent)
-            return inspectDashManifest(streamUrl, xml)
+            val inspected = inspectDashManifest(streamUrl, xml)
+            return enrichDashInspectionFromNetwork(streamUrl, xml, inspected, referer, userAgent)
         }
 
         val body = fetchText(streamUrl, referer, userAgent)
@@ -1015,186 +1332,53 @@ class MediaStreamParser(private val client: OkHttpClient) {
                 audioBitrateKbps = if (audioOnly) inferAudioBitrateFromUrl(streamUrl) else 0,
                 bandwidthBps = knownBandwidthBps,
                 sizeBytes = size,
-                label = if (h > 0) "${h}p" else "MP4"
+                label = if (h > 0) "${h}p" else "MP4",
+                isMeasuredSize = size > 0L
             )
         }
 
         val lines = body.lines().map { it.trim() }.filter { it.isNotEmpty() }
         if (lines.any { it.startsWith("#EXT-X-STREAM-INF") || it.startsWith("#EXT-X-MEDIA:") }) {
-            var videoVariants = parseMasterHlsVariants(streamUrl, lines, preferAudio = false)
-            var audioVariants = parseMasterHlsAudioVariants(streamUrl, lines)
-            val candidateUrls = videoVariants.map { it.targetUrl } + audioVariants.map { it.targetUrl }
-            var childDrm = false
-            if (candidateUrls.isNotEmpty()) {
-                val childProbe = probeHlsPlaylistDurationAndDrm(candidateUrls, referer, userAgent)
-                childDrm = childProbe.isDrmProtected
-                val totalDurationSec = childProbe.durationSec
-                if (totalDurationSec > 0.0) {
-                    videoVariants = videoVariants.map { opt ->
-                        opt.copy(
-                            durationSec = totalDurationSec,
-                            contentLengthBytes = if (opt.contentLengthBytes == 0L && opt.bandwidthBps > 0L) {
-                                ((opt.bandwidthBps * totalDurationSec) / 8.0).toLong()
-                            } else opt.contentLengthBytes
-                        )
-                    }
-                    audioVariants = audioVariants.map { opt ->
-                        opt.copy(
-                            durationSec = totalDurationSec,
-                            contentLengthBytes = if (opt.contentLengthBytes == 0L && opt.bandwidthBps > 0L) {
-                                ((opt.bandwidthBps * totalDurationSec) / 8.0).toLong()
-                            } else opt.contentLengthBytes
-                        )
-                    }
-                }
-            }
-            if (videoVariants.isNotEmpty() || audioVariants.isNotEmpty()) {
+            val rawVideo = parseMasterHlsVariants(streamUrl, lines, preferAudio = false)
+            val rawAudio = parseMasterHlsAudioVariants(streamUrl, lines)
+            if (rawVideo.isNotEmpty() || rawAudio.isNotEmpty()) {
+                val (measuredVideo, measuredAudio, childDrm) = measureMasterHlsVariants(
+                    videoVariants = rawVideo,
+                    audioVariants = rawAudio,
+                    referer = referer,
+                    userAgent = userAgent
+                )
                 return StreamInspectionResult.MasterVariants(
-                    variants = videoVariants,
-                    audioVariants = audioVariants,
+                    variants = measuredVideo,
+                    audioVariants = measuredAudio,
                     isDrmProtected = childDrm
                 )
             }
         }
 
         // Single HLS media playlist: inspect URL, full duration, byte-ranges/segment sizes, and video+audio metadata
-        var height = inferHeightFromUrl(streamUrl)
-        var audioKbps = if (audioOnly) inferAudioBitrateFromUrl(streamUrl) else 0
-        var initSegUrl: String? = null
-        var initBrStart: Long? = null
-        var initBrLength: Long? = null
-        var keyMethod: String? = null
-        var keyUrl: String? = null
-        var keyIv: String? = null
-        var isDrm = false
-        var pendingDur = 0.0
-        var pendingByteRange: Pair<Long, Long>? = null
-        var nextContiguousOffset = 0L
-        var lastSegRawUrl = ""
-        var totalDurationSec = 0.0
-        data class InspectedSegEntry(
-            val url: String,
-            val durationSec: Double,
-            val brStart: Long?,
-            val brLen: Long?
+        val measured = inspectHlsMediaPlaylist(
+            playlistUrl = streamUrl,
+            lines = lines,
+            knownBandwidthBps = knownBandwidthBps,
+            audioOnly = audioOnly,
+            referer = referer,
+            userAgent = userAgent
         )
-        val segmentEntries = mutableListOf<InspectedSegEntry>()
+        var height = measured.height
+        var audioKbps = measured.audioKbps
+        val probeTargetSeg = measured.sampleSegment
 
-        for (line in lines) {
-            when {
-                line.startsWith("#EXT-X-KEY:") -> {
-                    val m = Regex("METHOD=([^,]+)").find(line)?.groupValues?.getOrNull(1)?.uppercase()
-                    keyMethod = m
-                    if (m != null && m != "NONE" && m != "AES-128") {
-                        isDrm = true
-                    }
-                    val u = Regex("""URI="([^"]+)"""").find(line)?.groupValues?.getOrNull(1)
-                    if (u != null) {
-                        if (u.startsWith("skd://") || u.contains("widevine", true) || u.contains("playready", true)) {
-                            isDrm = true
-                        } else {
-                            keyUrl = resolveUrl(streamUrl, u)
-                        }
-                    }
-                    keyIv = Regex("IV=0x([0-9a-fA-F]+)").find(line)?.groupValues?.getOrNull(1)
-                }
-                line.startsWith("#EXT-X-MAP:") -> {
-                    val u = Regex("""URI="([^"]+)"""").find(line)?.groupValues?.getOrNull(1)
-                    if (u != null) {
-                        initSegUrl = resolveUrl(streamUrl, u)
-                        if (height == 0) height = inferHeightFromUrl(initSegUrl)
-                        val brAttr = Regex("""BYTERANGE="([^"]+)"""").find(line)?.groupValues?.getOrNull(1)
-                        val parsedInitBr = parseHlsByteRange(brAttr, 0L)
-                        initBrStart = parsedInitBr?.first
-                        initBrLength = parsedInitBr?.second
-                    }
-                }
-                line.startsWith("#EXT-X-BYTERANGE:") -> {
-                    val spec = line.removePrefix("#EXT-X-BYTERANGE:").trim()
-                    pendingByteRange = parseHlsByteRange(spec, nextContiguousOffset)
-                }
-                line.startsWith("#EXTINF:") -> {
-                    pendingDur = line.removePrefix("#EXTINF:").substringBefore(',').trim().toDoubleOrNull() ?: 0.0
-                }
-                !line.startsWith("#") -> {
-                    val segResolved = resolveUrl(streamUrl, line)
-                    if (segResolved != lastSegRawUrl && pendingByteRange == null) {
-                        nextContiguousOffset = 0L
-                    }
-                    lastSegRawUrl = segResolved
-                    val br = pendingByteRange
-                    if (br != null) {
-                        nextContiguousOffset = br.first + br.second
-                    }
-                    segmentEntries.add(InspectedSegEntry(segResolved, pendingDur, br?.first, br?.second))
-                    totalDurationSec += pendingDur
-                    if (segmentEntries.size == 1) {
-                        if (height == 0) height = inferHeightFromUrl(segResolved)
-                        if (audioKbps == 0 && audioOnly) audioKbps = inferAudioBitrateFromUrl(segResolved)
-                    }
-                    pendingDur = 0.0
-                    pendingByteRange = null
-                }
-            }
-        }
-
-        var bandwidthBps = knownBandwidthBps
-        var estimatedTotalBytes = 0L
-        val exactByteRangeSum = segmentEntries.sumOf { it.brLen ?: 0L }
-
-        if (exactByteRangeSum > 0L) {
-            estimatedTotalBytes = exactByteRangeSum + (initBrLength ?: 0L)
-            if (totalDurationSec > 0.1) {
-                bandwidthBps = ((estimatedTotalBytes * 8.0) / totalDurationSec).toLong()
-            }
-        } else if (segmentEntries.isNotEmpty()) {
-            val sampleIndices = when {
-                segmentEntries.size >= 6 -> listOf(segmentEntries.size / 3, (segmentEntries.size * 2) / 3)
-                segmentEntries.size >= 3 -> listOf(segmentEntries.size / 2)
-                else -> listOf(0)
-            }
-            var sampledBytes = 0L
-            var sampledDur = 0.0
-            for (idx in sampleIndices) {
-                val entry = segmentEntries[idx]
-                val sLen = probeContentLength(entry.url, referer, userAgent)
-                if (sLen > 0L) {
-                    sampledBytes += sLen
-                    sampledDur += entry.durationSec
-                }
-            }
-            if (sampledBytes > 0L) {
-                val sampledBps = if (sampledDur > 0.1) ((sampledBytes * 8.0) / sampledDur).toLong() else 0L
-                bandwidthBps = when {
-                    knownBandwidthBps > 0L && (sampledBps == 0L || sampledBps < (knownBandwidthBps * 0.25)) -> knownBandwidthBps
-                    sampledBps > 0L -> sampledBps
-                    else -> knownBandwidthBps
-                }
-                estimatedTotalBytes = if (totalDurationSec > 0.1 && bandwidthBps > 0L) {
-                    ((bandwidthBps * totalDurationSec) / 8.0).toLong()
-                } else {
-                    (sampledBytes / sampleIndices.size) * segmentEntries.size
-                }
-            } else if (knownBandwidthBps > 0L && totalDurationSec > 0.1) {
-                estimatedTotalBytes = ((knownBandwidthBps * totalDurationSec) / 8.0).toLong()
-            }
-        }
-
-        val probeTargetSeg = when {
-            segmentEntries.size >= 4 -> segmentEntries[segmentEntries.size / 2]
-            else -> segmentEntries.firstOrNull()
-        }
-
-        if ((height == 0 || audioKbps == 0) && !isDrm && probeTargetSeg != null && cacheDir != null) {
+        if ((height == 0 || audioKbps == 0) && !measured.isDrmProtected && probeTargetSeg != null && cacheDir != null) {
             val probedMeta = probeHlsSegmentMetadata(
-                initUrl = initSegUrl,
-                initBrStart = initBrStart,
-                initBrLen = initBrLength,
+                initUrl = measured.initSegUrl,
+                initBrStart = measured.initBrStart,
+                initBrLen = measured.initBrLength,
                 segUrl = probeTargetSeg.url,
                 segBrStart = probeTargetSeg.brStart,
                 segBrLen = probeTargetSeg.brLen,
-                keyUrl = if (keyMethod == "AES-128") keyUrl else null,
-                keyIv = keyIv,
+                keyUrl = if (measured.keyMethod == "AES-128") measured.keyUrl else null,
+                keyIv = measured.keyIv,
                 referer = referer,
                 userAgent = userAgent,
                 cacheDir = cacheDir
@@ -1207,27 +1391,28 @@ class MediaStreamParser(private val client: OkHttpClient) {
             }
         }
 
-        if (height == 0 && audioKbps == 0 && bandwidthBps in 32_000L..420_000L) {
-            audioKbps = normalizeAudioBitrateKbps((bandwidthBps / 1000L).toInt())
+        if (height == 0 && audioKbps == 0 && measured.bandwidthBps in 32_000L..420_000L) {
+            audioKbps = normalizeAudioBitrateKbps((measured.bandwidthBps / 1000L).toInt())
         }
 
-        val approxHeight = if (height > 0) height else estimateHeightFromBitrate(bandwidthBps)
+        val approxHeight = if (height > 0) height else estimateHeightFromBitrate(measured.bandwidthBps)
         val label = when {
             height > 0 -> "${height}p"
             approxHeight > 0 -> "~${approxHeight}p"
             audioKbps > 0 -> "$audioKbps kbps"
-            bandwidthBps >= 1000L -> "${bandwidthBps / 1000} kbps"
+            measured.bandwidthBps >= 1000L -> "${measured.bandwidthBps / 1000} kbps"
             else -> "M3U8"
         }
 
         return StreamInspectionResult.SingleStream(
             height = height.takeIf { it > 0 } ?: approxHeight,
             audioBitrateKbps = audioKbps,
-            bandwidthBps = bandwidthBps,
-            sizeBytes = estimatedTotalBytes,
-            durationSec = totalDurationSec,
+            bandwidthBps = measured.bandwidthBps,
+            sizeBytes = measured.totalBytes,
+            durationSec = measured.durationSec,
             label = label,
-            isDrmProtected = isDrm
+            isDrmProtected = measured.isDrmProtected,
+            isMeasuredSize = measured.isMeasuredSize
         )
     }
 
@@ -1497,7 +1682,7 @@ class MediaStreamParser(private val client: OkHttpClient) {
                 val name = extractHlsAttr(line, "NAME")
                 val lang = extractHlsAttr(line, "LANGUAGE")
                 val characteristics = extractHlsAttr(line, "CHARACTERISTICS")
-                val bw = Regex("""BANDWIDTH=(\d+)""").find(line)?.groupValues?.getOrNull(1)?.toLongOrNull() ?: 0L
+                val bw = effectiveHlsBandwidth(line)
                 val isDefault = Regex("""DEFAULT=YES""", RegexOption.IGNORE_CASE).containsMatchIn(line)
                 val autoSelect = Regex("""AUTOSELECT=YES""", RegexOption.IGNORE_CASE).containsMatchIn(line)
                 val urlKbps = if (resolved.isNotBlank()) inferAudioBitrateFromUrl(resolved) else 0
@@ -1567,7 +1752,7 @@ class MediaStreamParser(private val client: OkHttpClient) {
                 val line = lines[idx]
                 if (line.startsWith("#EXT-X-STREAM-INF")) {
                     val audioGroupId = Regex("""AUDIO="([^"]+)"""").find(line)?.groupValues?.getOrNull(1)
-                    val bw = Regex("BANDWIDTH=(\\d+)").find(line)?.groupValues?.getOrNull(1)?.toLongOrNull() ?: 0L
+                    val bw = effectiveHlsBandwidth(line)
                     val nextUrl = lines.drop(idx + 1).firstOrNull { !it.startsWith("#") }
                     if (!audioGroupId.isNullOrBlank() && nextUrl != null) {
                         val resolved = resolveUrl(streamUrl, nextUrl)
@@ -1620,7 +1805,7 @@ class MediaStreamParser(private val client: OkHttpClient) {
                 val codecs = Regex("""CODECS="([^"]+)"""").find(line)?.groupValues?.getOrNull(1).orEmpty().lowercase()
                 val looksAudioOnly = !hasResolution && (codecs.isEmpty() || (!codecs.contains("avc") && !codecs.contains("hvc") && !codecs.contains("hev") && !codecs.contains("vp9") && !codecs.contains("av01")))
                 if (looksAudioOnly) {
-                    val bw = Regex("BANDWIDTH=(\\d+)").find(line)?.groupValues?.getOrNull(1)?.toLongOrNull() ?: 0L
+                    val bw = effectiveHlsBandwidth(line)
                     val nextUrl = lines.drop(i + 1).firstOrNull { !it.startsWith("#") }
                     if (nextUrl != null) {
                         val resolved = resolveUrl(streamUrl, nextUrl)
@@ -1697,7 +1882,7 @@ class MediaStreamParser(private val client: OkHttpClient) {
         while (i < lines.size) {
             val line = lines[i]
             if (line.startsWith("#EXT-X-STREAM-INF")) {
-                val bw = Regex("BANDWIDTH=(\\d+)").find(line)?.groupValues?.getOrNull(1)?.toLongOrNull() ?: 0L
+                val bw = effectiveHlsBandwidth(line)
                 val res = Regex("RESOLUTION=([0-9]+x[0-9]+)").find(line)?.groupValues?.getOrNull(1)
                 val audioGroupId = Regex("""AUDIO="([^"]+)"""").find(line)?.groupValues?.getOrNull(1)
                 val matchedAudio = matchAudioEntryForGroup(audioEntries, audioGroupId)
@@ -1794,7 +1979,30 @@ class MediaStreamParser(private val client: OkHttpClient) {
 
         if (format == "mpd") {
             val xml = fetchText(streamUrl, referer, userAgent)
-            return probeDashQualities(streamUrl, xml, preferAudio)
+            val inspected = inspectDashManifest(streamUrl, xml)
+            val enriched = enrichDashInspectionFromNetwork(streamUrl, xml, inspected, referer, userAgent)
+            return when (enriched) {
+                is StreamInspectionResult.MasterVariants ->
+                    if (preferAudio) enriched.audioVariants.ifEmpty { probeDashQualities(streamUrl, xml, preferAudio = true) }
+                    else enriched.variants.ifEmpty { probeDashQualities(streamUrl, xml, preferAudio = false) }
+                is StreamInspectionResult.SingleStream ->
+                    if (preferAudio) probeDashQualities(streamUrl, xml, preferAudio = true)
+                    else listOf(
+                        StreamQualityOption(
+                            height = enriched.height,
+                            titleLabel = enriched.label,
+                            bandwidthBps = enriched.bandwidthBps,
+                            targetUrl = streamUrl,
+                            formatTag = "mpd",
+                            audioBitrateKbps = enriched.audioBitrateKbps,
+                            contentLengthBytes = enriched.sizeBytes,
+                            durationSec = enriched.durationSec,
+                            isRecommended = true,
+                            isMeasuredSize = enriched.isMeasuredSize
+                        )
+                    )
+                StreamInspectionResult.NotMedia -> emptyList()
+            }
         }
 
         val body = fetchText(streamUrl, referer, userAgent)
@@ -1808,35 +2016,49 @@ class MediaStreamParser(private val client: OkHttpClient) {
                     targetUrl = streamUrl,
                     formatTag = "mp4",
                     contentLengthBytes = size,
-                    isRecommended = true
+                    isRecommended = true,
+                    isMeasuredSize = size > 0L
                 )
             )
         }
 
         val lines = body.lines().map { it.trim() }.filter { it.isNotEmpty() }
         if (lines.any { it.startsWith("#EXT-X-STREAM-INF") || it.startsWith("#EXT-X-MEDIA:") }) {
-            var deduped = parseMasterHlsVariants(streamUrl, lines, preferAudio)
+            val deduped = parseMasterHlsVariants(streamUrl, lines, preferAudio)
             if (deduped.isNotEmpty()) {
-                val sampleUrls = deduped.map { it.targetUrl }
-                val durationSec = probeHlsPlaylistDurationAndDrm(sampleUrls, referer, userAgent).durationSec
-                if (durationSec > 0.0) {
-                    deduped = deduped.map { opt ->
-                        if (opt.contentLengthBytes == 0L && opt.bandwidthBps > 0L) {
-                            opt.copy(
-                                durationSec = durationSec,
-                                contentLengthBytes = ((opt.bandwidthBps * durationSec) / 8.0).toLong()
-                            )
-                        } else if (opt.durationSec == 0.0) {
-                            opt.copy(durationSec = durationSec)
-                        } else opt
-                    }
+                return if (preferAudio) {
+                    val (_, measuredAudio, _) = measureMasterHlsVariants(
+                        videoVariants = emptyList(),
+                        audioVariants = deduped,
+                        referer = referer,
+                        userAgent = userAgent
+                    )
+                    measuredAudio
+                } else {
+                    val rawAudio = parseMasterHlsAudioVariants(streamUrl, lines)
+                    val (measuredVideo, _, _) = measureMasterHlsVariants(
+                        videoVariants = deduped,
+                        audioVariants = rawAudio,
+                        referer = referer,
+                        userAgent = userAgent
+                    )
+                    measuredVideo
                 }
-                return deduped
             }
         }
 
-        val inferred = inferHeightFromUrl(streamUrl)
-        val audioKbps = if (preferAudio) inferAudioBitrateFromUrl(streamUrl) else 0
+        val singleMeasured = inspectHlsMediaPlaylist(
+            playlistUrl = streamUrl,
+            lines = lines,
+            knownBandwidthBps = 0L,
+            audioOnly = preferAudio,
+            referer = referer,
+            userAgent = userAgent
+        )
+        val inferred = singleMeasured.height.takeIf { it > 0 } ?: inferHeightFromUrl(streamUrl)
+        val audioKbps = if (preferAudio) {
+            singleMeasured.audioKbps.takeIf { it > 0 } ?: inferAudioBitrateFromUrl(streamUrl)
+        } else 0
         return listOf(
             StreamQualityOption(
                 height = inferred,
@@ -1846,7 +2068,7 @@ class MediaStreamParser(private val client: OkHttpClient) {
                     inferred > 0 -> "${inferred}p"
                     else -> "Auto"
                 },
-                bandwidthBps = 0L,
+                bandwidthBps = singleMeasured.bandwidthBps,
                 targetUrl = streamUrl,
                 formatTag = when {
                     preferAudio && audioKbps > 0 -> "${audioKbps}k • mp3"
@@ -1854,7 +2076,10 @@ class MediaStreamParser(private val client: OkHttpClient) {
                     else -> "m3u8"
                 },
                 audioBitrateKbps = audioKbps,
-                isRecommended = true
+                contentLengthBytes = singleMeasured.totalBytes,
+                durationSec = singleMeasured.durationSec,
+                isRecommended = true,
+                isMeasuredSize = singleMeasured.isMeasuredSize
             )
         )
     }
@@ -2335,7 +2560,7 @@ class MediaStreamParser(private val client: OkHttpClient) {
             while (i < lines.size) {
                 val line = lines[i]
                 if (line.startsWith("#EXT-X-STREAM-INF")) {
-                    val bw = Regex("BANDWIDTH=(\\d+)").find(line)?.groupValues?.getOrNull(1)?.toLongOrNull() ?: 0L
+                    val bw = effectiveHlsBandwidth(line)
                     val res = Regex("RESOLUTION=([0-9]+x[0-9]+)").find(line)?.groupValues?.getOrNull(1)
                     val audioGroupId = Regex("""AUDIO="([^"]+)"""").find(line)?.groupValues?.getOrNull(1)
                     val matchedAudio = matchAudioEntryForGroup(audioEntries, audioGroupId)
@@ -3004,6 +3229,147 @@ class MediaStreamParser(private val client: OkHttpClient) {
             )
         } else {
             ParsedPlaylist.DrmProtected("Could not extract downloadable DASH segments from this MPD manifest.")
+        }
+    }
+
+    private fun enrichDashInspectionFromNetwork(
+        mpdUrl: String,
+        xmlContent: String,
+        initial: StreamInspectionResult,
+        referer: String?,
+        userAgent: String?
+    ): StreamInspectionResult {
+        when (initial) {
+            is StreamInspectionResult.NotMedia -> return initial
+            is StreamInspectionResult.SingleStream -> {
+                if (initial.isDrmProtected) return initial
+            }
+            is StreamInspectionResult.MasterVariants -> {
+                if (initial.isDrmProtected) return initial
+            }
+        }
+
+        val measuredByRepId = HashMap<String, Pair<Long, Long>>() // repId -> (bytes, bps)
+        val initialVariants = when (initial) {
+            is StreamInspectionResult.MasterVariants -> initial.variants + initial.audioVariants
+            is StreamInspectionResult.SingleStream -> listOf(
+                StreamQualityOption(
+                    height = initial.height,
+                    titleLabel = initial.label,
+                    bandwidthBps = initial.bandwidthBps,
+                    targetUrl = mpdUrl,
+                    formatTag = "mpd",
+                    audioBitrateKbps = initial.audioBitrateKbps,
+                    contentLengthBytes = initial.sizeBytes,
+                    durationSec = initial.durationSec
+                )
+            )
+            StreamInspectionResult.NotMedia -> emptyList()
+        }
+
+        val targetsToProbe = when (initial) {
+            is StreamInspectionResult.MasterVariants ->
+                (initial.audioVariants.take(4) + initial.variants.take(6))
+                    .distinctBy { extractInternalFragments(it.targetUrl).second ?: it.targetUrl }
+            else -> initialVariants.take(8)
+        }
+        for (opt in targetsToProbe) {
+            val repId = extractInternalFragments(opt.targetUrl).second
+            val parsed = runCatching {
+                parseDashMpd(
+                    mpdUrl = mpdUrl,
+                    xmlContent = xmlContent,
+                    preferAudio = opt.height == 0 && opt.audioBitrateKbps > 0,
+                    preferredRepId = repId,
+                    pairedAudioUrl = null,
+                    referer = referer,
+                    userAgent = userAgent
+                )
+            }.getOrNull()
+            val measuredBytes = when (parsed) {
+                is ParsedPlaylist.DashMedia -> {
+                    val segs = parsed.segmentUrls
+                    if (segs.isNotEmpty()) {
+                        val n = segs.size
+                        val sampleIndices = when {
+                            n >= 14 -> listOf(0.06, 0.25, 0.50, 0.75, 0.92)
+                                .map { ((n - 1) * it).toInt().coerceIn(0, n - 1) }
+                                .distinct()
+                            n >= 3 -> listOf(0, n / 2, n - 1).distinct()
+                            else -> segs.indices.toList()
+                        }
+                        val probeUrls = sampleIndices.map { segs[it] } +
+                            listOfNotNull(parsed.initUrl)
+                        val lens = probeContentLengthsConcurrently(probeUrls, referer, userAgent)
+                        val validSegLens = sampleIndices.indices.mapNotNull { idx -> lens.getOrNull(idx)?.takeIf { it > 0L } }
+                        val initLen = if (parsed.initUrl != null) lens.getOrElse(sampleIndices.size) { 0L } else 0L
+                        if (validSegLens.isNotEmpty()) {
+                            val avgSegBytes = validSegLens.average()
+                            (avgSegBytes * n).toLong() + initLen
+                        } else 0L
+                    } else 0L
+                }
+                is ParsedPlaylist.DirectMedia -> {
+                    runCatching { probeContentLength(parsed.url, referer, userAgent) }.getOrDefault(0L)
+                }
+                else -> 0L
+            }
+            if (measuredBytes > 0L && repId != null) {
+                val bps = if (opt.durationSec > 0.1) ((measuredBytes * 8.0) / opt.durationSec).toLong() else opt.bandwidthBps
+                measuredByRepId[repId] = measuredBytes to bps
+            }
+        }
+
+        if (measuredByRepId.isEmpty()) return initial
+
+        return when (initial) {
+            is StreamInspectionResult.SingleStream -> {
+                val firstEntry = measuredByRepId.values.firstOrNull()
+                if (firstEntry != null) {
+                    initial.copy(
+                        sizeBytes = firstEntry.first,
+                        bandwidthBps = if (firstEntry.second > 0L) firstEntry.second else initial.bandwidthBps,
+                        isMeasuredSize = true
+                    )
+                } else initial
+            }
+            is StreamInspectionResult.MasterVariants -> {
+                val updatedAudio = initial.audioVariants.map { aud ->
+                    val repId = extractInternalFragments(aud.targetUrl).second
+                    val m = repId?.let { measuredByRepId[it] }
+                    if (m != null) {
+                        aud.copy(
+                            contentLengthBytes = m.first,
+                            bandwidthBps = if (m.second > 0L) m.second else aud.bandwidthBps,
+                            isMeasuredSize = true
+                        )
+                    } else aud
+                }
+                val defaultAudioOpt = updatedAudio.firstOrNull { it.isRecommended } ?: updatedAudio.firstOrNull()
+                val updatedVideos = initial.variants.map { vid ->
+                    val repId = extractInternalFragments(vid.targetUrl).second
+                    val m = repId?.let { measuredByRepId[it] }
+                    val videoBytes = m?.first ?: vid.contentLengthBytes
+                    val audioBytes = defaultAudioOpt?.contentLengthBytes ?: 0L
+                    val totalBytes = if (videoBytes > 0L && !vid.isMuxedVideoSource) {
+                        videoBytes + audioBytes
+                    } else videoBytes
+                    val effectiveBw = if (m != null && totalBytes > 0L && vid.durationSec > 0.1) {
+                        ((totalBytes * 8.0) / vid.durationSec).toLong()
+                    } else {
+                        m?.second?.takeIf { it > 0L } ?: vid.bandwidthBps
+                    }
+                    vid.copy(
+                        contentLengthBytes = totalBytes,
+                        bandwidthBps = effectiveBw,
+                        pairedAudioUrl = vid.pairedAudioUrl ?: defaultAudioOpt?.targetUrl,
+                        audioBitrateKbps = vid.audioBitrateKbps.takeIf { it > 0 } ?: (defaultAudioOpt?.audioBitrateKbps ?: 0),
+                        isMeasuredSize = m != null
+                    )
+                }
+                initial.copy(variants = updatedVideos, audioVariants = updatedAudio)
+            }
+            StreamInspectionResult.NotMedia -> initial
         }
     }
 

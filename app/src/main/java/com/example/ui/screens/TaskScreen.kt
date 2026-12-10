@@ -248,7 +248,7 @@ fun TaskScreen(
                             text = if (selectedSubTab == 0) {
                                 "https://hd.kinopoisk.ru/..."
                             } else {
-                                "https://.../playlist.m3u8 or .mp4 / .mp3"
+                                strings.directUrlPlaceholder
                             },
                             color = TextMuted
                         )
@@ -275,7 +275,7 @@ fun TaskScreen(
                                     onClick = { onUrlChange("") },
                                     modifier = Modifier.testTag("clear_url_button")
                                 ) {
-                                    Icon(Icons.Filled.Clear, contentDescription = "Clear URL")
+                                    Icon(Icons.Filled.Clear, contentDescription = strings.clearUrl)
                                 }
                             } else {
                                 IconButton(
@@ -286,7 +286,7 @@ fun TaskScreen(
                                     },
                                     modifier = Modifier.testTag("paste_url_button")
                                 ) {
-                                    Icon(Icons.Filled.ContentPaste, contentDescription = "Paste URL")
+                                    Icon(Icons.Filled.ContentPaste, contentDescription = strings.pasteUrl)
                                 }
                             }
                         }
@@ -497,15 +497,15 @@ fun TaskScreen(
             text = {
                 Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
                     Text(
-                        "1. Press Play inside the In-App Browser: Many websites only load the .m3u8, .mp4, or .mp3 stream URL after you tap Play on the video or track.",
+                        strings.helpStep1,
                         style = MaterialTheme.typography.bodySmall
                     )
                     Text(
-                        "2. DRM-Protected Streaming Services: Paid platforms such as Netflix, Kinopoisk HD, Ivi, Okko, Wink, Megogo, and Spotify often encrypt streams with Widevine/CENC DRM. DRM-protected streams cannot be decrypted or saved offline, while non-DRM trailers, open streams, podcasts, and direct links download normally.",
+                        strings.helpStep2,
                         style = MaterialTheme.typography.bodySmall
                     )
                     Text(
-                        "3. Expired Token Links: If an .m3u8 link expired, re-open the webpage in the browser extractor to capture a fresh stream link.",
+                        strings.helpStep3,
                         style = MaterialTheme.typography.bodySmall
                     )
                 }

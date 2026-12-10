@@ -12,19 +12,26 @@ import androidx.activity.enableEdgeToEdge
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.activity.viewModels
 import androidx.compose.foundation.background
+import androidx.compose.foundation.clickable
+import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.WindowInsets
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.statusBars
+import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.windowInsetsPadding
+import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.AddCircle
 import androidx.compose.material.icons.filled.Download
+import androidx.compose.material.icons.filled.Language
 import androidx.compose.material.icons.filled.Movie
 import androidx.compose.material.icons.filled.Settings
 import androidx.compose.material.icons.outlined.AddCircleOutline
@@ -42,7 +49,9 @@ import androidx.compose.material3.NavigationRail
 import androidx.compose.material3.NavigationRailItem
 import androidx.compose.material3.NavigationRailItemDefaults
 import androidx.compose.material3.Scaffold
+import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
+import androidx.compose.material3.minimumInteractiveComponentSize
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.LaunchedEffect
@@ -59,11 +68,13 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.stringResource
+import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.core.content.ContextCompat
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.example.data.local.DownloadTaskEntity
 import com.example.ui.MainViewModel
+import com.example.ui.components.LanguagePickerDialog
 import com.example.ui.components.QualityPickerDialog
 import com.example.ui.i18n.LocalAppStrings
 import com.example.ui.i18n.StringsProvider
@@ -139,6 +150,7 @@ private fun VideoDownloaderRoot(viewModel: MainViewModel) {
 
     var currentMainTab by rememberSaveable { mutableIntStateOf(0) } // 0 = Task, 1 = Download, 2 = Library
     var overlayRoute by remember { mutableStateOf<OverlayRoute>(OverlayRoute.None) }
+    var showQuickLanguageDialog by remember { mutableStateOf(false) }
 
     val notificationPermissionLauncher = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.RequestPermission(),
@@ -260,13 +272,47 @@ private fun VideoDownloaderRoot(viewModel: MainViewModel) {
                             color = Color.White,
                             modifier = Modifier.weight(1f)
                         )
+                        val activeLangBadge = remember(settings.languageCode) {
+                            StringsProvider.effectiveLanguageCode(settings.languageCode)
+                                .take(2)
+                                .uppercase()
+                                .ifBlank { "EN" }
+                        }
+                        Surface(
+                            color = Color.White.copy(alpha = 0.16f),
+                            shape = RoundedCornerShape(16.dp),
+                            modifier = Modifier
+                                .minimumInteractiveComponentSize()
+                                .clickable { showQuickLanguageDialog = true }
+                                .testTag("topbar_language_button")
+                        ) {
+                            Row(
+                                modifier = Modifier.padding(horizontal = 10.dp, vertical = 6.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(4.dp)
+                            ) {
+                                Icon(
+                                    imageVector = Icons.Filled.Language,
+                                    contentDescription = strings.selectLanguage,
+                                    tint = Color.White,
+                                    modifier = Modifier.size(16.dp)
+                                )
+                                Text(
+                                    text = activeLangBadge,
+                                    style = MaterialTheme.typography.labelMedium,
+                                    fontWeight = FontWeight.Bold,
+                                    color = Color.White
+                                )
+                            }
+                        }
+                        Spacer(Modifier.width(4.dp))
                         IconButton(
                             onClick = { overlayRoute = OverlayRoute.Settings },
                             modifier = Modifier.testTag("settings_gear_button")
                         ) {
                             Icon(
                                 imageVector = Icons.Filled.Settings,
-                                contentDescription = "Settings",
+                                contentDescription = strings.settingsTitle,
                                 tint = Color.White
                             )
                         }
@@ -490,6 +536,14 @@ private fun VideoDownloaderRoot(viewModel: MainViewModel) {
             },
             onDismiss = viewModel::dismissQualityPicker
         )
+
+        if (showQuickLanguageDialog) {
+            LanguagePickerDialog(
+                selectedLanguageCode = settings.languageCode,
+                onSelectLanguage = viewModel::updateLanguage,
+                onDismiss = { showQuickLanguageDialog = false }
+            )
+        }
         } // end Box
     }
 }
