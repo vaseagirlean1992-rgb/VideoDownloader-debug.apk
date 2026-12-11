@@ -1,12 +1,15 @@
 package com.example.download
 
+import android.content.Context
 import android.media.MediaCodec
 import android.media.MediaCodecInfo
 import android.media.MediaExtractor
 import android.media.MediaFormat
 import android.media.MediaMetadataRetriever
 import android.media.MediaMuxer
+import android.net.Uri
 import java.io.File
+import java.io.FileInputStream
 import java.io.FileOutputStream
 import java.io.RandomAccessFile
 import java.nio.ByteBuffer
@@ -2682,5 +2685,139 @@ object MediaMuxerHelper {
             runCatching { extractor.release() }
         }
         return false
+    }
+
+    fun compareSourceAndUriHeadTail(context: Context, sourceFile: File, savedUri: Uri): String? {
+        val expectedSize = sourceFile.length()
+        if (expectedSize <= 0L) return "Source file is empty"
+        val resolver = context.contentResolver
+
+        val reportedLen = runCatching {
+            resolver.openAssetFileDescriptor(savedUri, "r")?.use { it.length } ?: -1L
+        }.getOrDefault(-1L)
+        if (reportedLen >= 0L && reportedLen != expectedSize) {
+            return "Saved file size mismatch ($reportedLen of $expectedSize B)"
+        }
+
+        val chunkLen = minOf(4096L, expectedSize).toInt()
+        val srcHead = ByteArray(chunkLen)
+        val srcTail = ByteArray(chunkLen)
+        RandomAccessFile(sourceFile, "r").use { raf ->
+            raf.seek(0L)
+            raf.readFully(srcHead)
+            if (expectedSize > chunkLen) {
+                raf.seek(expectedSize - chunkLen)
+                raf.readFully(srcTail)
+            }
+        }
+
+        val pfd = runCatching { resolver.openFileDescriptor(savedUri, "r") }.getOrNull()
+        if (pfd != null) {
+            val statLen = pfd.statSize
+            if (statLen >= 0L && statLen != expectedSize) {
+                runCatching { pfd.close() }
+                return "Saved descriptor size mismatch ($statLen of $expectedSize B)"
+            }
+            android.os.ParcelFileDescriptor.AutoCloseInputStream(pfd).use { fis ->
+                val ch = fis.channel
+                val headBuf = ByteBuffer.allocate(chunkLen)
+                ch.position(0L)
+                while (headBuf.hasRemaining()) {
+                    if (ch.read(headBuf) < 0) break
+                }
+                if (headBuf.position() != chunkLen || !srcHead.contentEquals(headBuf.array())) {
+                    return "Storage corrupted file header bytes"
+                }
+                if (expectedSize > chunkLen) {
+                    val tailBuf = ByteBuffer.allocate(chunkLen)
+                    ch.position(expectedSize - chunkLen)
+                    while (tailBuf.hasRemaining()) {
+                        if (ch.read(tailBuf) < 0) break
+                    }
+                    if (tailBuf.position() != chunkLen || !srcTail.contentEquals(tailBuf.array())) {
+                        return "Storage corrupted end of file bytes"
+                    }
+                }
+            }
+        } else {
+            val dstHead = ByteArray(chunkLen)
+            val read = resolver.openInputStream(savedUri)?.use { inp ->
+                var off = 0
+                while (off < chunkLen) {
+                    val r = inp.read(dstHead, off, chunkLen - off)
+                    if (r <= 0) break
+                    off += r
+                }
+                off
+            } ?: return "Cannot open saved file for read verification"
+            if (read != chunkLen || !srcHead.contentEquals(dstHead)) {
+                return "Storage corrupted file header bytes"
+            }
+        }
+        return null
+    }
+
+    fun verifySavedMediaUri(
+        context: Context,
+        savedUri: Uri,
+        sourceFile: File,
+        expectedExt: String
+    ): String? {
+        compareSourceAndUriHeadTail(context, sourceFile, savedUri)?.let { return it }
+
+        val extractor = MediaExtractor()
+        try {
+            extractor.setDataSource(context, savedUri, null)
+            var targetTrack = -1
+            for (i in 0 until extractor.trackCount) {
+                val mime = extractor.getTrackFormat(i).getString(MediaFormat.KEY_MIME).orEmpty()
+                if (mime.startsWith("video/")) {
+                    targetTrack = i
+                    break
+                } else if (targetTrack < 0 && mime.startsWith("audio/")) {
+                    targetTrack = i
+                }
+            }
+            if (targetTrack < 0) {
+                return "No playable track found in saved file"
+            }
+            val trackFormat = extractor.getTrackFormat(targetTrack)
+            val durationUs = if (trackFormat.containsKey(MediaFormat.KEY_DURATION)) {
+                trackFormat.getLong(MediaFormat.KEY_DURATION)
+            } else {
+                val r = MediaMetadataRetriever()
+                try {
+                    r.setDataSource(context, savedUri)
+                    (r.extractMetadata(MediaMetadataRetriever.METADATA_KEY_DURATION)?.toLongOrNull() ?: 0L) * 1000L
+                } catch (_: Exception) {
+                    0L
+                } finally {
+                    runCatching { r.release() }
+                }
+            }
+            extractor.selectTrack(targetTrack)
+            var sampleBuf = ByteBuffer.allocate(1024 * 1024)
+            val firstSampleSize = readSampleSafe(extractor, sampleBuf) { grown -> sampleBuf = grown }
+            if (firstSampleSize <= 0) {
+                return "Saved file has no readable media samples"
+            }
+            val checkMidpointSeek = expectedExt.lowercase() in setOf("mp4", "m4a", "m4v", "webm") &&
+                durationUs >= 10_000_000L
+            if (checkMidpointSeek) {
+                extractor.seekTo(durationUs / 2L, MediaExtractor.SEEK_TO_PREVIOUS_SYNC)
+                if (extractor.sampleTrackIndex < 0) {
+                    return "Saved file cannot seek to midpoint"
+                }
+                val midSampleSize = readSampleSafe(extractor, sampleBuf) { grown -> sampleBuf = grown }
+                if (midSampleSize <= 0) {
+                    return "Saved file midpoint sample unreadable"
+                }
+            }
+            return null
+        } catch (t: Throwable) {
+            return "Saved file failed container check: ${t.message ?: t.javaClass.simpleName}"
+        } finally {
+            runCatching { extractor.release() }
+        }
     }
 }

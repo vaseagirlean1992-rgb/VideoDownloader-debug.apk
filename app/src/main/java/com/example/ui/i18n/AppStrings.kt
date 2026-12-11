@@ -181,7 +181,8 @@ data class AppStrings(
     val addPattern: String = "Add pattern",
     val deleteRule: String = "Delete rule",
     val playbackBack10s: String = "Back 10s",
-    val playbackForward10s: String = "Forward 10s"
+    val playbackForward10s: String = "Forward 10s",
+    val sdFallbackSavedToPhone: String = "SD card corrupted or rejected this file; saved safely to Phone storage instead."
 ) {
     fun describeHeight(height: Int): String {
         return when {
@@ -397,7 +398,8 @@ object StringsProvider {
         addPattern = "Adaugă șablon",
         deleteRule = "Șterge regula",
         playbackBack10s = "Înapoi 10s",
-        playbackForward10s = "Înainte 10s"
+        playbackForward10s = "Înainte 10s",
+        sdFallbackSavedToPhone = "Cardul micro SD a corupt sau refuzat fișierul; videoclipul a fost salvat în siguranță în memoria telefonului."
     )
 
     private val russianStrings = AppStrings(
@@ -522,7 +524,8 @@ object StringsProvider {
         addPattern = "Добавить шаблон",
         deleteRule = "Удалить правило",
         playbackBack10s = "Назад на 10с",
-        playbackForward10s = "Вперёд на 10с"
+        playbackForward10s = "Вперёд на 10с",
+        sdFallbackSavedToPhone = "SD-карта повредила или отклонила файл; видео безопасно сохранено в память телефона."
     )
 
     private val ukrainianStrings = AppStrings(

@@ -1199,6 +1199,18 @@ class DownloadEngine(
         )
         DownloadForegroundService.showCompletionNotification(context, saved.displayName, success = true)
         notifyCompletion(settings.soundNotificationEnabled, settings.vibrateNotificationEnabled, isSuccess = true)
+        saved.fallbackWarning?.let {
+            val localizedWarning = com.example.ui.i18n.StringsProvider
+                .resolve(settings.languageCode)
+                .sdFallbackSavedToPhone
+            android.os.Handler(android.os.Looper.getMainLooper()).post {
+                android.widget.Toast.makeText(
+                    context,
+                    localizedWarning,
+                    android.widget.Toast.LENGTH_LONG
+                ).show()
+            }
+        }
     }
 
     private fun notifyCompletion(sound: Boolean, vibrate: Boolean, isSuccess: Boolean = true) {

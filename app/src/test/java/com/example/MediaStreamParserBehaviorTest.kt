@@ -621,4 +621,52 @@ class MediaStreamParserBehaviorTest {
         val htmlBytes = "<!DOCTYPE html><html><body>403 Forbidden</body></html>".toByteArray()
         assertEquals(-1, com.example.download.MediaMuxerHelper.findMpegTsSyncOffset(htmlBytes))
     }
+
+    @Test
+    fun mediaMuxerHelper_compareSourceAndUriHeadTail_detectsCorruptionAndTruncation() {
+        val context = org.robolectric.RuntimeEnvironment.getApplication()
+        val src = kotlin.io.path.createTempFile("src_vid", ".mp4").toFile()
+        val dstOk = kotlin.io.path.createTempFile("dst_ok", ".mp4").toFile()
+        val dstCorruptTail = kotlin.io.path.createTempFile("dst_bad_tail", ".mp4").toFile()
+        val dstTruncated = kotlin.io.path.createTempFile("dst_trunc", ".mp4").toFile()
+        try {
+            val payload = ByteArray(16 * 1024) { idx -> ((idx * 31) and 0xFF).toByte() }
+            src.writeBytes(payload)
+
+            dstOk.writeBytes(payload)
+            assertEquals(
+                null,
+                com.example.download.MediaMuxerHelper.compareSourceAndUriHeadTail(
+                    context,
+                    src,
+                    android.net.Uri.fromFile(dstOk)
+                )
+            )
+
+            val corruptTail = payload.copyOf()
+            for (i in (corruptTail.size - 512) until corruptTail.size) {
+                corruptTail[i] = 0
+            }
+            dstCorruptTail.writeBytes(corruptTail)
+            val tailErr = com.example.download.MediaMuxerHelper.compareSourceAndUriHeadTail(
+                context,
+                src,
+                android.net.Uri.fromFile(dstCorruptTail)
+            )
+            assertTrue("Expected tail mismatch error, got null", tailErr != null)
+
+            dstTruncated.writeBytes(payload.copyOf(8192))
+            val truncErr = com.example.download.MediaMuxerHelper.compareSourceAndUriHeadTail(
+                context,
+                src,
+                android.net.Uri.fromFile(dstTruncated)
+            )
+            assertTrue("Expected truncation error, got null", truncErr != null)
+        } finally {
+            src.delete()
+            dstOk.delete()
+            dstCorruptTail.delete()
+            dstTruncated.delete()
+        }
+    }
 }

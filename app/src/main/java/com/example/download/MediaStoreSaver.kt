@@ -16,7 +16,8 @@ data class SavedMediaResult(
     val displayName: String,
     val localFilePath: String?,
     val mediaStoreUri: String?,
-    val sizeBytes: Long
+    val sizeBytes: Long,
+    val fallbackWarning: String? = null
 )
 
 object MediaStoreSaver {
@@ -196,6 +197,127 @@ object MediaStoreSaver {
             .ifBlank { "media_${System.currentTimeMillis()}" }
     }
 
+    private fun resolveMediaStoreRelativePathForTree(
+        subPath: String,
+        isAudio: Boolean
+    ): String? {
+        val clean = subPath.trim('/')
+        val root = clean.substringBefore('/').lowercase()
+        val allowedRoots = if (isAudio) {
+            setOf("music", "download", "downloads")
+        } else {
+            setOf("movies", "download", "downloads", "dcim", "pictures")
+        }
+        return when {
+            clean.isBlank() -> if (isAudio) "${Environment.DIRECTORY_MUSIC}/VideoDownloader" else "${Environment.DIRECTORY_MOVIES}/VideoDownloader"
+            root == "downloads" -> if (clean.contains('/')) "${Environment.DIRECTORY_DOWNLOADS}/${clean.substringAfter('/')}" else Environment.DIRECTORY_DOWNLOADS
+            root in allowedRoots -> clean
+            else -> null
+        }
+    }
+
+    private fun copyFileToStream(
+        sourceFile: File,
+        out: java.io.OutputStream,
+        expectedSize: Long,
+        onProgress: ((Float) -> Unit)?
+    ): Long {
+        val sourceSize = expectedSize.coerceAtLeast(1L)
+        val buf = ByteArray(256 * 1024)
+        var copied = 0L
+        var lastReportMs = 0L
+        sourceFile.inputStream().use { input ->
+            while (true) {
+                val read = input.read(buf)
+                if (read <= 0) break
+                out.write(buf, 0, read)
+                copied += read
+                if (onProgress != null) {
+                    val now = System.currentTimeMillis()
+                    if (now - lastReportMs >= 300L) {
+                        lastReportMs = now
+                        onProgress((copied.toFloat() / sourceSize).coerceIn(0f, 1f))
+                    }
+                }
+            }
+        }
+        out.flush()
+        if (out is java.io.FileOutputStream) {
+            runCatching { out.fd.sync() }
+        }
+        return copied
+    }
+
+    private fun saveViaMediaStoreVolume(
+        context: Context,
+        volumeName: String,
+        relativePath: String,
+        sourceFile: File,
+        fileName: String,
+        mimeType: String,
+        extension: String,
+        isAudio: Boolean,
+        expectedSize: Long,
+        onProgress: ((Float) -> Unit)?
+    ): SavedMediaResult {
+        val resolver = context.contentResolver
+        val collection = if (isAudio) {
+            MediaStore.Audio.Media.getContentUri(volumeName)
+        } else {
+            MediaStore.Video.Media.getContentUri(volumeName)
+        }
+        val values = ContentValues().apply {
+            put(MediaStore.MediaColumns.DISPLAY_NAME, fileName)
+            put(MediaStore.MediaColumns.MIME_TYPE, mimeType)
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                put(MediaStore.MediaColumns.RELATIVE_PATH, relativePath)
+                put(MediaStore.MediaColumns.IS_PENDING, 1)
+            }
+        }
+        val insertedUri = resolver.insert(collection, values)
+            ?: throw IOException("Cannot insert into MediaStore volume $volumeName.")
+        try {
+            val outStream = resolver.openOutputStream(insertedUri, "w")
+                ?: throw IOException("Cannot open MediaStore output stream.")
+            val copied = outStream.use { out ->
+                copyFileToStream(sourceFile, out, expectedSize, onProgress)
+            }
+            if (copied != expectedSize) {
+                throw IOException("Incomplete write to MediaStore ($copied of $expectedSize bytes).")
+            }
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                values.clear()
+                values.put(MediaStore.MediaColumns.IS_PENDING, 0)
+                resolver.update(insertedUri, values, null, null)
+            }
+            MediaMuxerHelper.verifySavedMediaUri(context, insertedUri, sourceFile, extension)?.let { reason ->
+                throw IOException(reason)
+            }
+            val actualDisplayName = runCatching {
+                resolver.query(
+                    insertedUri,
+                    arrayOf(MediaStore.MediaColumns.DISPLAY_NAME),
+                    null,
+                    null,
+                    null
+                )?.use { c ->
+                    if (c.moveToFirst() && !c.isNull(0)) c.getString(0) else null
+                }
+            }.getOrNull()?.takeIf { it.isNotBlank() } ?: fileName
+            onProgress?.invoke(1f)
+            return SavedMediaResult(
+                displayName = actualDisplayName,
+                localFilePath = null,
+                mediaStoreUri = insertedUri.toString(),
+                sizeBytes = expectedSize
+            )
+        } catch (e: Exception) {
+            runCatching { resolver.delete(insertedUri, null, null) }
+            if (e is IOException) throw e
+            throw IOException("MediaStore write failed: ${e.message}", e)
+        }
+    }
+
     fun saveToDeviceMediaLibrary(
         context: Context,
         sourceFile: File,
@@ -227,99 +349,131 @@ object MediaStoreSaver {
         if (!customTreeUri.isNullOrBlank()) {
             val resolver = context.contentResolver
             val treeUri = Uri.parse(customTreeUri)
-            val parentDocId = DocumentsContract.getTreeDocumentId(treeUri)
+            val parentDocId = DocumentsContract.getTreeDocumentId(treeUri).orEmpty()
+            val volumeId = parentDocId.substringBefore(':').trim()
+            val subPath = parentDocId.substringAfter(':', "").trim('/')
+            var externalFailureReason: String? = null
+
+            // 1) Prefer native MediaStore on Android Q+ for indexed SD cards / external volumes
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                val matchedVolume = runCatching {
+                    val vols = MediaStore.getExternalVolumeNames(context)
+                    when {
+                        volumeId.equals("primary", ignoreCase = true) -> MediaStore.VOLUME_EXTERNAL_PRIMARY
+                        volumeId.isNotBlank() -> vols.firstOrNull { it.equals(volumeId, ignoreCase = true) }
+                        else -> null
+                    }
+                }.getOrNull()
+                val relPath = resolveMediaStoreRelativePathForTree(subPath, isAudio)
+                if (matchedVolume != null && relPath != null) {
+                    try {
+                        return saveViaMediaStoreVolume(
+                            context = context,
+                            volumeName = matchedVolume,
+                            relativePath = relPath,
+                            sourceFile = sourceFile,
+                            fileName = fileName,
+                            mimeType = mimeType,
+                            extension = extension,
+                            isAudio = isAudio,
+                            expectedSize = expectedSize,
+                            onProgress = onProgress
+                        )
+                    } catch (e: Exception) {
+                        externalFailureReason = e.message
+                    }
+                }
+            }
+
+            // 2) Fallback to SAF with single-owner AutoCloseOutputStream + strict post-write verification
             val parentDocUri = DocumentsContract.buildDocumentUriUsingTree(treeUri, parentDocId)
             val createdUri = DocumentsContract.createDocument(resolver, parentDocUri, mimeType, fileName)
-                ?: throw IOException("Cannot write to the selected SD card / custom folder. Please re-select the folder in Settings.")
-            try {
-                val buf = ByteArray(256 * 1024)
-                var copied = 0L
-                var lastReportMs = 0L
-                val pfd = runCatching { resolver.openFileDescriptor(createdUri, "w") }.getOrNull()
-                if (pfd != null) {
-                    pfd.use { descriptor ->
-                        java.io.FileOutputStream(descriptor.fileDescriptor).use { out ->
-                            sourceFile.inputStream().use { input ->
-                                while (true) {
-                                    val read = input.read(buf)
-                                    if (read <= 0) break
-                                    out.write(buf, 0, read)
-                                    copied += read
-                                    if (onProgress != null) {
-                                        val now = System.currentTimeMillis()
-                                        if (now - lastReportMs >= 300L) {
-                                            lastReportMs = now
-                                            onProgress((copied.toFloat() / sourceSize).coerceIn(0f, 1f))
-                                        }
-                                    }
-                                }
-                            }
-                            out.flush()
-                            runCatching { descriptor.fileDescriptor.sync() }
+            if (createdUri != null) {
+                try {
+                    val pfd = runCatching { resolver.openFileDescriptor(createdUri, "w") }.getOrNull()
+                    val copied = if (pfd != null) {
+                        android.os.ParcelFileDescriptor.AutoCloseOutputStream(pfd).use { out ->
+                            copyFileToStream(sourceFile, out, expectedSize, onProgress)
+                        }
+                    } else {
+                        val outStream = resolver.openOutputStream(createdUri, "w")
+                            ?: throw IOException("Cannot open output stream on selected SD card folder.")
+                        outStream.use { out ->
+                            copyFileToStream(sourceFile, out, expectedSize, onProgress)
                         }
                     }
-                } else {
-                    val outStream = resolver.openOutputStream(createdUri, "w")
-                        ?: throw IOException("Cannot open output stream on selected SD card folder.")
-                    outStream.use { out ->
-                        sourceFile.inputStream().use { input ->
-                            while (true) {
-                                val read = input.read(buf)
-                                if (read <= 0) break
-                                out.write(buf, 0, read)
-                                copied += read
-                                if (onProgress != null) {
-                                    val now = System.currentTimeMillis()
-                                    if (now - lastReportMs >= 300L) {
-                                        lastReportMs = now
-                                        onProgress((copied.toFloat() / sourceSize).coerceIn(0f, 1f))
-                                    }
-                                }
-                            }
-                        }
-                        out.flush()
+                    if (copied != expectedSize) {
+                        throw IOException("Incomplete copy to SD card / USB storage ($copied of $expectedSize bytes written).")
                     }
+                    val reportedDocSize = runCatching {
+                        resolver.query(
+                            createdUri,
+                            arrayOf(DocumentsContract.Document.COLUMN_SIZE),
+                            null,
+                            null,
+                            null
+                        )?.use { cursor ->
+                            if (cursor.moveToFirst() && !cursor.isNull(0)) cursor.getLong(0) else -1L
+                        } ?: -1L
+                    }.getOrDefault(-1L)
+                    if (reportedDocSize > 0L && reportedDocSize < expectedSize) {
+                        throw IOException("SD card / USB storage truncated the saved file ($reportedDocSize of $expectedSize bytes).")
+                    }
+                    MediaMuxerHelper.verifySavedMediaUri(context, createdUri, sourceFile, extension)?.let { reason ->
+                        throw IOException("SD card / USB verification failed: $reason")
+                    }
+                    onProgress?.invoke(1f)
+                    return SavedMediaResult(
+                        displayName = fileName,
+                        localFilePath = null,
+                        mediaStoreUri = createdUri.toString(),
+                        sizeBytes = expectedSize
+                    )
+                } catch (e: Exception) {
+                    runCatching { DocumentsContract.deleteDocument(resolver, createdUri) }
+                    externalFailureReason = e.message ?: externalFailureReason
                 }
-                if (copied != expectedSize) {
-                    throw IOException("Incomplete copy to SD card / USB storage ($copied of $expectedSize bytes written).")
-                }
-                val reportedDocSize = runCatching {
-                    resolver.query(
-                        createdUri,
-                        arrayOf(DocumentsContract.Document.COLUMN_SIZE),
-                        null,
-                        null,
-                        null
-                    )?.use { cursor ->
-                        if (cursor.moveToFirst() && !cursor.isNull(0)) cursor.getLong(0) else -1L
-                    } ?: -1L
-                }.getOrDefault(-1L)
-                if (reportedDocSize > 0L && reportedDocSize < expectedSize) {
-                    throw IOException("SD card / USB storage truncated the saved file ($reportedDocSize of $expectedSize bytes).")
-                }
-                onProgress?.invoke(1f)
-                return SavedMediaResult(
-                    displayName = fileName,
-                    localFilePath = null,
-                    mediaStoreUri = createdUri.toString(),
-                    sizeBytes = expectedSize
-                )
-            } catch (e: Exception) {
-                runCatching { DocumentsContract.deleteDocument(resolver, createdUri) }
-                if (e is IOException) throw e
-                throw IOException("Cannot write to the selected SD card / custom folder: ${e.message}", e)
+            } else if (externalFailureReason == null) {
+                externalFailureReason = "Cannot create file on selected SD card / USB folder."
             }
+
+            // 3) If external SD/USB corrupted or rejected the verified video, save to Phone internal MediaStore if space allows
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                val internalFree = getAvailableStorageBytes(context, null)
+                if (internalFree >= expectedSize + 64L * 1024L * 1024L) {
+                    val fallbackRelativeRoot = if (isAudio) Environment.DIRECTORY_MUSIC else Environment.DIRECTORY_MOVIES
+                    val subFolder = folderName.trim().ifBlank { fallbackRelativeRoot }
+                    val fallbackRelPath = if (subFolder.equals(fallbackRelativeRoot, ignoreCase = true)) {
+                        "$fallbackRelativeRoot/VideoDownloader"
+                    } else {
+                        "$fallbackRelativeRoot/$subFolder"
+                    }
+                    val internalRes = runCatching {
+                        saveViaMediaStoreVolume(
+                            context = context,
+                            volumeName = MediaStore.VOLUME_EXTERNAL_PRIMARY,
+                            relativePath = fallbackRelPath,
+                            sourceFile = sourceFile,
+                            fileName = fileName,
+                            mimeType = mimeType,
+                            extension = extension,
+                            isAudio = isAudio,
+                            expectedSize = expectedSize,
+                            onProgress = onProgress
+                        )
+                    }.getOrNull()
+                    if (internalRes != null) {
+                        return internalRes.copy(
+                            fallbackWarning = externalFailureReason ?: "SD card corrupted saved file; saved to Phone storage instead."
+                        )
+                    }
+                }
+            }
+            throw IOException(externalFailureReason ?: "Cannot write verified file to the selected SD card / USB folder.")
         }
 
         var insertedUri: Uri? = null
-        var mediaStoreWriteSucceeded = false
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
-            val resolver = context.contentResolver
-            val collection = if (isAudio) {
-                MediaStore.Audio.Media.getContentUri(MediaStore.VOLUME_EXTERNAL_PRIMARY)
-            } else {
-                MediaStore.Video.Media.getContentUri(MediaStore.VOLUME_EXTERNAL_PRIMARY)
-            }
             val relativeRoot = if (isAudio) Environment.DIRECTORY_MUSIC else Environment.DIRECTORY_MOVIES
             val subFolder = folderName.trim().ifBlank { relativeRoot }
             val relativePath = if (subFolder.equals(relativeRoot, ignoreCase = true)) {
@@ -327,61 +481,23 @@ object MediaStoreSaver {
             } else {
                 "$relativeRoot/$subFolder"
             }
-
-            val values = ContentValues().apply {
-                put(MediaStore.MediaColumns.DISPLAY_NAME, fileName)
-                put(MediaStore.MediaColumns.MIME_TYPE, mimeType)
-                put(MediaStore.MediaColumns.RELATIVE_PATH, relativePath)
-                put(MediaStore.MediaColumns.IS_PENDING, 1)
+            val primaryRes = runCatching {
+                saveViaMediaStoreVolume(
+                    context = context,
+                    volumeName = MediaStore.VOLUME_EXTERNAL_PRIMARY,
+                    relativePath = relativePath,
+                    sourceFile = sourceFile,
+                    fileName = fileName,
+                    mimeType = mimeType,
+                    extension = extension,
+                    isAudio = isAudio,
+                    expectedSize = expectedSize,
+                    onProgress = onProgress
+                )
+            }.getOrNull()
+            if (primaryRes != null) {
+                return primaryRes
             }
-
-            try {
-                insertedUri = resolver.insert(collection, values)
-                if (insertedUri != null) {
-                    val buf = ByteArray(256 * 1024)
-                    var copied = 0L
-                    var lastReportMs = 0L
-                    resolver.openOutputStream(insertedUri)?.use { out ->
-                        sourceFile.inputStream().use { input ->
-                            while (true) {
-                                val read = input.read(buf)
-                                if (read <= 0) break
-                                out.write(buf, 0, read)
-                                copied += read
-                                if (onProgress != null) {
-                                    val now = System.currentTimeMillis()
-                                    if (now - lastReportMs >= 300L) {
-                                        lastReportMs = now
-                                        onProgress((copied.toFloat() / sourceSize).coerceIn(0f, 1f))
-                                    }
-                                }
-                            }
-                        }
-                        out.flush()
-                    } ?: throw IOException("Cannot open MediaStore output stream.")
-                    if (copied != expectedSize) {
-                        throw IOException("Incomplete write to MediaStore ($copied of $expectedSize bytes).")
-                    }
-                    values.clear()
-                    values.put(MediaStore.MediaColumns.IS_PENDING, 0)
-                    resolver.update(insertedUri, values, null, null)
-                    onProgress?.invoke(1f)
-                    mediaStoreWriteSucceeded = true
-                }
-            } catch (_: Exception) {
-                insertedUri?.let { runCatching { resolver.delete(it, null, null) } }
-                insertedUri = null
-                mediaStoreWriteSucceeded = false
-            }
-        }
-
-        if (mediaStoreWriteSucceeded && insertedUri != null) {
-            return SavedMediaResult(
-                displayName = fileName,
-                localFilePath = null,
-                mediaStoreUri = insertedUri.toString(),
-                sizeBytes = expectedSize
-            )
         }
 
         // Fallback for pre-Android 10 or failed MediaStore write: keep readable copy in app-owned directory
