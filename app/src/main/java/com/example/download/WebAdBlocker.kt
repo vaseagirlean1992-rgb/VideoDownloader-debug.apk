@@ -11,16 +11,47 @@ object WebAdBlocker {
         "sso.",
         "oauth.",
         "login.",
+        "auth.",
+        "signin.",
         "accounts.google.",
+        "apis.google.",
+        "appleid.apple.",
+        "id.vk.",
+        "oauth.vk.",
+        "connect.ok.ru",
+        "oauth.mail.ru",
         "smartcaptcha.",
         "captcha.",
         "recaptcha.",
         "hcaptcha.",
         "challenges.cloudflare.com",
+        "turnstile.",
         "strm.yandex",
         "strm-playlists.",
         "vcdn.biz",
         "googlevideo.com"
+    )
+
+    private val AUTH_ONLY_HOST_MARKERS = listOf(
+        "passport.",
+        "sso.",
+        "oauth.",
+        "login.",
+        "auth.",
+        "signin.",
+        "accounts.google.",
+        "apis.google.",
+        "appleid.apple.",
+        "id.vk.",
+        "oauth.vk.",
+        "connect.ok.ru",
+        "oauth.mail.ru",
+        "smartcaptcha.",
+        "captcha.",
+        "recaptcha.",
+        "hcaptcha.",
+        "challenges.cloudflare.com",
+        "turnstile."
     )
 
     private val AD_HOSTS = listOf(
@@ -175,6 +206,33 @@ object WebAdBlocker {
             lower.contains("/play/embed")
     }
 
+    fun isAuthOrVerificationPage(pageUrl: String?): Boolean {
+        if (pageUrl.isNullOrBlank()) return false
+        val lower = pageUrl.lowercase()
+        val parsed = runCatching { Uri.parse(lower) }.getOrNull() ?: return false
+        val host = parsed.host.orEmpty()
+        val path = parsed.path.orEmpty()
+        if (host.isNotBlank() && AUTH_ONLY_HOST_MARKERS.any { marker ->
+                if (marker.endsWith(".")) host.startsWith(marker) || host.contains(".$marker")
+                else hostMatchesDomain(host, marker) || host.contains(marker)
+            }
+        ) {
+            return true
+        }
+        return path.startsWith("/new_auth") ||
+            path.contains("/new_auth") ||
+            path.startsWith("/auth") ||
+            path.contains("/auth/") ||
+            path.startsWith("/oauth") ||
+            path.contains("/oauth/") ||
+            path.startsWith("/login") ||
+            path.contains("/login/") ||
+            path.startsWith("/signin") ||
+            path.startsWith("/sign-in") ||
+            path.startsWith("/sso") ||
+            path.contains("/sso/")
+    }
+
     fun isAdOrTrackerRequest(
         url: String,
         isMainFrame: Boolean,
@@ -182,6 +240,7 @@ object WebAdBlocker {
         pageUrl: String? = null
     ): Boolean {
         if (isMainFrame) return false
+        if (isAuthOrVerificationPage(pageUrl) || isAuthOrVerificationPage(url)) return false
         val lower = url.lowercase()
         if (!lower.startsWith("http://") && !lower.startsWith("https://")) return false
 

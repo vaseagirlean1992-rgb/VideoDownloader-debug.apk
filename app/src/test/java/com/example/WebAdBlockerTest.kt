@@ -71,5 +71,26 @@ class WebAdBlockerTest {
         val jsResp = WebAdBlocker.emptyAdBlockResponse("https://yastatic.net/pcode/adfox/loader.js")
         assertTrue(jsResp.statusCode == 200)
         assertTrue(jsResp.mimeType == "application/javascript")
+
+        // Auth, OAuth, and captcha flows must never be blocked
+        assertTrue(WebAdBlocker.isAuthOrVerificationPage("https://megogo.net/new_auth?redirect=/ru"))
+        assertTrue(WebAdBlocker.isAuthOrVerificationPage("https://accounts.google.com/o/oauth2/v2/auth"))
+        assertFalse(WebAdBlocker.isAuthOrVerificationPage("https://megogo.net/ru/film/12345"))
+        assertFalse(
+            WebAdBlocker.isAdOrTrackerRequest(
+                url = "https://connect.facebook.net/en_US/sdk.js",
+                isMainFrame = false,
+                customIgnorePatterns = listOf("connect.facebook.net", "googletagmanager.com"),
+                pageUrl = "https://megogo.net/new_auth"
+            )
+        )
+        assertFalse(
+            WebAdBlocker.isAdOrTrackerRequest(
+                url = "https://www.googletagmanager.com/gtm.js?id=GTM-123",
+                isMainFrame = false,
+                customIgnorePatterns = listOf("googletagmanager.com"),
+                pageUrl = "https://accounts.google.com/v3/signin"
+            )
+        )
     }
 }

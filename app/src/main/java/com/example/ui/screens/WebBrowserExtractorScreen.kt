@@ -98,6 +98,8 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.compose.ui.viewinterop.AndroidView
+import androidx.compose.ui.window.Dialog
+import androidx.compose.ui.window.DialogProperties
 import androidx.webkit.WebSettingsCompat
 import androidx.webkit.WebViewFeature
 import com.example.data.local.MediaOutputType
@@ -150,7 +152,9 @@ fun WebBrowserExtractorScreen(
     var isBlankPageHintVisible by remember { mutableStateOf(false) }
     var lastJsError by remember { mutableStateOf<String?>(null) }
     var isWebViewDisposed by remember { mutableStateOf(false) }
-    var lastHeaderInjectedUrl by remember { mutableStateOf<String?>(null) }
+    var popupWebView by remember { mutableStateOf<WebView?>(null) }
+    var popupTitle by remember { mutableStateOf("") }
+    var popupProgress by remember { mutableIntStateOf(0) }
 
     val latestOnResourceSeen by rememberUpdatedState(onResourceSeen)
     val latestOnPageChanged by rememberUpdatedState(onPageChanged)
@@ -878,8 +882,26 @@ fun WebBrowserExtractorScreen(
         """.trimIndent()
     }
 
-    val webView = remember {
-        WebView(context).apply {
+    fun closePopupWebView() {
+        val currentPopup = popupWebView ?: return
+        popupWebView = null
+        popupTitle = ""
+        popupProgress = 0
+        runCatching { CookieManager.getInstance().flush() }
+        runCatching { (currentPopup.parent as? ViewGroup)?.removeView(currentPopup) }
+        runCatching { currentPopup.stopLoading() }
+        runCatching { currentPopup.destroy() }
+    }
+
+    fun buildCleanMobileUa(rawUa: String): String {
+        return rawUa
+            .replace(Regex(""";\s*wv\b"""), "")
+            .replace("Version/4.0 ", "")
+            .ifBlank { MediaStreamParser.DEFAULT_USER_AGENT }
+    }
+
+    fun configureBrowserWebView(target: WebView, desktopMode: Boolean) {
+        target.apply {
             layoutParams = ViewGroup.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT,
                 ViewGroup.LayoutParams.MATCH_PARENT
@@ -888,18 +910,9 @@ fun WebBrowserExtractorScreen(
             isFocusableInTouchMode = true
             CookieManager.getInstance().setAcceptCookie(true)
             CookieManager.getInstance().setAcceptThirdPartyCookies(this, true)
-            val realSystemUa = settings.userAgentString
-                .replace("; wv", "")
-                .replace("Version/4.0 ", "")
-                .ifBlank { MediaStreamParser.DEFAULT_USER_AGENT }
-            runCatching {
-                ServiceWorkerController.getInstance().serviceWorkerWebSettings.apply {
-                    allowContentAccess = true
-                    allowFileAccess = true
-                    blockNetworkLoads = false
-                    cacheMode = WebSettings.LOAD_DEFAULT
-                }
-            }
+            val realSystemUa = buildCleanMobileUa(settings.userAgentString)
+            val chromeVer = Regex("""Chrome/([0-9.]+)""").find(realSystemUa)?.groupValues?.getOrNull(1) ?: "131.0.0.0"
+            val desktopUa = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/$chromeVer Safari/537.36"
             if (WebViewFeature.isFeatureSupported(WebViewFeature.REQUESTED_WITH_HEADER_ALLOW_LIST)) {
                 runCatching {
                     WebSettingsCompat.setRequestedWithHeaderOriginAllowList(settings, emptySet())
@@ -929,7 +942,21 @@ fun WebBrowserExtractorScreen(
                 displayZoomControls = false
                 loadWithOverviewMode = true
                 useWideViewPort = true
-                userAgentString = realSystemUa
+                userAgentString = if (desktopMode) desktopUa else realSystemUa
+            }
+        }
+    }
+
+    val webView = remember {
+        WebView(context).apply {
+            configureBrowserWebView(this, desktopMode = false)
+            runCatching {
+                ServiceWorkerController.getInstance().serviceWorkerWebSettings.apply {
+                    allowContentAccess = true
+                    allowFileAccess = true
+                    blockNetworkLoads = false
+                    cacheMode = WebSettings.LOAD_DEFAULT
+                }
             }
             addJavascriptInterface(
                 object {
@@ -1075,7 +1102,6 @@ fun WebBrowserExtractorScreen(
     fun loadUrlWithLanguageHeaders(targetUrl: String) {
         if (isWebViewDisposed) return
         val acceptLang = acceptLanguageHeaderFor(targetUrl, latestLanguageCode)
-        lastHeaderInjectedUrl = targetUrl
         webView.loadUrl(targetUrl, mapOf("Accept-Language" to acceptLang))
     }
 
@@ -1171,6 +1197,8 @@ fun WebBrowserExtractorScreen(
     DisposableEffect(Unit) {
         onDispose {
             isWebViewDisposed = true
+            closePopupWebView()
+            runCatching { CookieManager.getInstance().flush() }
             runCatching { (webView.parent as? ViewGroup)?.removeView(webView) }
             webView.stopLoading()
             webView.destroy()
@@ -1346,27 +1374,54 @@ fun WebBrowserExtractorScreen(
                                 resultMsg: Message?
                             ): Boolean {
                                 val transport = resultMsg?.obj as? WebView.WebViewTransport ?: return false
-                                val mainView = view ?: webView
-                                val tempChild = WebView(context).apply {
-                                    webViewClient = object : WebViewClient() {
-                                        private fun forwardUrl(target: String?) {
-                                            if (!target.isNullOrBlank() &&
-                                                (target.startsWith("http://") || target.startsWith("https://")) &&
-                                                !WebAdBlocker.isAdOrTrackerRequest(target, isMainFrame = false, latestBlockedUrlPatterns, latestPageUrl)
-                                            ) {
-                                                mainView.post { loadUrlWithLanguageHeaders(target) }
-                                            }
-                                            post {
-                                                stopLoading()
-                                                destroy()
+                                closePopupWebView()
+                                val childWebView = WebView(context).apply {
+                                    configureBrowserWebView(this, desktopMode = isDesktopMode)
+                                    webChromeClient = object : WebChromeClient() {
+                                        override fun onProgressChanged(v: WebView?, newProgress: Int) {
+                                            popupProgress = newProgress
+                                        }
+
+                                        override fun onReceivedTitle(v: WebView?, title: String?) {
+                                            if (!title.isNullOrBlank()) {
+                                                popupTitle = title
                                             }
                                         }
 
+                                        override fun onCloseWindow(window: WebView?) {
+                                            closePopupWebView()
+                                        }
+                                    }
+                                    webViewClient = object : WebViewClient() {
                                         override fun shouldOverrideUrlLoading(
                                             childView: WebView?,
                                             request: WebResourceRequest?
                                         ): Boolean {
-                                            forwardUrl(request?.url?.toString())
+                                            val uri = request?.url ?: return false
+                                            val scheme = uri.scheme?.lowercase().orEmpty()
+                                            if (scheme == "http" || scheme == "https") {
+                                                val targetUrl = uri.toString()
+                                                if (!WebAdBlocker.isAuthOrVerificationPage(targetUrl) &&
+                                                    WebAdBlocker.isAdOrTrackerRequest(targetUrl, isMainFrame = false, latestBlockedUrlPatterns, latestPageUrl)
+                                                ) {
+                                                    childView?.post { closePopupWebView() }
+                                                    return true
+                                                }
+                                                return false
+                                            }
+                                            if (scheme == "about" || scheme == "data" || scheme == "blob" || scheme == "javascript") {
+                                                return false
+                                            }
+                                            if (scheme == "intent") {
+                                                val fallback = Regex("""S\.browser_fallback_url=([^;]+)""")
+                                                    .find(uri.toString())?.groupValues?.getOrNull(1)
+                                                if (!fallback.isNullOrBlank()) {
+                                                    val decoded = Uri.decode(fallback)
+                                                    if (decoded.startsWith("http://") || decoded.startsWith("https://")) {
+                                                        childView?.post { childView.loadUrl(decoded) }
+                                                    }
+                                                }
+                                            }
                                             return true
                                         }
 
@@ -1375,11 +1430,39 @@ fun WebBrowserExtractorScreen(
                                             url: String?,
                                             favicon: Bitmap?
                                         ) {
-                                            forwardUrl(url)
+                                            if (!url.isNullOrBlank() &&
+                                                !WebAdBlocker.isAuthOrVerificationPage(url) &&
+                                                WebAdBlocker.isAdOrTrackerRequest(url, isMainFrame = false, latestBlockedUrlPatterns, latestPageUrl)
+                                            ) {
+                                                childView?.post { closePopupWebView() }
+                                                return
+                                            }
+                                            if (!url.isNullOrBlank() && popupTitle.isBlank()) {
+                                                popupTitle = runCatching { Uri.parse(url).host.orEmpty() }.getOrDefault("")
+                                            }
+                                        }
+
+                                        override fun shouldInterceptRequest(
+                                            childView: WebView?,
+                                            request: WebResourceRequest?
+                                        ): WebResourceResponse? {
+                                            val resUrl = request?.url?.toString()
+                                            val isMain = request?.isForMainFrame == true
+                                            val curPopupUrl = childView?.url ?: latestPageUrl
+                                            if (resUrl != null && WebAdBlocker.isAdOrTrackerRequest(resUrl, isMain, latestBlockedUrlPatterns, curPopupUrl)) {
+                                                return WebAdBlocker.emptyAdBlockResponse(resUrl)
+                                            }
+                                            return super.shouldInterceptRequest(childView, request)
+                                        }
+
+                                        override fun onPageFinished(childView: WebView?, url: String?) {
+                                            super.onPageFinished(childView, url)
+                                            runCatching { CookieManager.getInstance().flush() }
                                         }
                                     }
                                 }
-                                transport.webView = tempChild
+                                popupWebView = childWebView
+                                transport.webView = childWebView
                                 resultMsg.sendToTarget()
                                 return true
                             }
@@ -1392,16 +1475,6 @@ fun WebBrowserExtractorScreen(
                                 val uri = request?.url ?: return false
                                 val scheme = uri.scheme?.lowercase().orEmpty()
                                 if (scheme == "http" || scheme == "https") {
-                                    val targetUrl = uri.toString()
-                                    val method = request.method.orEmpty().uppercase()
-                                    if (request.isForMainFrame &&
-                                        !request.isRedirect &&
-                                        (method.isBlank() || method == "GET") &&
-                                        targetUrl != lastHeaderInjectedUrl
-                                    ) {
-                                        view?.post { loadUrlWithLanguageHeaders(targetUrl) }
-                                        return true
-                                    }
                                     return false
                                 }
                                 if (scheme == "about" ||
@@ -1432,15 +1505,21 @@ fun WebBrowserExtractorScreen(
                                     lastJsError = null
                                     latestOnPageChanged(url)
                                 }
-                                view?.evaluateJavascript(compatShimJs, null)
-                                view?.evaluateJavascript(WebAdBlocker.AD_BLOCK_JS, null)
+                                val isAuthPage = WebAdBlocker.isAuthOrVerificationPage(url ?: currentPageUrl)
+                                if (!isAuthPage) {
+                                    view?.evaluateJavascript(compatShimJs, null)
+                                    view?.evaluateJavascript(WebAdBlocker.AD_BLOCK_JS, null)
+                                }
                             }
 
                             override fun onPageCommitVisible(view: WebView?, url: String?) {
                                 super.onPageCommitVisible(view, url)
-                                view?.evaluateJavascript(compatShimJs, null)
-                                view?.evaluateJavascript(WebAdBlocker.AD_BLOCK_JS, null)
-                                view?.evaluateJavascript(snifferJs, null)
+                                val isAuthPage = WebAdBlocker.isAuthOrVerificationPage(url ?: currentPageUrl)
+                                if (!isAuthPage) {
+                                    view?.evaluateJavascript(compatShimJs, null)
+                                    view?.evaluateJavascript(WebAdBlocker.AD_BLOCK_JS, null)
+                                    view?.evaluateJavascript(snifferJs, null)
+                                }
                             }
 
                             override fun doUpdateVisitedHistory(view: WebView?, url: String?, isReload: Boolean) {
@@ -1450,10 +1529,13 @@ fun WebBrowserExtractorScreen(
                                     addressText = url
                                     latestOnPageChanged(url)
                                 }
-                                view?.evaluateJavascript(
-                                    "if(window.__vdAdBlockSweep){window.__vdAdBlockSweep();}if(window.__vdSnifferScan){window.__vdSnifferScan();}",
-                                    null
-                                )
+                                val isAuthPage = WebAdBlocker.isAuthOrVerificationPage(url ?: currentPageUrl)
+                                if (!isAuthPage) {
+                                    view?.evaluateJavascript(
+                                        "if(window.__vdAdBlockSweep){window.__vdAdBlockSweep();}if(window.__vdSnifferScan){window.__vdSnifferScan();}",
+                                        null
+                                    )
+                                }
                             }
 
                             override fun shouldInterceptRequest(
@@ -1466,7 +1548,7 @@ fun WebBrowserExtractorScreen(
                                     return WebAdBlocker.emptyAdBlockResponse(resUrl)
                                 }
                                 val isPost = request?.method?.equals("POST", ignoreCase = true) == true
-                                if (resUrl != null && !isPost) {
+                                if (resUrl != null && !isPost && !WebAdBlocker.isAuthOrVerificationPage(latestPageUrl)) {
                                     val ua = request.requestHeaders?.get("User-Agent")
                                         ?: if (isDesktopMode) desktopBrowserUa else mobileBrowserUa
                                     latestOnResourceSeen(resUrl, latestPageUrl, latestPageTitle, ua, false, null)
@@ -1477,9 +1559,12 @@ fun WebBrowserExtractorScreen(
                             override fun onPageFinished(view: WebView?, url: String?) {
                                 super.onPageFinished(view, url)
                                 runCatching { CookieManager.getInstance().flush() }
-                                view?.evaluateJavascript(compatShimJs, null)
-                                view?.evaluateJavascript(WebAdBlocker.AD_BLOCK_JS, null)
-                                view?.evaluateJavascript(snifferJs, null)
+                                val isAuthPage = WebAdBlocker.isAuthOrVerificationPage(url ?: currentPageUrl)
+                                if (!isAuthPage) {
+                                    view?.evaluateJavascript(compatShimJs, null)
+                                    view?.evaluateJavascript(WebAdBlocker.AD_BLOCK_JS, null)
+                                    view?.evaluateJavascript(snifferJs, null)
+                                }
                             }
 
                             override fun onReceivedError(
@@ -2015,4 +2100,82 @@ fun WebBrowserExtractorScreen(
             }
         }
     }
+
+    val activePopup = popupWebView
+    if (activePopup != null) {
+            Dialog(
+                onDismissRequest = { closePopupWebView() },
+                properties = DialogProperties(
+                    usePlatformDefaultWidth = false,
+                    dismissOnBackPress = false
+                )
+            ) {
+                BackHandler {
+                    if (activePopup.canGoBack()) {
+                        activePopup.goBack()
+                    } else {
+                        closePopupWebView()
+                    }
+                }
+                Column(
+                    modifier = Modifier
+                        .fillMaxSize()
+                        .background(DarkBackground)
+                ) {
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .background(Brush.horizontalGradient(listOf(VioletHeaderStart, VioletHeaderEnd)))
+                            .windowInsetsPadding(WindowInsets.statusBars)
+                            .padding(horizontal = 8.dp, vertical = 6.dp),
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        IconButton(onClick = {
+                            if (activePopup.canGoBack()) {
+                                activePopup.goBack()
+                            } else {
+                                closePopupWebView()
+                            }
+                        }) {
+                            Icon(
+                                imageVector = Icons.AutoMirrored.Filled.ArrowBack,
+                                contentDescription = strings.back,
+                                tint = Color.White
+                            )
+                        }
+                        Text(
+                            text = popupTitle.ifBlank { "Auth" },
+                            style = MaterialTheme.typography.titleSmall,
+                            color = Color.White,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                            modifier = Modifier.weight(1f)
+                        )
+                        IconButton(onClick = { closePopupWebView() }) {
+                            Icon(
+                                imageVector = Icons.Filled.Close,
+                                contentDescription = strings.close,
+                                tint = Color.White
+                            )
+                        }
+                    }
+                    if (popupProgress in 1..99) {
+                        LinearProgressIndicator(
+                            progress = { popupProgress / 100f },
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .height(2.5.dp),
+                            color = CyanAccent,
+                            trackColor = Color.Transparent
+                        )
+                    }
+                    AndroidView(
+                        modifier = Modifier
+                            .weight(1f)
+                            .fillMaxWidth(),
+                        factory = { activePopup }
+                    )
+                }
+            }
+        }
 }
