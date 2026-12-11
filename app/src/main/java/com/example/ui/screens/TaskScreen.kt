@@ -395,6 +395,15 @@ fun TaskScreen(
                             fontWeight = FontWeight.SemiBold
                         )
                     }
+                    val sdPermMissing = settings.customTreeUri != null &&
+                        !MediaStoreSaver.hasPersistedTreePermission(context, settings.customTreeUri)
+                    if (sdPermMissing) {
+                        Text(
+                            text = strings.sdPermissionMissingHint,
+                            color = com.example.ui.theme.CoralCancel,
+                            style = MaterialTheme.typography.bodySmall
+                        )
+                    }
                     Text(
                         text = "${strings.availableSpaceLabel} $availableSpaceText",
                         color = TextSecondary,

@@ -669,4 +669,38 @@ class MediaStreamParserBehaviorTest {
             dstTruncated.delete()
         }
     }
+
+    @Test
+    fun mediaStoreSaver_classifiesExternalVsPhoneUrisCorrectly() {
+        assertTrue(
+            !com.example.download.MediaStoreSaver.isExternalStorageUri(
+                "/storage/emulated/0/Movies/movie.mp4",
+                null
+            )
+        )
+        assertTrue(
+            !com.example.download.MediaStoreSaver.isExternalStorageUri(
+                null,
+                "content://media/external_primary/video/media/42"
+            )
+        )
+        assertTrue(
+            !com.example.download.MediaStoreSaver.isExternalStorageUri(
+                null,
+                "content://com.android.externalstorage.documents/document/primary%3AMovies%2Fmovie.mp4"
+            )
+        )
+        assertTrue(
+            com.example.download.MediaStoreSaver.isExternalStorageUri(
+                null,
+                "content://media/9016-4ef8/video/media/7"
+            )
+        )
+        assertTrue(
+            com.example.download.MediaStoreSaver.isExternalStorageUri(
+                null,
+                "content://com.android.externalstorage.documents/tree/9016-4EF8%3A/document/9016-4EF8%3Amovie.mp4"
+            )
+        )
+    }
 }

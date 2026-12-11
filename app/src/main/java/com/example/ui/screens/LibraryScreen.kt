@@ -309,15 +309,19 @@ private fun LibraryMediaRow(
                 overflow = TextOverflow.Ellipsis
             )
             Spacer(Modifier.height(6.dp))
+            val isExternal = remember(item.localFilePath, item.mediaStoreUri) {
+                MediaStoreSaver.isExternalStorageUri(item.localFilePath, item.mediaStoreUri)
+            }
+            val storageTag = if (isExternal) strings.storageSdLabel else strings.storagePhoneLabel
             Row(
                 modifier = Modifier.fillMaxWidth(),
                 horizontalArrangement = Arrangement.spacedBy(10.dp),
                 verticalAlignment = Alignment.CenterVertically
             ) {
                 Text(
-                    text = "${MediaStoreSaver.formatFileSize(item.totalBytes)} • ${MediaStoreSaver.formatDuration(item.durationMs)}",
+                    text = "${MediaStoreSaver.formatFileSize(item.totalBytes)} • ${MediaStoreSaver.formatDuration(item.durationMs)} • $storageTag",
                     style = MaterialTheme.typography.labelSmall,
-                    color = TextSecondary,
+                    color = if (isExternal) MintSection else TextSecondary,
                     maxLines = 1,
                     overflow = TextOverflow.Ellipsis,
                     modifier = Modifier.weight(1f)
@@ -327,6 +331,16 @@ private fun LibraryMediaRow(
                     style = MaterialTheme.typography.labelSmall,
                     color = TextMuted,
                     maxLines = 1
+                )
+            }
+            if (!item.errorMessage.isNullOrBlank()) {
+                Spacer(Modifier.height(4.dp))
+                Text(
+                    text = item.errorMessage,
+                    style = MaterialTheme.typography.labelSmall,
+                    color = CyanAccent,
+                    maxLines = 3,
+                    overflow = TextOverflow.Ellipsis
                 )
             }
         }

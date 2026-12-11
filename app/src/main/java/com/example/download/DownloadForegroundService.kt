@@ -42,7 +42,12 @@ class DownloadForegroundService : Service() {
             context.stopService(Intent(context, DownloadForegroundService::class.java))
         }
 
-        fun showCompletionNotification(context: Context, title: String, success: Boolean) {
+        fun showCompletionNotification(
+            context: Context,
+            title: String,
+            success: Boolean,
+            detailOverride: String? = null
+        ) {
             val manager = context.getSystemService(NotificationManager::class.java) ?: return
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
                 if (manager.getNotificationChannel(CHANNEL_ID) == null) {
@@ -64,11 +69,13 @@ class DownloadForegroundService : Service() {
                 },
                 PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT
             )
-            val statusText = if (success) "100% ✓" else "Download failed"
+            val statusText = detailOverride?.takeIf { it.isNotBlank() }
+                ?: if (success) "100% ✓" else "Download failed"
             val notif = NotificationCompat.Builder(context, CHANNEL_ID)
                 .setSmallIcon(if (success) android.R.drawable.stat_sys_download_done else android.R.drawable.stat_notify_error)
                 .setContentTitle(title)
                 .setContentText(statusText)
+                .setStyle(NotificationCompat.BigTextStyle().bigText(statusText))
                 .setAutoCancel(true)
                 .setSilent(true)
                 .setContentIntent(openIntent)

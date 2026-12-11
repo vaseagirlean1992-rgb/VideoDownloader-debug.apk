@@ -2718,25 +2718,48 @@ object MediaMuxerHelper {
                 runCatching { pfd.close() }
                 return "Saved descriptor size mismatch ($statLen of $expectedSize B)"
             }
-            android.os.ParcelFileDescriptor.AutoCloseInputStream(pfd).use { fis ->
+            val nonSeekable = android.os.ParcelFileDescriptor.AutoCloseInputStream(pfd).use { fis ->
                 val ch = fis.channel
-                val headBuf = ByteBuffer.allocate(chunkLen)
-                ch.position(0L)
-                while (headBuf.hasRemaining()) {
-                    if (ch.read(headBuf) < 0) break
+                val seekOk = runCatching {
+                    ch.position(0L)
+                    true
+                }.getOrDefault(false)
+                if (!seekOk) {
+                    true
+                } else {
+                    val headBuf = ByteBuffer.allocate(chunkLen)
+                    while (headBuf.hasRemaining()) {
+                        if (ch.read(headBuf) < 0) break
+                    }
+                    if (headBuf.position() != chunkLen || !srcHead.contentEquals(headBuf.array())) {
+                        return "Storage corrupted file header bytes"
+                    }
+                    if (expectedSize > chunkLen) {
+                        val tailBuf = ByteBuffer.allocate(chunkLen)
+                        ch.position(expectedSize - chunkLen)
+                        while (tailBuf.hasRemaining()) {
+                            if (ch.read(tailBuf) < 0) break
+                        }
+                        if (tailBuf.position() != chunkLen || !srcTail.contentEquals(tailBuf.array())) {
+                            return "Storage corrupted end of file bytes"
+                        }
+                    }
+                    false
                 }
-                if (headBuf.position() != chunkLen || !srcHead.contentEquals(headBuf.array())) {
+            }
+            if (nonSeekable) {
+                val dstHead = ByteArray(chunkLen)
+                val read = resolver.openInputStream(savedUri)?.use { inp ->
+                    var off = 0
+                    while (off < chunkLen) {
+                        val r = inp.read(dstHead, off, chunkLen - off)
+                        if (r <= 0) break
+                        off += r
+                    }
+                    off
+                } ?: return "Cannot open saved file for read verification"
+                if (read != chunkLen || !srcHead.contentEquals(dstHead)) {
                     return "Storage corrupted file header bytes"
-                }
-                if (expectedSize > chunkLen) {
-                    val tailBuf = ByteBuffer.allocate(chunkLen)
-                    ch.position(expectedSize - chunkLen)
-                    while (tailBuf.hasRemaining()) {
-                        if (ch.read(tailBuf) < 0) break
-                    }
-                    if (tailBuf.position() != chunkLen || !srcTail.contentEquals(tailBuf.array())) {
-                        return "Storage corrupted end of file bytes"
-                    }
                 }
             }
         } else {

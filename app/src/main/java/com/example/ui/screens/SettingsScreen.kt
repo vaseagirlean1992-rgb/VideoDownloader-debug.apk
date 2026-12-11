@@ -172,9 +172,16 @@ fun SettingsScreen(
                 // Download Section
                 SectionHeader(strings.sectionDownload)
 
-                val activeSaveSubtitle = settings.customTreeUri?.let {
+                val activeSaveBase = settings.customTreeUri?.let {
                     MediaStoreSaver.formatTreeUriDisplayName(context, it, strings.sdCardDefaultName)
-                } ?: settings.saveFolderName
+                } ?: "${strings.storagePhoneLabel}: ${settings.saveFolderName}"
+                val sdPermMissing = settings.customTreeUri != null &&
+                    !MediaStoreSaver.hasPersistedTreePermission(context, settings.customTreeUri)
+                val activeSaveSubtitle = if (sdPermMissing) {
+                    "$activeSaveBase — ${strings.sdPermissionMissingHint}"
+                } else {
+                    activeSaveBase
+                }
 
                 SettingsClickItem(
                     title = strings.saveDirectory,

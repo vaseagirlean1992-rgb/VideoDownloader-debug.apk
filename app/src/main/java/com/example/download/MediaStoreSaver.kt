@@ -124,6 +124,45 @@ object MediaStoreSaver {
         }
     }
 
+    fun hasPersistedTreePermission(context: Context, customTreeUri: String?): Boolean {
+        if (customTreeUri.isNullOrBlank()) return false
+        return try {
+            val target = Uri.parse(customTreeUri)
+            context.contentResolver.persistedUriPermissions.any { perm ->
+                perm.uri == target && perm.isReadPermission && perm.isWritePermission
+            }
+        } catch (_: Exception) {
+            false
+        }
+    }
+
+    fun isExternalStorageUri(localFilePath: String?, mediaStoreUri: String?): Boolean {
+        if (!localFilePath.isNullOrBlank()) {
+            return !localFilePath.contains("/emulated/", ignoreCase = true) &&
+                !localFilePath.startsWith("/data/", ignoreCase = true)
+        }
+        val uriStr = mediaStoreUri?.trim().orEmpty()
+        if (uriStr.isBlank()) return false
+        val lower = uriStr.lowercase()
+        if (lower.startsWith("content://media/")) {
+            return !lower.startsWith("content://media/external_primary/") &&
+                !lower.startsWith("content://media/internal/")
+        }
+        if (lower.startsWith("content://com.android.externalstorage.documents/")) {
+            val parsed = runCatching { Uri.parse(uriStr) }.getOrNull()
+            val docId = runCatching {
+                if (parsed != null) DocumentsContract.getDocumentId(parsed) else ""
+            }.getOrElse {
+                runCatching {
+                    if (parsed != null) DocumentsContract.getTreeDocumentId(parsed) else ""
+                }.getOrDefault("")
+            }
+            val volume = docId.substringBefore(':').trim()
+            return volume.isNotBlank() && !volume.equals("primary", ignoreCase = true)
+        }
+        return true
+    }
+
     fun formatFileSize(bytes: Long): String {
         if (bytes <= 0L) return "0 B"
         val kb = 1024.0
@@ -202,18 +241,14 @@ object MediaStoreSaver {
         isAudio: Boolean
     ): String? {
         val clean = subPath.trim('/')
+        if (clean.isBlank()) return null
         val root = clean.substringBefore('/').lowercase()
         val allowedRoots = if (isAudio) {
-            setOf("music", "download", "downloads")
+            setOf("music")
         } else {
-            setOf("movies", "download", "downloads", "dcim", "pictures")
+            setOf("movies", "dcim", "pictures")
         }
-        return when {
-            clean.isBlank() -> if (isAudio) "${Environment.DIRECTORY_MUSIC}/VideoDownloader" else "${Environment.DIRECTORY_MOVIES}/VideoDownloader"
-            root == "downloads" -> if (clean.contains('/')) "${Environment.DIRECTORY_DOWNLOADS}/${clean.substringAfter('/')}" else Environment.DIRECTORY_DOWNLOADS
-            root in allowedRoots -> clean
-            else -> null
-        }
+        return if (root in allowedRoots) clean else null
     }
 
     private fun copyFileToStream(
@@ -422,9 +457,20 @@ object MediaStoreSaver {
                     MediaMuxerHelper.verifySavedMediaUri(context, createdUri, sourceFile, extension)?.let { reason ->
                         throw IOException("SD card / USB verification failed: $reason")
                     }
+                    val actualSafName = runCatching {
+                        resolver.query(
+                            createdUri,
+                            arrayOf(DocumentsContract.Document.COLUMN_DISPLAY_NAME),
+                            null,
+                            null,
+                            null
+                        )?.use { c ->
+                            if (c.moveToFirst() && !c.isNull(0)) c.getString(0) else null
+                        }
+                    }.getOrNull()?.takeIf { it.isNotBlank() } ?: fileName
                     onProgress?.invoke(1f)
                     return SavedMediaResult(
-                        displayName = fileName,
+                        displayName = actualSafName,
                         localFilePath = null,
                         mediaStoreUri = createdUri.toString(),
                         sizeBytes = expectedSize
@@ -464,7 +510,7 @@ object MediaStoreSaver {
                     }.getOrNull()
                     if (internalRes != null) {
                         return internalRes.copy(
-                            fallbackWarning = externalFailureReason ?: "SD card corrupted saved file; saved to Phone storage instead."
+                            fallbackWarning = externalFailureReason ?: "SD card corrupted or rejected the file."
                         )
                     }
                 }

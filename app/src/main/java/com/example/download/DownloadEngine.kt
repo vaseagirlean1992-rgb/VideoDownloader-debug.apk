@@ -1182,6 +1182,12 @@ class DownloadEngine(
         )
         clearLiveStats(task.id)
         cleanupWorkDir(task.id)
+        val fallbackDetail = saved.fallbackWarning?.let { reason ->
+            val localized = com.example.ui.i18n.StringsProvider
+                .resolve(settings.languageCode)
+                .sdFallbackSavedToPhone
+            "$localized ($reason)"
+        }
         dao.updateTask(
             task.copy(
                 title = saved.displayName,
@@ -1194,19 +1200,21 @@ class DownloadEngine(
                 mediaStoreUri = saved.mediaStoreUri,
                 durationMs = durationMs,
                 completedAt = System.currentTimeMillis(),
-                errorMessage = null
+                errorMessage = fallbackDetail
             )
         )
-        DownloadForegroundService.showCompletionNotification(context, saved.displayName, success = true)
+        DownloadForegroundService.showCompletionNotification(
+            context,
+            saved.displayName,
+            success = true,
+            detailOverride = fallbackDetail
+        )
         notifyCompletion(settings.soundNotificationEnabled, settings.vibrateNotificationEnabled, isSuccess = true)
-        saved.fallbackWarning?.let {
-            val localizedWarning = com.example.ui.i18n.StringsProvider
-                .resolve(settings.languageCode)
-                .sdFallbackSavedToPhone
+        fallbackDetail?.let { detail ->
             android.os.Handler(android.os.Looper.getMainLooper()).post {
                 android.widget.Toast.makeText(
                     context,
-                    localizedWarning,
+                    detail,
                     android.widget.Toast.LENGTH_LONG
                 ).show()
             }

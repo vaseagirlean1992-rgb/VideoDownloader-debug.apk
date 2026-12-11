@@ -182,7 +182,10 @@ data class AppStrings(
     val deleteRule: String = "Delete rule",
     val playbackBack10s: String = "Back 10s",
     val playbackForward10s: String = "Forward 10s",
-    val sdFallbackSavedToPhone: String = "SD card corrupted or rejected this file; saved safely to Phone storage instead."
+    val sdFallbackSavedToPhone: String = "SD card corrupted or rejected this file; saved safely to Phone storage instead.",
+    val storagePhoneLabel: String = "Phone",
+    val storageSdLabel: String = "SD / USB",
+    val sdPermissionMissingHint: String = "SD / USB permission expired — tap Change to re-select folder"
 ) {
     fun describeHeight(height: Int): String {
         return when {
@@ -399,7 +402,10 @@ object StringsProvider {
         deleteRule = "Șterge regula",
         playbackBack10s = "Înapoi 10s",
         playbackForward10s = "Înainte 10s",
-        sdFallbackSavedToPhone = "Cardul micro SD a corupt sau refuzat fișierul; videoclipul a fost salvat în siguranță în memoria telefonului."
+        sdFallbackSavedToPhone = "Cardul micro SD a corupt sau refuzat fișierul; videoclipul a fost salvat în siguranță în memoria telefonului.",
+        storagePhoneLabel = "Telefon",
+        storageSdLabel = "SD / USB",
+        sdPermissionMissingHint = "Permisiunea SD / USB a expirat — apasă Schimbă și alege din nou folderul"
     )
 
     private val russianStrings = AppStrings(
@@ -525,7 +531,10 @@ object StringsProvider {
         deleteRule = "Удалить правило",
         playbackBack10s = "Назад на 10с",
         playbackForward10s = "Вперёд на 10с",
-        sdFallbackSavedToPhone = "SD-карта повредила или отклонила файл; видео безопасно сохранено в память телефона."
+        sdFallbackSavedToPhone = "SD-карта повредила или отклонила файл; видео безопасно сохранено в память телефона.",
+        storagePhoneLabel = "Телефон",
+        storageSdLabel = "SD / USB",
+        sdPermissionMissingHint = "Доступ к SD / USB утрачен — нажмите Изменить и выберите папку снова"
     )
 
     private val ukrainianStrings = AppStrings(
