@@ -78,7 +78,9 @@ import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.SideEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.key
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -98,8 +100,6 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.compose.ui.viewinterop.AndroidView
-import androidx.compose.ui.window.Dialog
-import androidx.compose.ui.window.DialogProperties
 import androidx.webkit.WebSettingsCompat
 import androidx.webkit.WebViewFeature
 import com.example.data.local.MediaOutputType
@@ -163,6 +163,22 @@ fun WebBrowserExtractorScreen(
     val latestPageTitle by rememberUpdatedState(currentPageTitle)
     val latestLanguageCode by rememberUpdatedState(preferredLanguageCode)
     val latestBlockedUrlPatterns by rememberUpdatedState(blockedUrlPatterns)
+
+    val bridgeState = remember {
+        object {
+            @Volatile var pageUrl: String = initialUrl
+            @Volatile var pageTitle: String = ""
+            @Volatile var blockedPatterns: List<String> = blockedUrlPatterns
+            @Volatile var activeUa: String = MediaStreamParser.DEFAULT_USER_AGENT
+            @Volatile var resourceCallback: (String, String, String, String?, Boolean, String?) -> Unit = onResourceSeen
+        }
+    }
+    SideEffect {
+        bridgeState.pageUrl = currentPageUrl
+        bridgeState.pageTitle = currentPageTitle
+        bridgeState.blockedPatterns = blockedUrlPatterns
+        bridgeState.resourceCallback = onResourceSeen
+    }
 
     fun isCisHostPreferringRussianOverEn(url: String): Boolean {
         val host = runCatching { Uri.parse(url).host?.lowercase().orEmpty() }.getOrDefault("")
@@ -883,14 +899,11 @@ fun WebBrowserExtractorScreen(
     }
 
     fun closePopupWebView() {
-        val currentPopup = popupWebView ?: return
+        if (popupWebView == null) return
         popupWebView = null
         popupTitle = ""
         popupProgress = 0
         runCatching { CookieManager.getInstance().flush() }
-        runCatching { (currentPopup.parent as? ViewGroup)?.removeView(currentPopup) }
-        runCatching { currentPopup.stopLoading() }
-        runCatching { currentPopup.destroy() }
     }
 
     fun buildCleanMobileUa(rawUa: String): String {
@@ -950,6 +963,7 @@ fun WebBrowserExtractorScreen(
     val webView = remember {
         WebView(context).apply {
             configureBrowserWebView(this, desktopMode = false)
+            bridgeState.activeUa = settings.userAgentString.ifBlank { MediaStreamParser.DEFAULT_USER_AGENT }
             runCatching {
                 ServiceWorkerController.getInstance().serviceWorkerWebSettings.apply {
                     allowContentAccess = true
@@ -963,14 +977,12 @@ fun WebBrowserExtractorScreen(
                     @JavascriptInterface
                     fun onMediaFound(url: String?, trackTitle: String?, isAudioHint: Boolean, langHint: String? = null) {
                         if (!url.isNullOrBlank() && url.startsWith("http")) {
-                            val title = trackTitle?.takeIf { it.isNotBlank() } ?: latestPageTitle
-                            val currentUa = runCatching { settings.userAgentString }.getOrNull()
-                                ?: MediaStreamParser.DEFAULT_USER_AGENT
-                            latestOnResourceSeen(
+                            val title = trackTitle?.takeIf { it.isNotBlank() } ?: bridgeState.pageTitle
+                            bridgeState.resourceCallback(
                                 url,
-                                latestPageUrl,
+                                bridgeState.pageUrl,
                                 title,
-                                currentUa,
+                                bridgeState.activeUa,
                                 isAudioHint,
                                 langHint?.takeIf { it.isNotBlank() }
                             )
@@ -980,8 +992,12 @@ fun WebBrowserExtractorScreen(
                     @JavascriptInterface
                     fun onJsError(message: String?) {
                         val clean = message?.trim()?.take(140)
-                        if (!clean.isNullOrBlank() && lastJsError == null) {
-                            lastJsError = clean
+                        if (!clean.isNullOrBlank()) {
+                            post {
+                                if (lastJsError == null) {
+                                    lastJsError = clean
+                                }
+                            }
                         }
                     }
                 },
@@ -996,6 +1012,9 @@ fun WebBrowserExtractorScreen(
     val desktopBrowserUa = remember(mobileBrowserUa) {
         val chromeVer = Regex("""Chrome/([0-9.]+)""").find(mobileBrowserUa)?.groupValues?.getOrNull(1) ?: "131.0.0.0"
         "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/$chromeVer Safari/537.36"
+    }
+    SideEffect {
+        bridgeState.activeUa = if (isDesktopMode) desktopBrowserUa else mobileBrowserUa
     }
 
     val visibleUiCheckJs = remember {
@@ -1197,14 +1216,21 @@ fun WebBrowserExtractorScreen(
     DisposableEffect(Unit) {
         onDispose {
             isWebViewDisposed = true
-            closePopupWebView()
+            val orphanPopup = popupWebView
+            popupWebView = null
             runCatching { CookieManager.getInstance().flush() }
+            if (orphanPopup != null) {
+                runCatching { (orphanPopup.parent as? ViewGroup)?.removeView(orphanPopup) }
+                runCatching { orphanPopup.stopLoading() }
+                runCatching { orphanPopup.destroy() }
+            }
             runCatching { (webView.parent as? ViewGroup)?.removeView(webView) }
             webView.stopLoading()
             webView.destroy()
         }
     }
 
+    Box(modifier = Modifier.fillMaxSize()) {
     Column(
         modifier = Modifier
             .fillMaxSize()
@@ -1374,97 +1400,112 @@ fun WebBrowserExtractorScreen(
                                 resultMsg: Message?
                             ): Boolean {
                                 val transport = resultMsg?.obj as? WebView.WebViewTransport ?: return false
-                                closePopupWebView()
-                                val childWebView = WebView(context).apply {
-                                    configureBrowserWebView(this, desktopMode = isDesktopMode)
-                                    webChromeClient = object : WebChromeClient() {
-                                        override fun onProgressChanged(v: WebView?, newProgress: Int) {
-                                            popupProgress = newProgress
-                                        }
-
-                                        override fun onReceivedTitle(v: WebView?, title: String?) {
-                                            if (!title.isNullOrBlank()) {
-                                                popupTitle = title
+                                return try {
+                                    closePopupWebView()
+                                    val childWebView = WebView(context).apply {
+                                        configureBrowserWebView(this, desktopMode = isDesktopMode)
+                                        settings.setSupportMultipleWindows(false)
+                                        webChromeClient = object : WebChromeClient() {
+                                            override fun onProgressChanged(v: WebView?, newProgress: Int) {
+                                                popupProgress = newProgress
                                             }
-                                        }
 
-                                        override fun onCloseWindow(window: WebView?) {
-                                            closePopupWebView()
-                                        }
-                                    }
-                                    webViewClient = object : WebViewClient() {
-                                        override fun shouldOverrideUrlLoading(
-                                            childView: WebView?,
-                                            request: WebResourceRequest?
-                                        ): Boolean {
-                                            val uri = request?.url ?: return false
-                                            val scheme = uri.scheme?.lowercase().orEmpty()
-                                            if (scheme == "http" || scheme == "https") {
-                                                val targetUrl = uri.toString()
-                                                if (!WebAdBlocker.isAuthOrVerificationPage(targetUrl) &&
-                                                    WebAdBlocker.isAdOrTrackerRequest(targetUrl, isMainFrame = false, latestBlockedUrlPatterns, latestPageUrl)
-                                                ) {
-                                                    childView?.post { closePopupWebView() }
-                                                    return true
+                                            override fun onReceivedTitle(v: WebView?, title: String?) {
+                                                if (!title.isNullOrBlank()) {
+                                                    popupTitle = title
                                                 }
-                                                return false
                                             }
-                                            if (scheme == "about" || scheme == "data" || scheme == "blob" || scheme == "javascript") {
-                                                return false
+
+                                            override fun onCloseWindow(window: WebView?) {
+                                                closePopupWebView()
                                             }
-                                            if (scheme == "intent") {
-                                                val fallback = Regex("""S\.browser_fallback_url=([^;]+)""")
-                                                    .find(uri.toString())?.groupValues?.getOrNull(1)
-                                                if (!fallback.isNullOrBlank()) {
-                                                    val decoded = Uri.decode(fallback)
-                                                    if (decoded.startsWith("http://") || decoded.startsWith("https://")) {
-                                                        childView?.post { childView.loadUrl(decoded) }
+                                        }
+                                        webViewClient = object : WebViewClient() {
+                                            @Volatile
+                                            var curPopupPageUrl: String = bridgeState.pageUrl
+
+                                            override fun shouldOverrideUrlLoading(
+                                                childView: WebView?,
+                                                request: WebResourceRequest?
+                                            ): Boolean {
+                                                val uri = request?.url ?: return false
+                                                val scheme = uri.scheme?.lowercase().orEmpty()
+                                                if (scheme == "http" || scheme == "https") {
+                                                    val targetUrl = uri.toString()
+                                                    if (!WebAdBlocker.isAuthOrVerificationPage(targetUrl) &&
+                                                        WebAdBlocker.isAdOrTrackerRequest(targetUrl, isMainFrame = false, bridgeState.blockedPatterns, bridgeState.pageUrl)
+                                                    ) {
+                                                        childView?.post { closePopupWebView() }
+                                                        return true
+                                                    }
+                                                    curPopupPageUrl = targetUrl
+                                                    return false
+                                                }
+                                                if (scheme == "about" || scheme == "data" || scheme == "blob" || scheme == "javascript") {
+                                                    return false
+                                                }
+                                                if (scheme == "intent") {
+                                                    val fallback = Regex("""S\.browser_fallback_url=([^;]+)""")
+                                                        .find(uri.toString())?.groupValues?.getOrNull(1)
+                                                    if (!fallback.isNullOrBlank()) {
+                                                        val decoded = Uri.decode(fallback)
+                                                        if (decoded.startsWith("http://") || decoded.startsWith("https://")) {
+                                                            curPopupPageUrl = decoded
+                                                            childView?.post { childView.loadUrl(decoded) }
+                                                        }
+                                                    }
+                                                }
+                                                return true
+                                            }
+
+                                            override fun onPageStarted(
+                                                childView: WebView?,
+                                                url: String?,
+                                                favicon: Bitmap?
+                                            ) {
+                                                if (!url.isNullOrBlank()) {
+                                                    curPopupPageUrl = url
+                                                    if (!WebAdBlocker.isAuthOrVerificationPage(url) &&
+                                                        WebAdBlocker.isAdOrTrackerRequest(url, isMainFrame = false, bridgeState.blockedPatterns, bridgeState.pageUrl)
+                                                    ) {
+                                                        childView?.post { closePopupWebView() }
+                                                        return
+                                                    }
+                                                    if (popupTitle.isBlank()) {
+                                                        popupTitle = runCatching { Uri.parse(url).host.orEmpty() }.getOrDefault("")
                                                     }
                                                 }
                                             }
-                                            return true
-                                        }
 
-                                        override fun onPageStarted(
-                                            childView: WebView?,
-                                            url: String?,
-                                            favicon: Bitmap?
-                                        ) {
-                                            if (!url.isNullOrBlank() &&
-                                                !WebAdBlocker.isAuthOrVerificationPage(url) &&
-                                                WebAdBlocker.isAdOrTrackerRequest(url, isMainFrame = false, latestBlockedUrlPatterns, latestPageUrl)
-                                            ) {
-                                                childView?.post { closePopupWebView() }
-                                                return
+                                            override fun shouldInterceptRequest(
+                                                childView: WebView?,
+                                                request: WebResourceRequest?
+                                            ): WebResourceResponse? {
+                                                val resUrl = request?.url?.toString()
+                                                val isMain = request?.isForMainFrame == true
+                                                if (resUrl != null && WebAdBlocker.isAdOrTrackerRequest(resUrl, isMain, bridgeState.blockedPatterns, curPopupPageUrl)) {
+                                                    return WebAdBlocker.emptyAdBlockResponse(resUrl)
+                                                }
+                                                return super.shouldInterceptRequest(childView, request)
                                             }
-                                            if (!url.isNullOrBlank() && popupTitle.isBlank()) {
-                                                popupTitle = runCatching { Uri.parse(url).host.orEmpty() }.getOrDefault("")
-                                            }
-                                        }
 
-                                        override fun shouldInterceptRequest(
-                                            childView: WebView?,
-                                            request: WebResourceRequest?
-                                        ): WebResourceResponse? {
-                                            val resUrl = request?.url?.toString()
-                                            val isMain = request?.isForMainFrame == true
-                                            val curPopupUrl = childView?.url ?: latestPageUrl
-                                            if (resUrl != null && WebAdBlocker.isAdOrTrackerRequest(resUrl, isMain, latestBlockedUrlPatterns, curPopupUrl)) {
-                                                return WebAdBlocker.emptyAdBlockResponse(resUrl)
+                                            override fun onPageFinished(childView: WebView?, url: String?) {
+                                                super.onPageFinished(childView, url)
+                                                if (!url.isNullOrBlank()) {
+                                                    curPopupPageUrl = url
+                                                }
+                                                runCatching { CookieManager.getInstance().flush() }
                                             }
-                                            return super.shouldInterceptRequest(childView, request)
-                                        }
-
-                                        override fun onPageFinished(childView: WebView?, url: String?) {
-                                            super.onPageFinished(childView, url)
-                                            runCatching { CookieManager.getInstance().flush() }
                                         }
                                     }
+                                    popupWebView = childWebView
+                                    transport.webView = childWebView
+                                    resultMsg.sendToTarget()
+                                    true
+                                } catch (_: Throwable) {
+                                    closePopupWebView()
+                                    false
                                 }
-                                popupWebView = childWebView
-                                transport.webView = childWebView
-                                resultMsg.sendToTarget()
-                                return true
                             }
                         }
                         webViewClient = object : WebViewClient() {
@@ -1544,14 +1585,17 @@ fun WebBrowserExtractorScreen(
                             ): WebResourceResponse? {
                                 val resUrl = request?.url?.toString()
                                 val isMain = request?.isForMainFrame == true
-                                if (resUrl != null && WebAdBlocker.isAdOrTrackerRequest(resUrl, isMain, latestBlockedUrlPatterns, latestPageUrl)) {
+                                val snapPageUrl = bridgeState.pageUrl
+                                val snapTitle = bridgeState.pageTitle
+                                val snapBlocked = bridgeState.blockedPatterns
+                                val snapUa = bridgeState.activeUa
+                                if (resUrl != null && WebAdBlocker.isAdOrTrackerRequest(resUrl, isMain, snapBlocked, snapPageUrl)) {
                                     return WebAdBlocker.emptyAdBlockResponse(resUrl)
                                 }
                                 val isPost = request?.method?.equals("POST", ignoreCase = true) == true
-                                if (resUrl != null && !isPost && !WebAdBlocker.isAuthOrVerificationPage(latestPageUrl)) {
-                                    val ua = request.requestHeaders?.get("User-Agent")
-                                        ?: if (isDesktopMode) desktopBrowserUa else mobileBrowserUa
-                                    latestOnResourceSeen(resUrl, latestPageUrl, latestPageTitle, ua, false, null)
+                                if (resUrl != null && !isPost && !WebAdBlocker.isAuthOrVerificationPage(snapPageUrl)) {
+                                    val ua = request.requestHeaders?.get("User-Agent") ?: snapUa
+                                    bridgeState.resourceCallback(resUrl, snapPageUrl, snapTitle, ua, false, null)
                                 }
                                 return super.shouldInterceptRequest(view, request)
                             }
@@ -2101,81 +2145,83 @@ fun WebBrowserExtractorScreen(
         }
     }
 
-    val activePopup = popupWebView
-    if (activePopup != null) {
-            Dialog(
-                onDismissRequest = { closePopupWebView() },
-                properties = DialogProperties(
-                    usePlatformDefaultWidth = false,
-                    dismissOnBackPress = false
-                )
+        val activePopup = popupWebView
+        if (activePopup != null) {
+            BackHandler {
+                if (activePopup.canGoBack()) {
+                    activePopup.goBack()
+                } else {
+                    closePopupWebView()
+                }
+            }
+            Column(
+                modifier = Modifier
+                    .fillMaxSize()
+                    .background(DarkBackground)
             ) {
-                BackHandler {
-                    if (activePopup.canGoBack()) {
-                        activePopup.goBack()
-                    } else {
-                        closePopupWebView()
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .background(Brush.horizontalGradient(listOf(VioletHeaderStart, VioletHeaderEnd)))
+                        .windowInsetsPadding(WindowInsets.statusBars)
+                        .padding(horizontal = 8.dp, vertical = 6.dp),
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    IconButton(onClick = {
+                        if (activePopup.canGoBack()) {
+                            activePopup.goBack()
+                        } else {
+                            closePopupWebView()
+                        }
+                    }) {
+                        Icon(
+                            imageVector = Icons.AutoMirrored.Filled.ArrowBack,
+                            contentDescription = strings.back,
+                            tint = Color.White
+                        )
+                    }
+                    Text(
+                        text = popupTitle.ifBlank { "Auth" },
+                        style = MaterialTheme.typography.titleSmall,
+                        color = Color.White,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                        modifier = Modifier.weight(1f)
+                    )
+                    IconButton(onClick = { closePopupWebView() }) {
+                        Icon(
+                            imageVector = Icons.Filled.Close,
+                            contentDescription = strings.close,
+                            tint = Color.White
+                        )
                     }
                 }
-                Column(
-                    modifier = Modifier
-                        .fillMaxSize()
-                        .background(DarkBackground)
-                ) {
-                    Row(
+                if (popupProgress in 1..99) {
+                    LinearProgressIndicator(
+                        progress = { popupProgress / 100f },
                         modifier = Modifier
                             .fillMaxWidth()
-                            .background(Brush.horizontalGradient(listOf(VioletHeaderStart, VioletHeaderEnd)))
-                            .windowInsetsPadding(WindowInsets.statusBars)
-                            .padding(horizontal = 8.dp, vertical = 6.dp),
-                        verticalAlignment = Alignment.CenterVertically
-                    ) {
-                        IconButton(onClick = {
-                            if (activePopup.canGoBack()) {
-                                activePopup.goBack()
-                            } else {
-                                closePopupWebView()
-                            }
-                        }) {
-                            Icon(
-                                imageVector = Icons.AutoMirrored.Filled.ArrowBack,
-                                contentDescription = strings.back,
-                                tint = Color.White
-                            )
-                        }
-                        Text(
-                            text = popupTitle.ifBlank { "Auth" },
-                            style = MaterialTheme.typography.titleSmall,
-                            color = Color.White,
-                            maxLines = 1,
-                            overflow = TextOverflow.Ellipsis,
-                            modifier = Modifier.weight(1f)
-                        )
-                        IconButton(onClick = { closePopupWebView() }) {
-                            Icon(
-                                imageVector = Icons.Filled.Close,
-                                contentDescription = strings.close,
-                                tint = Color.White
-                            )
-                        }
-                    }
-                    if (popupProgress in 1..99) {
-                        LinearProgressIndicator(
-                            progress = { popupProgress / 100f },
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .height(2.5.dp),
-                            color = CyanAccent,
-                            trackColor = Color.Transparent
-                        )
-                    }
+                            .height(2.5.dp),
+                        color = CyanAccent,
+                        trackColor = Color.Transparent
+                    )
+                }
+                key(activePopup) {
                     AndroidView(
                         modifier = Modifier
                             .weight(1f)
-                            .fillMaxWidth(),
-                        factory = { activePopup }
+                            .fillMaxWidth()
+                            .windowInsetsPadding(WindowInsets.navigationBars),
+                        factory = { activePopup },
+                        onRelease = { wv ->
+                            runCatching { CookieManager.getInstance().flush() }
+                            runCatching { (wv.parent as? ViewGroup)?.removeView(wv) }
+                            runCatching { wv.stopLoading() }
+                            runCatching { wv.destroy() }
+                        }
                     )
                 }
             }
         }
+    }
 }
