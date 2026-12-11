@@ -53,6 +53,8 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.testTag
+import androidx.annotation.OptIn
+import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.viewinterop.AndroidView
@@ -60,7 +62,10 @@ import androidx.media3.common.MediaItem
 import androidx.media3.common.PlaybackException
 import androidx.media3.common.Player
 import androidx.media3.common.VideoSize
+import androidx.media3.common.util.UnstableApi
 import androidx.media3.exoplayer.ExoPlayer
+import androidx.media3.exoplayer.source.DefaultMediaSourceFactory
+import androidx.media3.extractor.DefaultExtractorsFactory
 import com.example.data.local.DownloadTaskEntity
 import com.example.data.local.MediaOutputType
 import com.example.download.MediaStoreSaver
@@ -77,6 +82,7 @@ import com.example.ui.theme.VioletPrimary
 import kotlinx.coroutines.delay
 import java.io.File
 
+@OptIn(UnstableApi::class)
 @Composable
 fun MediaPlayerScreen(
     media: DownloadTaskEntity,
@@ -88,7 +94,13 @@ fun MediaPlayerScreen(
     val context = androidx.compose.ui.platform.LocalContext.current
     val strings = LocalAppStrings.current
     val isAudio = media.outputType == MediaOutputType.AUDIO.name
-    val exoPlayer = remember(media.id) { ExoPlayer.Builder(context).build() }
+    val exoPlayer = remember(media.id) {
+        val extractorsFactory = DefaultExtractorsFactory()
+            .setConstantBitrateSeekingEnabled(true)
+        ExoPlayer.Builder(context)
+            .setMediaSourceFactory(DefaultMediaSourceFactory(context, extractorsFactory))
+            .build()
+    }
     var isPrepared by remember { mutableStateOf(false) }
     var isPlaying by remember { mutableStateOf(false) }
     var durationMs by remember { mutableLongStateOf(media.durationMs.coerceAtLeast(1L)) }
@@ -211,12 +223,24 @@ fun MediaPlayerScreen(
             contentAlignment = Alignment.Center
         ) {
             if (playerError != null) {
-                Text(
-                    text = playerError!!,
-                    color = MaterialTheme.colorScheme.error,
-                    style = MaterialTheme.typography.bodyMedium,
-                    modifier = Modifier.padding(24.dp)
-                )
+                Column(
+                    modifier = Modifier.padding(24.dp),
+                    horizontalAlignment = Alignment.CenterHorizontally,
+                    verticalArrangement = Arrangement.spacedBy(10.dp)
+                ) {
+                    Text(
+                        text = playerError!!,
+                        color = MaterialTheme.colorScheme.error,
+                        style = MaterialTheme.typography.bodyMedium,
+                        textAlign = TextAlign.Center
+                    )
+                    Text(
+                        text = strings.playerDeleteAndRedownloadHint,
+                        color = TextSecondary,
+                        style = MaterialTheme.typography.bodySmall,
+                        textAlign = TextAlign.Center
+                    )
+                }
             } else if (isAudio) {
                 Box(
                     modifier = Modifier

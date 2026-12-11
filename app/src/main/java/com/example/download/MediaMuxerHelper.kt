@@ -32,7 +32,7 @@ object MediaMuxerHelper {
         onProgress: ((Float) -> Unit)? = null
     ) {
         val buf = ByteArray(512 * 1024)
-        val headBuf = ByteArray(8192)
+        val headBuf = ByteArray(64 * 1024)
         val stripTsPadding = initFile == null
         val totalSegs = segmentFiles.size.coerceAtLeast(1)
         var lastReportMs = 0L
@@ -988,7 +988,7 @@ object MediaMuxerHelper {
             val aFirstPts = if (audioExt != null && audioExt.sampleTrackIndex >= 0) maxOf(0L, audioExt.sampleTime) else 0L
             var audioMore = audioExt != null && muxAudioTrack >= 0 && audioExt.sampleTrackIndex >= 0
 
-            val headBuf = ByteArray(8192)
+            val headBuf = ByteArray(64 * 1024)
             val copyBuf = ByteArray(128 * 1024)
             val totalVideoSegs = segmentFiles.size.coerceAtLeast(1)
             var lastSegReportMs = 0L
@@ -2410,7 +2410,7 @@ object MediaMuxerHelper {
         if (header[0] == 0x47.toByte() && (capped < 189 || header[188] == 0x47.toByte())) {
             return 0
         }
-        val scanEnd3 = minOf(capped - 377, 4095)
+        val scanEnd3 = minOf(capped - 377, 65535)
         if (scanEnd3 >= 0) {
             for (k in 0..scanEnd3) {
                 if (header[k] == 0x47.toByte() &&
@@ -2422,7 +2422,7 @@ object MediaMuxerHelper {
             }
         }
         if (capped >= 191 && hasDisguisedImageHeader(header, capped)) {
-            val scanEnd2 = minOf(capped - 189, 2048)
+            val scanEnd2 = minOf(capped - 189, 32768)
             for (k in 2..scanEnd2) {
                 if (header[k] == 0x47.toByte() && header[k + 188] == 0x47.toByte()) {
                     return k
@@ -2457,7 +2457,7 @@ object MediaMuxerHelper {
     fun looksLikeMpegTsFile(file: File): Boolean {
         if (!file.exists() || file.length() < 188L) return false
         return try {
-            val buf = ByteArray(8192)
+            val buf = ByteArray(64 * 1024)
             val read = file.inputStream().use { it.read(buf) }
             read > 0 && findMpegTsSyncOffset(buf, read) >= 0
         } catch (_: Exception) {
@@ -2575,7 +2575,7 @@ object MediaMuxerHelper {
     ): Pair<File, String> {
         val cleanTs = File(workDir, "direct_clean.ts")
         val syncOff = try {
-            val head = ByteArray(8192)
+            val head = ByteArray(64 * 1024)
             val r = inputFile.inputStream().use { it.read(head) }
             if (r > 0) findMpegTsSyncOffset(head, r) else -1
         } catch (_: Exception) {
@@ -2656,10 +2656,24 @@ object MediaMuxerHelper {
                 }
             }
             if (targetTrack >= 0) {
+                val trackFormat = extractor.getTrackFormat(targetTrack)
+                val durationUs = if (trackFormat.containsKey(MediaFormat.KEY_DURATION)) {
+                    trackFormat.getLong(MediaFormat.KEY_DURATION)
+                } else {
+                    readDurationMs(file) * 1000L
+                }
                 extractor.selectTrack(targetTrack)
                 var sampleBuf = ByteBuffer.allocate(1024 * 1024)
                 val firstSampleSize = readSampleSafe(extractor, sampleBuf) { grown -> sampleBuf = grown }
                 if (firstSampleSize > 0) {
+                    val checkMidpointSeek = expectedExt?.lowercase() in setOf("mp4", "m4a", "m4v", "webm") &&
+                        durationUs >= 10_000_000L
+                    if (checkMidpointSeek) {
+                        extractor.seekTo(durationUs / 2L, MediaExtractor.SEEK_TO_PREVIOUS_SYNC)
+                        if (extractor.sampleTrackIndex < 0) return false
+                        val midSampleSize = readSampleSafe(extractor, sampleBuf) { grown -> sampleBuf = grown }
+                        if (midSampleSize <= 0) return false
+                    }
                     return true
                 }
             }

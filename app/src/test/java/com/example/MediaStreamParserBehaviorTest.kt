@@ -609,6 +609,15 @@ class MediaStreamParserBehaviorTest {
         val disguised = pngPrefix + tsPackets
         assertEquals(pngPrefix.size, com.example.download.MediaMuxerHelper.findMpegTsSyncOffset(disguised))
 
+        val largePngPrefix = ByteArray(16 * 1024).apply {
+            this[0] = 0x89.toByte()
+            this[1] = 0x50
+            this[2] = 0x4E
+            this[3] = 0x47
+        }
+        val largeDisguised = largePngPrefix + tsPackets
+        assertEquals(largePngPrefix.size, com.example.download.MediaMuxerHelper.findMpegTsSyncOffset(largeDisguised))
+
         val htmlBytes = "<!DOCTYPE html><html><body>403 Forbidden</body></html>".toByteArray()
         assertEquals(-1, com.example.download.MediaMuxerHelper.findMpegTsSyncOffset(htmlBytes))
     }
