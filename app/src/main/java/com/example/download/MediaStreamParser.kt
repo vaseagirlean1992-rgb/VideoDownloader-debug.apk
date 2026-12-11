@@ -102,7 +102,8 @@ data class HlsSegment(
     val byteRangeStart: Long? = null,
     val byteRangeLength: Long? = null,
     val initByteRangeStart: Long? = null,
-    val initByteRangeLength: Long? = null
+    val initByteRangeLength: Long? = null,
+    val sequenceNumber: Int = 0
 )
 
 sealed class ParsedPlaylist {
@@ -2745,6 +2746,7 @@ class MediaStreamParser(private val client: OkHttpClient) {
         var initSegmentUrl: String? = null
         var initByteRangeStart: Long? = null
         var initByteRangeLength: Long? = null
+        var mediaSequence = 0
         var pendingDuration = 0.0
         var pendingByteRange: Pair<Long, Long>? = null
         var nextContiguousOffset = 0L
@@ -2753,6 +2755,12 @@ class MediaStreamParser(private val client: OkHttpClient) {
 
         for (line in lines) {
             when {
+                line.startsWith("#EXT-X-MEDIA-SEQUENCE:") -> {
+                    mediaSequence = line.removePrefix("#EXT-X-MEDIA-SEQUENCE:")
+                        .trim()
+                        .toIntOrNull() ?: 0
+                }
+
                 line.startsWith("#EXT-X-KEY:") -> {
                     val method = Regex("METHOD=([^,]+)").find(line)?.groupValues?.getOrNull(1)?.uppercase()
                     currentKeyMethod = method
@@ -2814,7 +2822,8 @@ class MediaStreamParser(private val client: OkHttpClient) {
                             byteRangeStart = br?.first,
                             byteRangeLength = br?.second,
                             initByteRangeStart = initByteRangeStart,
-                            initByteRangeLength = initByteRangeLength
+                            initByteRangeLength = initByteRangeLength,
+                            sequenceNumber = mediaSequence + segments.size
                         )
                     )
                     pendingDuration = 0.0
@@ -3566,8 +3575,9 @@ class MediaStreamParser(private val client: OkHttpClient) {
     }
 
     fun decryptAes128(data: ByteArray, keyBytes: ByteArray, ivHex: String?, segmentIndex: Int): ByteArray {
-        val ivBytes = if (!ivHex.isNullOrBlank() && ivHex.length >= 32) {
-            ivHex.take(32).chunked(2).map { it.toInt(16).toByte() }.toByteArray()
+        val cleanHex = ivHex?.trim()?.removePrefix("0x")?.removePrefix("0X").orEmpty()
+        val ivBytes = if (cleanHex.isNotEmpty()) {
+            cleanHex.padStart(32, '0').takeLast(32).chunked(2).map { it.toInt(16).toByte() }.toByteArray()
         } else {
             ByteArray(16).apply {
                 this[12] = ((segmentIndex shr 24) and 0xFF).toByte()

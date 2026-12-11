@@ -215,10 +215,14 @@ object MediaStoreSaver {
             "flac" -> "audio/flac"
             "wav" -> "audio/wav"
             "webm" -> if (isAudio) "audio/webm" else "video/webm"
+            "ts", "m2ts" -> "video/mp2t"
+            "mkv" -> "video/x-matroska"
+            "mov" -> "video/quicktime"
             else -> if (isAudio) "audio/mpeg" else "video/mp4"
         }
 
-        val sourceSize = sourceFile.length().coerceAtLeast(1L)
+        val expectedSize = sourceFile.length()
+        val sourceSize = expectedSize.coerceAtLeast(1L)
 
         if (!customTreeUri.isNullOrBlank()) {
             val resolver = context.contentResolver
@@ -231,32 +235,74 @@ object MediaStoreSaver {
                 val buf = ByteArray(256 * 1024)
                 var copied = 0L
                 var lastReportMs = 0L
-                val outStream = resolver.openOutputStream(createdUri, "w")
-                    ?: throw IOException("Cannot open output stream on selected SD card folder.")
-                outStream.use { out ->
-                    sourceFile.inputStream().use { input ->
-                        while (true) {
-                            val read = input.read(buf)
-                            if (read <= 0) break
-                            out.write(buf, 0, read)
-                            copied += read
-                            if (onProgress != null) {
-                                val now = System.currentTimeMillis()
-                                if (now - lastReportMs >= 300L) {
-                                    lastReportMs = now
-                                    onProgress((copied.toFloat() / sourceSize).coerceIn(0f, 1f))
+                val pfd = runCatching { resolver.openFileDescriptor(createdUri, "w") }.getOrNull()
+                if (pfd != null) {
+                    pfd.use { descriptor ->
+                        java.io.FileOutputStream(descriptor.fileDescriptor).use { out ->
+                            sourceFile.inputStream().use { input ->
+                                while (true) {
+                                    val read = input.read(buf)
+                                    if (read <= 0) break
+                                    out.write(buf, 0, read)
+                                    copied += read
+                                    if (onProgress != null) {
+                                        val now = System.currentTimeMillis()
+                                        if (now - lastReportMs >= 300L) {
+                                            lastReportMs = now
+                                            onProgress((copied.toFloat() / sourceSize).coerceIn(0f, 1f))
+                                        }
+                                    }
+                                }
+                            }
+                            out.flush()
+                            runCatching { descriptor.fileDescriptor.sync() }
+                        }
+                    }
+                } else {
+                    val outStream = resolver.openOutputStream(createdUri, "w")
+                        ?: throw IOException("Cannot open output stream on selected SD card folder.")
+                    outStream.use { out ->
+                        sourceFile.inputStream().use { input ->
+                            while (true) {
+                                val read = input.read(buf)
+                                if (read <= 0) break
+                                out.write(buf, 0, read)
+                                copied += read
+                                if (onProgress != null) {
+                                    val now = System.currentTimeMillis()
+                                    if (now - lastReportMs >= 300L) {
+                                        lastReportMs = now
+                                        onProgress((copied.toFloat() / sourceSize).coerceIn(0f, 1f))
+                                    }
                                 }
                             }
                         }
+                        out.flush()
                     }
-                    out.flush()
+                }
+                if (copied != expectedSize) {
+                    throw IOException("Incomplete copy to SD card / USB storage ($copied of $expectedSize bytes written).")
+                }
+                val reportedDocSize = runCatching {
+                    resolver.query(
+                        createdUri,
+                        arrayOf(DocumentsContract.Document.COLUMN_SIZE),
+                        null,
+                        null,
+                        null
+                    )?.use { cursor ->
+                        if (cursor.moveToFirst() && !cursor.isNull(0)) cursor.getLong(0) else -1L
+                    } ?: -1L
+                }.getOrDefault(-1L)
+                if (reportedDocSize > 0L && reportedDocSize < expectedSize) {
+                    throw IOException("SD card / USB storage truncated the saved file ($reportedDocSize of $expectedSize bytes).")
                 }
                 onProgress?.invoke(1f)
                 return SavedMediaResult(
                     displayName = fileName,
                     localFilePath = null,
                     mediaStoreUri = createdUri.toString(),
-                    sizeBytes = sourceFile.length()
+                    sizeBytes = expectedSize
                 )
             } catch (e: Exception) {
                 runCatching { DocumentsContract.deleteDocument(resolver, createdUri) }
@@ -312,6 +358,9 @@ object MediaStoreSaver {
                             }
                         }
                         out.flush()
+                    } ?: throw IOException("Cannot open MediaStore output stream.")
+                    if (copied != expectedSize) {
+                        throw IOException("Incomplete write to MediaStore ($copied of $expectedSize bytes).")
                     }
                     values.clear()
                     values.put(MediaStore.MediaColumns.IS_PENDING, 0)
@@ -320,6 +369,7 @@ object MediaStoreSaver {
                     mediaStoreWriteSucceeded = true
                 }
             } catch (_: Exception) {
+                insertedUri?.let { runCatching { resolver.delete(it, null, null) } }
                 insertedUri = null
                 mediaStoreWriteSucceeded = false
             }
@@ -330,7 +380,7 @@ object MediaStoreSaver {
                 displayName = fileName,
                 localFilePath = null,
                 mediaStoreUri = insertedUri.toString(),
-                sizeBytes = sourceFile.length()
+                sizeBytes = expectedSize
             )
         }
 
@@ -358,6 +408,8 @@ object MediaStoreSaver {
                         }
                     }
                 }
+                out.flush()
+                runCatching { out.fd.sync() }
             }
         }
         onProgress?.invoke(1f)

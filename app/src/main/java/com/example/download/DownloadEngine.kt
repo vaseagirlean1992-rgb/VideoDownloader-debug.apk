@@ -293,12 +293,20 @@ class DownloadEngine(
                         }
                     }
                 }
+                if (initFile != null && MediaMuxerHelper.containsEncryptedMp4Track(initFile)) {
+                    cleanupWorkDir(taskId)
+                    throw IllegalStateException("This video uses Widevine/CENC encryption and cannot be played outside the browser.")
+                }
                 val audInitFile = audioInitUrl?.let { initUrl ->
                     File(workDir, "aud_init.mp4").also { f ->
                         if (!f.exists()) {
                             f.writeBytes(parser.fetchBytes(initUrl, task.refererUrl, task.userAgent))
                         }
                     }
+                }
+                if (audInitFile != null && MediaMuxerHelper.containsEncryptedMp4Track(audInitFile)) {
+                    cleanupWorkDir(taskId)
+                    throw IllegalStateException("This audio track uses Widevine/CENC encryption and cannot be played outside the browser.")
                 }
 
                 val completedCounter = AtomicInteger(0)
@@ -457,6 +465,10 @@ class DownloadEngine(
                         }
                     }
                 }
+                if (initFile != null && MediaMuxerHelper.containsEncryptedMp4Track(initFile)) {
+                    cleanupWorkDir(taskId)
+                    throw IllegalStateException("This video uses Widevine/CENC encryption and cannot be played outside the browser.")
+                }
                 val audInitFile = if (!wantAudio) {
                     parsed.pairedAudioInitUrl?.let { initUrl ->
                         File(workDir, "aud_init.mp4").also { f ->
@@ -474,6 +486,10 @@ class DownloadEngine(
                         }
                     }
                 } else null
+                if (audInitFile != null && MediaMuxerHelper.containsEncryptedMp4Track(audInitFile)) {
+                    cleanupWorkDir(taskId)
+                    throw IllegalStateException("This audio track uses Widevine/CENC encryption and cannot be played outside the browser.")
+                }
 
                 val keyCache = ConcurrentHashMap<String, ByteArray>()
                 val completedCounter = AtomicInteger(0)
@@ -549,7 +565,7 @@ class DownloadEngine(
                                     cachedCookie = cachedCookie,
                                     keyBytes = keyBytes,
                                     keyIvHex = segment.keyIvHex,
-                                    segIndex = localIdx,
+                                    segIndex = segment.sequenceNumber,
                                     byteRangeStart = segment.byteRangeStart,
                                     byteRangeLength = segment.byteRangeLength,
                                     copyBuf = copyBuf
@@ -801,13 +817,30 @@ class DownloadEngine(
                     else -> tempFile to ext
                 }
 
+                val (checkedFile, checkedExt) = if (!isAlreadyAudio && !wantAudio &&
+                    finalExt.equals("mp4", ignoreCase = true) &&
+                    !MediaMuxerHelper.looksLikeMp4File(finalFile) &&
+                    MediaMuxerHelper.looksLikeMpegTsFile(finalFile)
+                ) {
+                    if (directMuxReporter == null) {
+                        task = task.copy(status = DownloadStatus.MUXING.name, progressPercent = 95)
+                        dao.updateTask(task)
+                        directMuxReporter = MuxProgressReporter(taskId, task.title, isAudio = false).also { it.start() }
+                    }
+                    MediaMuxerHelper.convertMpegTsToMp4IfNeeded(finalFile, workDir) { f ->
+                        directMuxReporter?.report(f * 0.78f)
+                    }
+                } else {
+                    finalFile to finalExt
+                }
+
                 val saveProgressCallback: ((Float) -> Unit)? = directMuxReporter?.let { reporter ->
                     { f: Float -> reporter.report(0.78f + f * 0.22f) }
                 }
                 finishAndPersist(
                     task = task,
-                    finalFile = finalFile,
-                    ext = finalExt,
+                    finalFile = checkedFile,
+                    ext = checkedExt,
                     isAudio = wantAudio,
                     videoFolder = settings.saveFolderName,
                     audioFolder = settings.audioFolderName,
@@ -1040,7 +1073,7 @@ class DownloadEngine(
                                         cachedCookie = cachedCookie,
                                         keyBytes = key,
                                         keyIvHex = segment.keyIvHex,
-                                        segIndex = idx,
+                                        segIndex = segment.sequenceNumber,
                                         byteRangeStart = segment.byteRangeStart,
                                         byteRangeLength = segment.byteRangeLength,
                                         copyBuf = buf
@@ -1119,11 +1152,16 @@ class DownloadEngine(
         settings: com.example.data.settings.DownloaderSettings,
         onSaveProgress: ((Float) -> Unit)? = null
     ) {
-        if (!finalFile.exists() || finalFile.length() < 512L || !MediaMuxerHelper.hasPlayableMediaTrack(finalFile)) {
+        if (!finalFile.exists() || finalFile.length() < 512L || !MediaMuxerHelper.hasPlayableMediaTrack(finalFile, expectedExt = ext)) {
             val badLen = if (finalFile.exists()) finalFile.length() else 0L
+            val isDrm = MediaMuxerHelper.containsEncryptedMp4Track(finalFile)
             cleanupWorkDir(task.id)
             throw IllegalStateException(
-                "Downloaded file is not playable (${MediaStoreSaver.formatFileSize(badLen)}). The stream may be DRM-protected or expired."
+                if (isDrm) {
+                    "This stream is Widevine/CENC encrypted and cannot be saved offline (${MediaStoreSaver.formatFileSize(badLen)})."
+                } else {
+                    "Downloaded file is corrupted or unplayable (${MediaStoreSaver.formatFileSize(badLen)}). Please re-open the page in the browser and try again."
+                }
             )
         }
         val effectiveSaveProgress: ((Float) -> Unit)? = onSaveProgress ?: if (finalFile.length() >= 8L * 1024L * 1024L) {

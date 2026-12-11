@@ -522,4 +522,94 @@ class MediaStreamParserBehaviorTest {
         )
         assertEquals("Download", primaryLabel)
     }
+
+    @Test
+    fun parseHlsPlaylistText_propagatesMediaSequenceForAes128() {
+        val m3u8 = """
+            #EXTM3U
+            #EXT-X-VERSION:3
+            #EXT-X-TARGETDURATION:6
+            #EXT-X-MEDIA-SEQUENCE:42
+            #EXT-X-KEY:METHOD=AES-128,URI="https://cdn.example.com/key.bin"
+            #EXTINF:6.0,
+            https://cdn.example.com/seg42.ts
+            #EXTINF:6.0,
+            https://cdn.example.com/seg43.ts
+        """.trimIndent()
+
+        val parsed = parser.parseHlsPlaylistText("https://cdn.example.com/list.m3u8", m3u8)
+        assertTrue(parsed is ParsedPlaylist.HlsMedia)
+        val hls = parsed as ParsedPlaylist.HlsMedia
+        assertEquals(2, hls.segments.size)
+        assertEquals(42, hls.segments[0].sequenceNumber)
+        assertEquals(43, hls.segments[1].sequenceNumber)
+
+        val key = ByteArray(16) { (it + 1).toByte() }
+        val plaintext = "0123456789ABCDEFHelloHLSWorld!".toByteArray()
+        val cipher = javax.crypto.Cipher.getInstance("AES/CBC/PKCS5Padding")
+        val iv = ByteArray(16).apply { this[15] = 42.toByte() }
+        cipher.init(
+            javax.crypto.Cipher.ENCRYPT_MODE,
+            javax.crypto.spec.SecretKeySpec(key, "AES"),
+            javax.crypto.spec.IvParameterSpec(iv)
+        )
+        val encrypted = cipher.doFinal(plaintext)
+        val decrypted = parser.decryptAes128(encrypted, key, null, hls.segments[0].sequenceNumber)
+        assertEquals(String(plaintext), String(decrypted))
+    }
+
+    @Test
+    fun mediaMuxerHelper_detectsEncryptedMp4BoxesAndSkipsClearMdat() {
+        fun mp4Box(type: String, payload: ByteArray): ByteArray {
+            val size = 8 + payload.size
+            val out = ByteArray(size)
+            out[0] = ((size ushr 24) and 0xFF).toByte()
+            out[1] = ((size ushr 16) and 0xFF).toByte()
+            out[2] = ((size ushr 8) and 0xFF).toByte()
+            out[3] = (size and 0xFF).toByte()
+            val t = type.toByteArray(Charsets.US_ASCII)
+            System.arraycopy(t, 0, out, 4, 4)
+            System.arraycopy(payload, 0, out, 8, payload.size)
+            return out
+        }
+
+        val ftyp = mp4Box("ftyp", "isom\u0000\u0000\u0002\u0000isommp41".toByteArray(Charsets.US_ASCII))
+        // Clear MP4 with "encv" literal inside mdat payload (must NOT false-positive)
+        val clearStsdPayload = ByteArray(8) + mp4Box("avc1", ByteArray(16))
+        val clearMoov = mp4Box("moov", mp4Box("trak", mp4Box("mdia", mp4Box("minf", mp4Box("stbl", mp4Box("stsd", clearStsdPayload))))))
+        val clearMdat = mp4Box("mdat", "encvsinf".toByteArray(Charsets.US_ASCII) + ByteArray(64))
+
+        val clearFile = kotlin.io.path.createTempFile("clear_test", ".mp4").toFile()
+        val encFile = kotlin.io.path.createTempFile("enc_test", ".mp4").toFile()
+        try {
+            clearFile.writeBytes(ftyp + clearMoov + clearMdat)
+            assertTrue(com.example.download.MediaMuxerHelper.looksLikeMp4File(clearFile))
+            assertTrue(!com.example.download.MediaMuxerHelper.containsEncryptedMp4Track(clearFile))
+
+            val encStsdPayload = ByteArray(8) + mp4Box("encv", mp4Box("sinf", ByteArray(8)))
+            val encMoov = mp4Box("moov", mp4Box("trak", mp4Box("mdia", mp4Box("minf", mp4Box("stbl", mp4Box("stsd", encStsdPayload))))))
+            encFile.writeBytes(ftyp + encMoov + mp4Box("mdat", ByteArray(64)))
+            assertTrue(com.example.download.MediaMuxerHelper.containsEncryptedMp4Track(encFile))
+        } finally {
+            clearFile.delete()
+            encFile.delete()
+        }
+    }
+
+    @Test
+    fun mediaMuxerHelper_detectsTsSyncOffsetAcrossDisguisedHeaders() {
+        val tsPackets = ByteArray(188 * 3).apply {
+            this[0] = 0x47
+            this[188] = 0x47
+            this[376] = 0x47
+        }
+        assertEquals(0, com.example.download.MediaMuxerHelper.findMpegTsSyncOffset(tsPackets))
+
+        val pngPrefix = byteArrayOf(0x89.toByte(), 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A, 0x00, 0x00)
+        val disguised = pngPrefix + tsPackets
+        assertEquals(pngPrefix.size, com.example.download.MediaMuxerHelper.findMpegTsSyncOffset(disguised))
+
+        val htmlBytes = "<!DOCTYPE html><html><body>403 Forbidden</body></html>".toByteArray()
+        assertEquals(-1, com.example.download.MediaMuxerHelper.findMpegTsSyncOffset(htmlBytes))
+    }
 }
