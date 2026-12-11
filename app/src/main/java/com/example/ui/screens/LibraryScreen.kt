@@ -21,7 +21,6 @@ import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.filled.AudioFile
 import androidx.compose.material.icons.filled.Delete
 import androidx.compose.material.icons.filled.MoreVert
 import androidx.compose.material.icons.filled.Movie
@@ -119,11 +118,11 @@ fun LibraryScreen(
                         .padding(horizontal = 16.dp, vertical = 6.dp),
                     verticalAlignment = Alignment.CenterVertically
                 ) {
-                    val folderHeader = when (selectedFilter) {
-                        1 -> "${settings.saveFolderName}/"
-                        2 -> "${settings.audioFolderName}/"
-                        else -> "${settings.saveFolderName}/ & ${settings.audioFolderName}/"
+                    val libContext = androidx.compose.ui.platform.LocalContext.current
+                    val customSdFolder = settings.customTreeUri?.let {
+                        MediaStoreSaver.formatTreeUriDisplayName(libContext, it, strings.sdCardDefaultName)
                     }
+                    val folderHeader = customSdFolder ?: "${settings.saveFolderName}/"
                     Text(
                         text = folderHeader,
                         style = MaterialTheme.typography.titleSmall,
@@ -143,7 +142,7 @@ fun LibraryScreen(
                 }
             }
 
-            // Filter Chips: All / Video MP4 / Audio MP3
+            // Filter Chips: All / Video MP4
             Row(
                 modifier = Modifier
                     .fillMaxWidth()
@@ -167,18 +166,6 @@ fun LibraryScreen(
                         selectedLabelColor = VioletBright
                     )
                 )
-                FilterChip(
-                    selected = selectedFilter == 2,
-                    onClick = { selectedFilter = 2 },
-                    label = { Text(strings.formatAudioMp3) },
-                    leadingIcon = {
-                        Icon(Icons.Filled.MusicNote, null, modifier = Modifier.size(16.dp))
-                    },
-                    colors = FilterChipDefaults.filterChipColors(
-                        selectedContainerColor = MintSection.copy(alpha = 0.22f),
-                        selectedLabelColor = MintSection
-                    )
-                )
             }
 
             HorizontalDivider(color = DarkOutline.copy(alpha = 0.5f))
@@ -192,7 +179,7 @@ fun LibraryScreen(
                 ) {
                     Column(horizontalAlignment = Alignment.CenterHorizontally) {
                         Icon(
-                            imageVector = if (selectedFilter == 2) Icons.Filled.AudioFile else Icons.Filled.Movie,
+                            imageVector = Icons.Filled.Movie,
                             contentDescription = null,
                             tint = TextMuted,
                             modifier = Modifier.size(56.dp)

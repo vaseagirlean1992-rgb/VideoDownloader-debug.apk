@@ -3,6 +3,7 @@ package com.example.ui
 import android.app.Application
 import android.content.Intent
 import android.net.Uri
+import android.provider.DocumentsContract
 import android.provider.MediaStore
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
@@ -27,6 +28,7 @@ import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.flow.update
@@ -102,12 +104,15 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     fun setOutputType(type: MediaOutputType) {
-        _selectedOutputType.value = type
+        _selectedOutputType.value = MediaOutputType.VIDEO
     }
 
     fun refreshAvailableSpace() {
         viewModelScope.launch(Dispatchers.IO) {
-            _availableSpaceText.value = MediaStoreSaver.formatFileSize(MediaStoreSaver.getAvailableStorageBytes())
+            val treeUri = runCatching { settingsRepo.settingsFlow.first().customTreeUri }.getOrNull()
+            _availableSpaceText.value = MediaStoreSaver.formatFileSize(
+                MediaStoreSaver.getAvailableStorageBytes(app, treeUri)
+            )
         }
     }
 
@@ -1157,25 +1162,8 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             return listOfNotNull(singleMovie)
         }
 
-        return groupedCards.sortedWith(
-            compareByDescending<DetectedStream> {
-                if (preferAudioFirst) {
-                    if (it.isAudioOnly) 1 else 0
-                } else {
-                    if (it.isAudioOnly) 0 else 1
-                }
-            }
-                .thenByDescending {
-                    when {
-                        it.durationSec <= 0.0 || it.durationSec >= 300.0 -> 2
-                        it.durationSec >= 60.0 -> 1
-                        else -> 0
-                    }
-                }
-                .thenByDescending { it.detectedAt }
-                .thenByDescending { it.height }
-                .thenByDescending { it.sizeBytes }
-        )
+        // Only surface downloadable video streams; audio-only tracks remain paired inside _rawDetectedStreams for muxing
+        return emptyList()
     }
 
     private fun sortStreams(list: List<DetectedStream>): List<DetectedStream> {
@@ -1806,7 +1794,12 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             }
             item.mediaStoreUri?.let { uriStr ->
                 try {
-                    app.contentResolver.delete(Uri.parse(uriStr), null, null)
+                    val uri = Uri.parse(uriStr)
+                    if (DocumentsContract.isDocumentUri(app, uri)) {
+                        DocumentsContract.deleteDocument(app.contentResolver, uri)
+                    } else {
+                        app.contentResolver.delete(uri, null, null)
+                    }
                 } catch (_: Exception) {
                 }
             }
@@ -1855,7 +1848,18 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     fun updateSaveFolder(name: String) {
-        viewModelScope.launch { settingsRepo.setSaveFolderName(name) }
+        viewModelScope.launch {
+            settingsRepo.setSaveFolderName(name)
+            settingsRepo.setCustomTreeUri(null)
+            refreshAvailableSpace()
+        }
+    }
+
+    fun updateCustomTreeUri(uriString: String?) {
+        viewModelScope.launch {
+            settingsRepo.setCustomTreeUri(uriString)
+            refreshAvailableSpace()
+        }
     }
 
     fun updateAutoClose(enabled: Boolean) {

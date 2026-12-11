@@ -1139,6 +1139,7 @@ class DownloadEngine(
             extension = ext,
             isAudio = isAudio,
             folderName = if (isAudio) audioFolder else videoFolder,
+            customTreeUri = settings.customTreeUri,
             onProgress = effectiveSaveProgress
         )
         clearLiveStats(task.id)

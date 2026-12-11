@@ -4,6 +4,8 @@ import android.content.Intent
 import android.net.Uri
 import android.provider.Settings
 import androidx.activity.compose.BackHandler
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
@@ -30,6 +32,7 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.ArrowBack
 import androidx.compose.material.icons.filled.Add
 import androidx.compose.material.icons.filled.Delete
+import androidx.compose.material.icons.filled.SdStorage
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
@@ -58,6 +61,7 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import com.example.data.local.IgnoreRuleEntity
 import com.example.data.settings.DownloaderSettings
+import com.example.download.MediaStoreSaver
 import com.example.ui.components.LanguagePickerDialog
 import com.example.ui.i18n.AppLanguage
 import com.example.ui.i18n.LocalAppStrings
@@ -75,6 +79,7 @@ fun SettingsScreen(
     ignoreRules: List<IgnoreRuleEntity>,
     onUpdateLanguage: (String) -> Unit,
     onUpdateSaveFolder: (String) -> Unit,
+    onUpdateCustomTreeUri: (String?) -> Unit,
     onUpdateAutoClose: (Boolean) -> Unit,
     onUpdateMaxConnections: (Int) -> Unit,
     onUpdateSound: (Boolean) -> Unit,
@@ -167,9 +172,13 @@ fun SettingsScreen(
                 // Download Section
                 SectionHeader(strings.sectionDownload)
 
+                val activeSaveSubtitle = settings.customTreeUri?.let {
+                    MediaStoreSaver.formatTreeUriDisplayName(context, it, strings.sdCardDefaultName)
+                } ?: settings.saveFolderName
+
                 SettingsClickItem(
                     title = strings.saveDirectory,
-                    subtitle = settings.saveFolderName,
+                    subtitle = activeSaveSubtitle,
                     onClick = { showFolderDialog = true },
                     testTag = "settings_save_directory"
                 )
@@ -269,39 +278,17 @@ fun SettingsScreen(
     }
 
     if (showFolderDialog) {
-        val options = listOf("Movies", "Download", "VideoDownloader")
-        AlertDialog(
-            onDismissRequest = { showFolderDialog = false },
-            title = { Text(strings.saveDirectory) },
-            text = {
-                Column {
-                    options.forEach { option ->
-                        Row(
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .clickable {
-                                    onUpdateSaveFolder(option)
-                                    showFolderDialog = false
-                                }
-                                .padding(vertical = 8.dp),
-                            verticalAlignment = Alignment.CenterVertically
-                        ) {
-                            RadioButton(
-                                selected = settings.saveFolderName == option,
-                                onClick = {
-                                    onUpdateSaveFolder(option)
-                                    showFolderDialog = false
-                                }
-                            )
-                            Spacer(Modifier.width(8.dp))
-                            Text(option)
-                        }
-                    }
-                }
+        SaveFolderPickerDialog(
+            settings = settings,
+            onSelectInternalFolder = { option ->
+                onUpdateSaveFolder(option)
+                showFolderDialog = false
             },
-            confirmButton = {
-                TextButton(onClick = { showFolderDialog = false }) { Text(strings.close) }
-            }
+            onSelectCustomTreeUri = { uri ->
+                onUpdateCustomTreeUri(uri)
+                showFolderDialog = false
+            },
+            onDismiss = { showFolderDialog = false }
         )
     }
 
@@ -428,6 +415,100 @@ fun SettingsScreen(
             }
         )
     }
+}
+
+@Composable
+fun SaveFolderPickerDialog(
+    settings: DownloaderSettings,
+    onSelectInternalFolder: (String) -> Unit,
+    onSelectCustomTreeUri: (String) -> Unit,
+    onDismiss: () -> Unit
+) {
+    val context = LocalContext.current
+    val strings = LocalAppStrings.current
+    val folderLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.OpenDocumentTree()
+    ) { treeUri ->
+        if (treeUri != null) {
+            try {
+                val flags = Intent.FLAG_GRANT_READ_URI_PERMISSION or Intent.FLAG_GRANT_WRITE_URI_PERMISSION
+                context.contentResolver.takePersistableUriPermission(treeUri, flags)
+            } catch (_: Exception) {
+            }
+            onSelectCustomTreeUri(treeUri.toString())
+        }
+    }
+    val customDisplayName = settings.customTreeUri?.let {
+        MediaStoreSaver.formatTreeUriDisplayName(context, it, strings.sdCardDefaultName)
+    }
+    val options = listOf("Movies", "Download", "VideoDownloader")
+
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        title = { Text(strings.saveDirectory) },
+        text = {
+            Column {
+                options.forEach { option ->
+                    val isSelected = settings.customTreeUri == null && settings.saveFolderName == option
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .clickable { onSelectInternalFolder(option) }
+                            .padding(vertical = 8.dp)
+                            .testTag("folder_option_${option.lowercase()}"),
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        RadioButton(
+                            selected = isSelected,
+                            onClick = { onSelectInternalFolder(option) }
+                        )
+                        Spacer(Modifier.width(8.dp))
+                        Text(option)
+                    }
+                }
+                HorizontalDivider(
+                    color = DarkOutline,
+                    modifier = Modifier.padding(vertical = 8.dp)
+                )
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .clickable { folderLauncher.launch(null) }
+                        .padding(vertical = 8.dp)
+                        .testTag("folder_option_sd_card"),
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    RadioButton(
+                        selected = settings.customTreeUri != null,
+                        onClick = { folderLauncher.launch(null) }
+                    )
+                    Spacer(Modifier.width(8.dp))
+                    Icon(
+                        imageVector = Icons.Filled.SdStorage,
+                        contentDescription = null,
+                        tint = MintSection
+                    )
+                    Spacer(Modifier.width(8.dp))
+                    Column(modifier = Modifier.weight(1f)) {
+                        Text(
+                            text = strings.chooseCustomFolderSd,
+                            fontWeight = FontWeight.Medium
+                        )
+                        if (!customDisplayName.isNullOrBlank()) {
+                            Text(
+                                text = customDisplayName,
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MintSection
+                            )
+                        }
+                    }
+                }
+            }
+        },
+        confirmButton = {
+            TextButton(onClick = onDismiss) { Text(strings.close) }
+        }
+    )
 }
 
 @Composable

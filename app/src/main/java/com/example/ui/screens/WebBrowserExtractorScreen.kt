@@ -53,7 +53,6 @@ import androidx.compose.foundation.text.KeyboardActions
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.ArrowBack
-import androidx.compose.material.icons.filled.AudioFile
 import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.Computer
 import androidx.compose.material.icons.filled.ExpandLess
@@ -488,12 +487,21 @@ fun WebBrowserExtractorScreen(
                          kl === 'audio_list' || kl === 'audio_streams' || kl === 'audio_variants' ||
                          kl === 'audio_langs' || kl === 'audiolangs' || kl === 'languages' || kl === 'langs' ||
                          kl === 'available_audios' || kl === 'available_audio_tracks' || kl === 'audio_options' ||
-                         kl === 'soundtracks' || kl === 'voices' || kl === 'translators' || kl === 'translations' || kl === 'dubs' || kl === 'dubbing')) {
+                         kl === 'soundtracks' || kl === 'voices' || kl === 'translators' || kl === 'translations' || kl === 'dubs' || kl === 'dubbing' ||
+                         ((kl === 'tracks' || kl === 'streams') && val[0] && typeof val[0] === 'object' &&
+                          (val[0].lang || val[0].lang_short || val[0].lang_iso || val[0].iso_639_1 || val[0].display_name || val[0].audio_title || val[0].voice_name)))) {
                         out.push(val);
                     } else if (val && typeof val === 'object') {
                         collectAudioTrackArrays(val, out, depth + 1);
                     }
                 }
+            }
+            function firstNonEmptyProp(obj, keys) {
+                for (var idx = 0; idx < keys.length; idx++) {
+                    var val = obj[keys[idx]];
+                    if (val !== undefined && val !== null && String(val).trim() !== '') return val;
+                }
+                return null;
             }
             function maybeProbeSiblingAudioTracks(parsed, apiUrl, reqMeta, rawFetchFn) {
                 try {
@@ -525,15 +533,18 @@ fun WebBrowserExtractorScreen(
                             var absCand = directCand ? toAbs(directCand) : '';
                             if (absCand && looksLikeMediaUrl(absCand)) continue;
                             var directApiUrl = (absCand && absCand.indexOf('http') === 0 && absCand !== apiUrl) ? absCand : '';
-                            var tid = t.id || t.audio_id || t.audioId || t.track_id || t.trackId ||
-                                t.audio_track_id || t.audioTrackId || t.stream_id || t.streamId ||
-                                t.voice_id || t.voiceId || t.translator_id || t.translatorId || t.dub_id || t.lang_id || t.langId;
-                            if ((tid === undefined || tid === null || String(tid).trim() === '') && !directApiUrl) continue;
+                            var tid = firstNonEmptyProp(t, [
+                                'id', 'audio_id', 'audioId', 'track_id', 'trackId',
+                                'audio_track_id', 'audioTrackId', 'stream_id', 'streamId',
+                                'voice_id', 'voiceId', 'translator_id', 'translatorId',
+                                'dub_id', 'lang_id', 'langId'
+                            ]);
+                            if (tid === null && !directApiUrl) continue;
                             var langHint = cleanLangStr(
                                 t.lang || t.lang_short || t.lang_iso || t.iso_639_1 || t.lang_orig ||
                                 t.display_name || t.audio_title || t.voice_name || t.title || t.name || t.label || ''
                             );
-                            tracks.push({ id: tid !== undefined && tid !== null ? String(tid) : '', lang: langHint, directApiUrl: directApiUrl });
+                            tracks.push({ id: tid !== null ? String(tid) : '', lang: langHint, directApiUrl: directApiUrl });
                         }
                     }
                     if (tracks.length === 0) return;
@@ -1993,53 +2004,6 @@ fun WebBrowserExtractorScreen(
                                                         maxLines = 1
                                                     )
                                                 }
-                                            }
-                                            Spacer(Modifier.width(6.dp))
-                                        }
-                                        val mp3TopLabel = when {
-                                            stream.isAudioOnly && stream.audioBitrateKbps > 0 -> "MP3 ${stream.audioBitrateKbps} kbps"
-                                            stream.audioBitrateKbps > 0 -> "MP3 ${stream.audioBitrateKbps}k"
-                                            else -> "MP3"
-                                        }
-                                        FilledTonalButton(
-                                            onClick = {
-                                                onDownloadStream(stream, MediaOutputType.AUDIO)
-                                            },
-                                            colors = ButtonDefaults.filledTonalButtonColors(
-                                                containerColor = if (isBestAudio) MintSection else MintSection.copy(alpha = 0.22f),
-                                                contentColor = if (isBestAudio) Color.Black else MintSection
-                                            ),
-                                            contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp),
-                                            modifier = Modifier
-                                                .heightIn(min = 44.dp)
-                                                .testTag("stream_mp3_button_$index")
-                                        ) {
-                                            Icon(Icons.Filled.AudioFile, null, modifier = Modifier.size(15.dp))
-                                            Spacer(Modifier.width(4.dp))
-                                            if (audioSizeText.isNotEmpty()) {
-                                                Column(horizontalAlignment = Alignment.CenterHorizontally) {
-                                                    Text(
-                                                        text = mp3TopLabel,
-                                                        style = MaterialTheme.typography.labelSmall,
-                                                        fontWeight = FontWeight.Bold,
-                                                        lineHeight = 12.sp,
-                                                        maxLines = 1
-                                                    )
-                                                    Text(
-                                                        text = audioSizeText,
-                                                        style = MaterialTheme.typography.labelSmall,
-                                                        fontWeight = FontWeight.SemiBold,
-                                                        lineHeight = 12.sp,
-                                                        maxLines = 1
-                                                    )
-                                                }
-                                            } else {
-                                                Text(
-                                                    text = mp3TopLabel,
-                                                    style = MaterialTheme.typography.labelMedium,
-                                                    fontWeight = FontWeight.Bold,
-                                                    maxLines = 1
-                                                )
                                             }
                                         }
                                     }

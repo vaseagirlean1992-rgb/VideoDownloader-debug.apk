@@ -6,8 +6,11 @@ import android.net.Uri
 import android.os.Build
 import android.os.Environment
 import android.os.StatFs
+import android.os.storage.StorageManager
+import android.provider.DocumentsContract
 import android.provider.MediaStore
 import java.io.File
+import java.io.IOException
 
 data class SavedMediaResult(
     val displayName: String,
@@ -18,12 +21,105 @@ data class SavedMediaResult(
 
 object MediaStoreSaver {
 
-    fun getAvailableStorageBytes(): Long {
+    fun getAvailableStorageBytes(context: Context? = null, customTreeUri: String? = null): Long {
+        if (context != null && !customTreeUri.isNullOrBlank()) {
+            try {
+                val treeUri = Uri.parse(customTreeUri)
+                val docId = DocumentsContract.getTreeDocumentId(treeUri).orEmpty()
+                val volumeId = docId.substringBefore(':').trim()
+                if (volumeId.equals("primary", ignoreCase = true)) {
+                    @Suppress("DEPRECATION")
+                    val extRoot = Environment.getExternalStorageDirectory()
+                    if (extRoot != null && extRoot.exists()) {
+                        return StatFs(extRoot.path).availableBytes
+                    }
+                } else if (volumeId.isNotBlank()) {
+                    val matchedExternalDir = context.getExternalFilesDirs(null)
+                        .filterNotNull()
+                        .firstOrNull { dir -> dir.absolutePath.contains("/$volumeId/", ignoreCase = true) }
+                    if (matchedExternalDir != null && matchedExternalDir.exists()) {
+                        return StatFs(matchedExternalDir.absolutePath).availableBytes
+                    }
+                    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+                        val sm = context.getSystemService(Context.STORAGE_SERVICE) as? StorageManager
+                        val volDir = sm?.storageVolumes?.firstOrNull { vol ->
+                            vol.uuid?.equals(volumeId, ignoreCase = true) == true
+                        }?.directory
+                        if (volDir != null && volDir.exists()) {
+                            return StatFs(volDir.path).availableBytes
+                        }
+                    }
+                    val authority = treeUri.authority
+                    if (!authority.isNullOrBlank()) {
+                        val rootsUri = DocumentsContract.buildRootsUri(authority)
+                        context.contentResolver.query(
+                            rootsUri,
+                            arrayOf(
+                                DocumentsContract.Root.COLUMN_ROOT_ID,
+                                DocumentsContract.Root.COLUMN_DOCUMENT_ID,
+                                DocumentsContract.Root.COLUMN_AVAILABLE_BYTES
+                            ),
+                            null,
+                            null,
+                            null
+                        )?.use { cursor ->
+                            val rootIdIdx = cursor.getColumnIndex(DocumentsContract.Root.COLUMN_ROOT_ID)
+                            val docIdIdx = cursor.getColumnIndex(DocumentsContract.Root.COLUMN_DOCUMENT_ID)
+                            val availIdx = cursor.getColumnIndex(DocumentsContract.Root.COLUMN_AVAILABLE_BYTES)
+                            while (cursor.moveToNext()) {
+                                val rId = if (rootIdIdx >= 0) cursor.getString(rootIdIdx).orEmpty() else ""
+                                val rDocId = if (docIdIdx >= 0) cursor.getString(docIdIdx).orEmpty() else ""
+                                if (rId.equals(volumeId, ignoreCase = true) ||
+                                    rDocId.startsWith("$volumeId:", ignoreCase = true)
+                                ) {
+                                    val avail = if (availIdx >= 0 && !cursor.isNull(availIdx)) cursor.getLong(availIdx) else -1L
+                                    if (avail > 0L) return avail
+                                }
+                            }
+                        }
+                    }
+                }
+            } catch (_: Exception) {
+            }
+        }
         return try {
             val stat = StatFs(Environment.getDataDirectory().path)
             stat.availableBytes
         } catch (_: Exception) {
             0L
+        }
+    }
+
+    fun formatTreeUriDisplayName(
+        context: Context,
+        treeUriString: String?,
+        fallbackSdName: String = "SD Card"
+    ): String? {
+        if (treeUriString.isNullOrBlank()) return null
+        return try {
+            val treeUri = Uri.parse(treeUriString)
+            val docId = DocumentsContract.getTreeDocumentId(treeUri).orEmpty()
+            val volumeId = docId.substringBefore(':').trim()
+            val subPath = docId.substringAfter(':', "").trim('/')
+            val volumeLabel = if (volumeId.equals("primary", ignoreCase = true)) {
+                null
+            } else {
+                val sm = context.getSystemService(Context.STORAGE_SERVICE) as? StorageManager
+                val matchedVol = sm?.storageVolumes?.firstOrNull { vol ->
+                    (volumeId.isNotBlank() && vol.uuid?.equals(volumeId, ignoreCase = true) == true) ||
+                        (volumeId.isBlank() && vol.isRemovable)
+                }
+                matchedVol?.getDescription(context)?.takeIf { it.isNotBlank() }
+                    ?: if (volumeId.isNotBlank()) "$fallbackSdName ($volumeId)" else fallbackSdName
+            }
+            when {
+                volumeLabel != null && subPath.isNotBlank() -> "$volumeLabel/$subPath"
+                volumeLabel != null -> "$volumeLabel/"
+                subPath.isNotBlank() -> subPath
+                else -> treeUri.lastPathSegment?.takeIf { it.isNotBlank() } ?: fallbackSdName
+            }
+        } catch (_: Exception) {
+            fallbackSdName
         }
     }
 
@@ -107,6 +203,7 @@ object MediaStoreSaver {
         extension: String,
         isAudio: Boolean,
         folderName: String,
+        customTreeUri: String? = null,
         onProgress: ((Float) -> Unit)? = null
     ): SavedMediaResult {
         val cleanBase = sanitizeFileName(title).removeSuffix(".$extension")
@@ -122,6 +219,52 @@ object MediaStoreSaver {
         }
 
         val sourceSize = sourceFile.length().coerceAtLeast(1L)
+
+        if (!customTreeUri.isNullOrBlank()) {
+            val resolver = context.contentResolver
+            val treeUri = Uri.parse(customTreeUri)
+            val parentDocId = DocumentsContract.getTreeDocumentId(treeUri)
+            val parentDocUri = DocumentsContract.buildDocumentUriUsingTree(treeUri, parentDocId)
+            val createdUri = DocumentsContract.createDocument(resolver, parentDocUri, mimeType, fileName)
+                ?: throw IOException("Cannot write to the selected SD card / custom folder. Please re-select the folder in Settings.")
+            try {
+                val buf = ByteArray(256 * 1024)
+                var copied = 0L
+                var lastReportMs = 0L
+                val outStream = resolver.openOutputStream(createdUri, "w")
+                    ?: throw IOException("Cannot open output stream on selected SD card folder.")
+                outStream.use { out ->
+                    sourceFile.inputStream().use { input ->
+                        while (true) {
+                            val read = input.read(buf)
+                            if (read <= 0) break
+                            out.write(buf, 0, read)
+                            copied += read
+                            if (onProgress != null) {
+                                val now = System.currentTimeMillis()
+                                if (now - lastReportMs >= 300L) {
+                                    lastReportMs = now
+                                    onProgress((copied.toFloat() / sourceSize).coerceIn(0f, 1f))
+                                }
+                            }
+                        }
+                    }
+                    out.flush()
+                }
+                onProgress?.invoke(1f)
+                return SavedMediaResult(
+                    displayName = fileName,
+                    localFilePath = null,
+                    mediaStoreUri = createdUri.toString(),
+                    sizeBytes = sourceFile.length()
+                )
+            } catch (e: Exception) {
+                runCatching { DocumentsContract.deleteDocument(resolver, createdUri) }
+                if (e is IOException) throw e
+                throw IOException("Cannot write to the selected SD card / custom folder: ${e.message}", e)
+            }
+        }
+
         var insertedUri: Uri? = null
         var mediaStoreWriteSucceeded = false
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {

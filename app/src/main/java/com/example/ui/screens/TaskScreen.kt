@@ -2,7 +2,6 @@ package com.example.ui.screens
 
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
-import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -24,21 +23,17 @@ import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.HelpOutline
-import androidx.compose.material.icons.filled.AudioFile
 import androidx.compose.material.icons.filled.Clear
 import androidx.compose.material.icons.filled.ContentPaste
 import androidx.compose.material.icons.filled.Download
 import androidx.compose.material.icons.filled.Language
-import androidx.compose.material.icons.filled.MusicNote
 import androidx.compose.material.icons.filled.PlayCircleOutline
-import androidx.compose.material.icons.filled.VideoFile
+import androidx.compose.material.icons.filled.SdStorage
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.AssistChip
 import androidx.compose.material3.AssistChipDefaults
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
-import androidx.compose.material3.FilterChip
-import androidx.compose.material3.FilterChipDefaults
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
@@ -60,7 +55,9 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalClipboardManager
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.testTag
+import com.example.download.MediaStoreSaver
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.text.input.KeyboardType
@@ -68,7 +65,6 @@ import androidx.compose.ui.unit.dp
 import com.example.data.local.MediaOutputType
 import com.example.data.settings.DownloaderSettings
 import com.example.ui.i18n.LocalAppStrings
-import com.example.ui.theme.CyanAccent
 import com.example.ui.theme.DarkOutline
 import com.example.ui.theme.DarkSurface
 import com.example.ui.theme.DarkSurfaceElevated
@@ -93,23 +89,6 @@ private val VIDEO_SITES = listOf(
     QuickSitePreset("Netflix", "https://www.netflix.com", MediaOutputType.VIDEO)
 )
 
-private val AUDIO_SITES = listOf(
-    QuickSitePreset("OK.ru", "https://m.ok.ru/music", MediaOutputType.AUDIO),
-    QuickSitePreset("VK.ru", "https://m.vk.ru/audio", MediaOutputType.AUDIO),
-    QuickSitePreset("Yandex Music", "https://music.yandex.ru", MediaOutputType.AUDIO),
-    QuickSitePreset("YouTube Music", "https://music.youtube.com", MediaOutputType.AUDIO),
-    QuickSitePreset("YouTube", "https://m.youtube.com", MediaOutputType.AUDIO),
-    QuickSitePreset("Spotify", "https://open.spotify.com", MediaOutputType.AUDIO),
-    QuickSitePreset("Apple Music", "https://music.apple.com", MediaOutputType.AUDIO),
-    QuickSitePreset("Deezer", "https://www.deezer.com", MediaOutputType.AUDIO),
-    QuickSitePreset("SoundCloud", "https://m.soundcloud.com", MediaOutputType.AUDIO),
-    QuickSitePreset("Bandcamp", "https://bandcamp.com", MediaOutputType.AUDIO),
-    QuickSitePreset("Audiomack", "https://audiomack.com", MediaOutputType.AUDIO),
-    QuickSitePreset("Mixcloud", "https://www.mixcloud.com", MediaOutputType.AUDIO),
-    QuickSitePreset("Shazam", "https://www.shazam.com", MediaOutputType.AUDIO),
-    QuickSitePreset("Jamendo", "https://www.jamendo.com", MediaOutputType.AUDIO)
-)
-
 @OptIn(ExperimentalLayoutApi::class)
 @Composable
 fun TaskScreen(
@@ -125,9 +104,11 @@ fun TaskScreen(
     onOutputTypeSelect: (MediaOutputType) -> Unit,
     onOpenWebExtractor: (String) -> Unit,
     onStartDirectDownload: () -> Unit,
+    onChooseSaveFolder: () -> Unit = {},
     modifier: Modifier = Modifier
 ) {
     val clipboard = LocalClipboardManager.current
+    val context = LocalContext.current
     val strings = LocalAppStrings.current
     var showHelpDialog by remember { mutableStateOf(false) }
 
@@ -186,55 +167,6 @@ fun TaskScreen(
                     .verticalScroll(rememberScrollState())
                     .padding(horizontal = 20.dp, vertical = 20.dp)
             ) {
-                // Format mode selector: Video MP4 vs Audio MP3/M4A
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.spacedBy(10.dp)
-                ) {
-                    FilterChip(
-                        selected = selectedOutputType == MediaOutputType.VIDEO,
-                        onClick = { onOutputTypeSelect(MediaOutputType.VIDEO) },
-                        modifier = Modifier
-                            .weight(1f)
-                            .testTag("mode_video_mp4"),
-                        label = { Text(strings.formatVideoMp4) },
-                        leadingIcon = {
-                            Icon(
-                                imageVector = Icons.Filled.VideoFile,
-                                contentDescription = null,
-                                modifier = Modifier.size(18.dp)
-                            )
-                        },
-                        colors = FilterChipDefaults.filterChipColors(
-                            selectedContainerColor = VioletPrimary.copy(alpha = 0.25f),
-                            selectedLabelColor = VioletBright,
-                            selectedLeadingIconColor = VioletBright
-                        )
-                    )
-                    FilterChip(
-                        selected = selectedOutputType == MediaOutputType.AUDIO,
-                        onClick = { onOutputTypeSelect(MediaOutputType.AUDIO) },
-                        modifier = Modifier
-                            .weight(1f)
-                            .testTag("mode_audio_mp3"),
-                        label = { Text(strings.formatAudioMp3) },
-                        leadingIcon = {
-                            Icon(
-                                imageVector = Icons.Filled.AudioFile,
-                                contentDescription = null,
-                                modifier = Modifier.size(18.dp)
-                            )
-                        },
-                        colors = FilterChipDefaults.filterChipColors(
-                            selectedContainerColor = MintSection.copy(alpha = 0.22f),
-                            selectedLabelColor = MintSection,
-                            selectedLeadingIconColor = MintSection
-                        )
-                    )
-                }
-
-                Spacer(Modifier.height(16.dp))
-
                 // Main URL input field
                 OutlinedTextField(
                     value = urlInput,
@@ -362,23 +294,22 @@ fun TaskScreen(
 
                 Spacer(Modifier.height(28.dp))
 
-                // Quick-Launch Site Presets (Video MP4 & Audio MP3 platforms)
+                // Quick-Launch Video Site Presets (MP4)
                 Text(
                     text = strings.videoPlatformsTitle,
                     style = MaterialTheme.typography.titleSmall,
                     color = TextSecondary
                 )
                 Spacer(Modifier.height(8.dp))
-                Row(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .horizontalScroll(rememberScrollState()),
-                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                FlowRow(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    verticalArrangement = Arrangement.spacedBy(6.dp)
                 ) {
                     VIDEO_SITES.forEach { site ->
                         AssistChip(
                             onClick = {
-                                onOutputTypeSelect(site.outputType)
+                                onOutputTypeSelect(MediaOutputType.VIDEO)
                                 onUrlChange(site.url)
                                 onSubTabSelect(0)
                                 onOpenWebExtractor(site.url)
@@ -390,44 +321,6 @@ fun TaskScreen(
                                     contentDescription = null,
                                     modifier = Modifier.size(16.dp),
                                     tint = VioletBright
-                                )
-                            },
-                            colors = AssistChipDefaults.assistChipColors(
-                                containerColor = DarkSurfaceElevated,
-                                labelColor = MaterialTheme.colorScheme.onSurface
-                            ),
-                            modifier = Modifier.testTag("preset_${site.label.lowercase()}")
-                        )
-                    }
-                }
-
-                Spacer(Modifier.height(14.dp))
-
-                Text(
-                    text = strings.audioPlatformsTitle,
-                    style = MaterialTheme.typography.titleSmall,
-                    color = TextSecondary
-                )
-                Spacer(Modifier.height(8.dp))
-                FlowRow(
-                    horizontalArrangement = Arrangement.spacedBy(8.dp),
-                    verticalArrangement = Arrangement.spacedBy(6.dp)
-                ) {
-                    AUDIO_SITES.forEach { site ->
-                        AssistChip(
-                            onClick = {
-                                onOutputTypeSelect(site.outputType)
-                                onUrlChange(site.url)
-                                onSubTabSelect(0)
-                                onOpenWebExtractor(site.url)
-                            },
-                            label = { Text(site.label) },
-                            leadingIcon = {
-                                Icon(
-                                    Icons.Filled.MusicNote,
-                                    contentDescription = null,
-                                    modifier = Modifier.size(16.dp),
-                                    tint = CyanAccent
                                 )
                             },
                             colors = AssistChipDefaults.assistChipColors(
@@ -470,16 +363,38 @@ fun TaskScreen(
                             fontWeight = FontWeight.Medium
                         )
                     }
-                    val activeFolder = if (selectedOutputType == MediaOutputType.AUDIO) {
-                        "${settings.audioFolderName}/VideoDownloader"
-                    } else {
-                        "${settings.saveFolderName}/VideoDownloader"
+                    val customSdFolder = settings.customTreeUri?.let {
+                        MediaStoreSaver.formatTreeUriDisplayName(context, it, strings.sdCardDefaultName)
                     }
-                    Text(
-                        text = "${strings.saveToLabel} $activeFolder",
-                        color = TextSecondary,
-                        style = MaterialTheme.typography.bodySmall
-                    )
+                    val activeFolder = customSdFolder ?: "${settings.saveFolderName}/VideoDownloader"
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .clickable(onClick = onChooseSaveFolder)
+                            .padding(vertical = 4.dp)
+                            .testTag("task_save_location_row")
+                    ) {
+                        Icon(
+                            imageVector = Icons.Filled.SdStorage,
+                            contentDescription = strings.saveDirectory,
+                            tint = if (customSdFolder != null) MintSection else TextSecondary,
+                            modifier = Modifier.size(16.dp)
+                        )
+                        Spacer(Modifier.width(6.dp))
+                        Text(
+                            text = "${strings.saveToLabel} $activeFolder",
+                            color = if (customSdFolder != null) MintSection else TextSecondary,
+                            style = MaterialTheme.typography.bodySmall,
+                            modifier = Modifier.weight(1f)
+                        )
+                        Text(
+                            text = strings.changeFolderShort,
+                            color = VioletBright,
+                            style = MaterialTheme.typography.labelMedium,
+                            fontWeight = FontWeight.SemiBold
+                        )
+                    }
                     Text(
                         text = "${strings.availableSpaceLabel} $availableSpaceText",
                         color = TextSecondary,

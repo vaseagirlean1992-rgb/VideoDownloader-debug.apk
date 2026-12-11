@@ -82,6 +82,7 @@ import com.example.ui.i18n.StringsProvider
 import com.example.ui.screens.DownloadScreen
 import com.example.ui.screens.LibraryScreen
 import com.example.ui.screens.MediaPlayerScreen
+import com.example.ui.screens.SaveFolderPickerDialog
 import com.example.ui.screens.SettingsScreen
 import com.example.ui.screens.TaskScreen
 import com.example.ui.screens.WebBrowserExtractorScreen
@@ -152,6 +153,7 @@ private fun VideoDownloaderRoot(viewModel: MainViewModel) {
     var currentMainTab by rememberSaveable { mutableIntStateOf(0) } // 0 = Task, 1 = Download, 2 = Library
     var overlayRoute by remember { mutableStateOf<OverlayRoute>(OverlayRoute.None) }
     var showQuickLanguageDialog by remember { mutableStateOf(false) }
+    var showSaveFolderDialog by remember { mutableStateOf(false) }
 
     val notificationPermissionLauncher = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.RequestPermission(),
@@ -170,7 +172,7 @@ private fun VideoDownloaderRoot(viewModel: MainViewModel) {
         }
     }
 
-    LaunchedEffect(currentMainTab) {
+    LaunchedEffect(currentMainTab, settings.customTreeUri) {
         if (currentMainTab == 0 || currentMainTab == 2) {
             viewModel.refreshAvailableSpace()
         }
@@ -240,6 +242,7 @@ private fun VideoDownloaderRoot(viewModel: MainViewModel) {
                 ignoreRules = ignoreRules,
                 onUpdateLanguage = viewModel::updateLanguage,
                 onUpdateSaveFolder = viewModel::updateSaveFolder,
+                onUpdateCustomTreeUri = viewModel::updateCustomTreeUri,
                 onUpdateAutoClose = viewModel::updateAutoClose,
                 onUpdateMaxConnections = viewModel::updateMaxConnections,
                 onUpdateSound = viewModel::updateSoundNotification,
@@ -503,7 +506,8 @@ private fun VideoDownloaderRoot(viewModel: MainViewModel) {
                             onStartDirectDownload = {
                                 ensureNotificationPermission()
                                 viewModel.requestDirectLinkQualityPicker(urlInput, customTitleInput, selectedOutputType)
-                            }
+                            },
+                            onChooseSaveFolder = { showSaveFolderDialog = true }
                         )
 
                         1 -> DownloadScreen(
@@ -561,6 +565,21 @@ private fun VideoDownloaderRoot(viewModel: MainViewModel) {
                 selectedLanguageCode = settings.languageCode,
                 onSelectLanguage = viewModel::updateLanguage,
                 onDismiss = { showQuickLanguageDialog = false }
+            )
+        }
+
+        if (showSaveFolderDialog) {
+            SaveFolderPickerDialog(
+                settings = settings,
+                onSelectInternalFolder = { option ->
+                    viewModel.updateSaveFolder(option)
+                    showSaveFolderDialog = false
+                },
+                onSelectCustomTreeUri = { uri ->
+                    viewModel.updateCustomTreeUri(uri)
+                    showSaveFolderDialog = false
+                },
+                onDismiss = { showSaveFolderDialog = false }
             )
         }
         } // end Box

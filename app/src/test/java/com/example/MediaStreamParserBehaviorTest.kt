@@ -497,4 +497,29 @@ class MediaStreamParserBehaviorTest {
         assertEquals(1, collapsedFallback.size)
         assertEquals(1080, collapsedFallback.first().height)
     }
+
+    @Test
+    fun formatTreeUriDisplayName_formatsSdCardAndSubfolderPaths() {
+        val context = androidx.test.core.app.ApplicationProvider.getApplicationContext<android.content.Context>()
+        val sdRootLabel = com.example.download.MediaStoreSaver.formatTreeUriDisplayName(
+            context = context,
+            treeUriString = "content://com.android.externalstorage.documents/tree/9A1B-2C3D%3A",
+            fallbackSdName = "Cartelă SD"
+        )
+        assertTrue(sdRootLabel != null && sdRootLabel.contains("Cartelă SD"))
+
+        val sdMoviesLabel = com.example.download.MediaStoreSaver.formatTreeUriDisplayName(
+            context = context,
+            treeUriString = "content://com.android.externalstorage.documents/tree/9A1B-2C3D%3AMovies%2FFilms",
+            fallbackSdName = "Cartelă SD"
+        )
+        assertTrue(sdMoviesLabel != null && sdMoviesLabel.endsWith("/Movies/Films"))
+
+        val primaryLabel = com.example.download.MediaStoreSaver.formatTreeUriDisplayName(
+            context = context,
+            treeUriString = "content://com.android.externalstorage.documents/tree/primary%3ADownload",
+            fallbackSdName = "Cartelă SD"
+        )
+        assertEquals("Download", primaryLabel)
+    }
 }
