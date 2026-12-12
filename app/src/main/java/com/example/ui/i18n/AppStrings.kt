@@ -185,7 +185,15 @@ data class AppStrings(
     val sdFallbackSavedToPhone: String = "SD card corrupted or rejected this file; saved safely to Phone storage instead.",
     val storagePhoneLabel: String = "Phone",
     val storageSdLabel: String = "SD / USB",
-    val sdPermissionMissingHint: String = "SD / USB permission expired — tap Change to re-select folder"
+    val sdPermissionMissingHint: String = "SD / USB permission expired — tap Change to re-select folder",
+    val adBlockerTitle: String = "Website Ad Blocker",
+    val adBlockerSubtitle: String = "Block banners, popups, and ad trackers while browsing",
+    val adBlockerOnStatus: String = "Ad blocker: ON",
+    val adBlockerOffStatus: String = "Ad blocker: OFF",
+    val forward: String = "Forward",
+    val adBlockChipOn: String = "AdBlock ON",
+    val adBlockChipOff: String = "AdBlock OFF",
+    val over4GbQualityWarning: String = "> 4 GB • May not play in some players or copy to FAT32 USB/SD (720p recommended)"
 ) {
     fun describeHeight(height: Int): String {
         return when {
@@ -405,7 +413,15 @@ object StringsProvider {
         sdFallbackSavedToPhone = "Cardul micro SD a corupt sau refuzat fișierul; videoclipul a fost salvat în siguranță în memoria telefonului.",
         storagePhoneLabel = "Telefon",
         storageSdLabel = "SD / USB",
-        sdPermissionMissingHint = "Permisiunea SD / USB a expirat — apasă Schimbă și alege din nou folderul"
+        sdPermissionMissingHint = "Permisiunea SD / USB a expirat — apasă Schimbă și alege din nou folderul",
+        adBlockerTitle = "Blocare reclame pe site-uri",
+        adBlockerSubtitle = "Blochează reclamele, ferestrele pop-up și trackerele în browser",
+        adBlockerOnStatus = "Blocare reclame: PORNIT",
+        adBlockerOffStatus = "Blocare reclame: OPRIT",
+        forward = "Înainte",
+        adBlockChipOn = "AdBlock PORNIT",
+        adBlockChipOff = "AdBlock OPRIT",
+        over4GbQualityWarning = "> 4 GB • Unele playere sau USB/SD FAT32 nu îl citesc (recomandat 720p)"
     )
 
     private val russianStrings = AppStrings(
@@ -534,7 +550,15 @@ object StringsProvider {
         sdFallbackSavedToPhone = "SD-карта повредила или отклонила файл; видео безопасно сохранено в память телефона.",
         storagePhoneLabel = "Телефон",
         storageSdLabel = "SD / USB",
-        sdPermissionMissingHint = "Доступ к SD / USB утрачен — нажмите Изменить и выберите папку снова"
+        sdPermissionMissingHint = "Доступ к SD / USB утрачен — нажмите Изменить и выберите папку снова",
+        adBlockerTitle = "Блокировка рекламы на сайтах",
+        adBlockerSubtitle = "Блокировать баннеры, всплывающие окна и трекеры в браузере",
+        adBlockerOnStatus = "Блокировка рекламы: ВКЛ",
+        adBlockerOffStatus = "Блокировка рекламы: ВЫКЛ",
+        forward = "Вперёд",
+        adBlockChipOn = "AdBlock ВКЛ",
+        adBlockChipOff = "AdBlock ВЫКЛ",
+        over4GbQualityWarning = "> 4 ГБ • Может не открыться в некоторых плеерах или на FAT32 (лучше 720p)"
     )
 
     private val ukrainianStrings = AppStrings(
@@ -576,7 +600,10 @@ object StringsProvider {
         audioLanguagesShort = "мови аудіо",
         remainingTimeLabel = "Залишилось:",
         downloadedLabel = "Завантажено:",
-        segmentsLabel = "сегментів"
+        segmentsLabel = "сегментів",
+        forward = "Вперед",
+        adBlockChipOn = "AdBlock УВІМК",
+        adBlockChipOff = "AdBlock ВИМК"
     )
 
     private val spanishStrings = AppStrings(

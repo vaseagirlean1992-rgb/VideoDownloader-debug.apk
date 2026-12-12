@@ -209,6 +209,8 @@ private fun VideoDownloaderRoot(viewModel: MainViewModel) {
                 detectedStreams = detectedStreams,
                 autoCloseOnDetect = settings.autoCloseBrowserOnDetect,
                 blockedUrlPatterns = blockedPatterns,
+                adBlockerEnabled = settings.adBlockerEnabled,
+                onToggleAdBlocker = viewModel::updateAdBlockerEnabled,
                 onResourceSeen = { resUrl, pageUrl, pageTitle, ua, hintIsAudio, hintLang ->
                     viewModel.onWebResourceSeen(resUrl, pageUrl, pageTitle, ua, hintIsAudio, hintLang)
                 },
@@ -247,6 +249,7 @@ private fun VideoDownloaderRoot(viewModel: MainViewModel) {
                 onUpdateMaxConnections = viewModel::updateMaxConnections,
                 onUpdateSound = viewModel::updateSoundNotification,
                 onUpdateVibrate = viewModel::updateVibrateNotification,
+                onUpdateAdBlocker = viewModel::updateAdBlockerEnabled,
                 onToggleIgnoreRule = viewModel::toggleIgnoreRule,
                 onAddCustomIgnoreRule = viewModel::addCustomIgnoreRule,
                 onDeleteCustomIgnoreRule = viewModel::deleteCustomIgnoreRule,

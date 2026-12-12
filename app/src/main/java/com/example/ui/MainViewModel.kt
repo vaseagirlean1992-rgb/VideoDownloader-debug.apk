@@ -1878,6 +1878,10 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         viewModelScope.launch { settingsRepo.setVibrateNotificationEnabled(enabled) }
     }
 
+    fun updateAdBlockerEnabled(enabled: Boolean) {
+        viewModelScope.launch { settingsRepo.setAdBlockerEnabled(enabled) }
+    }
+
     companion object {
         internal fun matchesMuxedLanguage(variant: StreamQualityOption, audioOpt: StreamQualityOption): Boolean {
             val vLabel = variant.audioLanguageLabel.trim()

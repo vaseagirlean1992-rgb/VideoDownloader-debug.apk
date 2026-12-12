@@ -747,11 +747,12 @@ object MediaMuxerHelper {
 
                         if (curTrack == embAudioSrcIdx && muxAudioTrack >= 0) {
                             if (!embAudioInitOffset) {
-                                embAudioSegOffset = -rawTime
+                                embAudioSegOffset = -rawTime + 250_000L
                                 embAudioInitOffset = true
                                 embAudioSegAdjusted = true
                             } else if (!embAudioSegAdjusted) {
-                                if ((rawTime + embAudioSegOffset) + 200_000L < lastAudioPts) {
+                                val cand = rawTime + embAudioSegOffset
+                                if (cand + 200_000L < lastAudioPts || cand > lastAudioPts + 15_000_000L) {
                                     embAudioSegOffset = (lastAudioPts + 21_333L) - rawTime
                                 }
                                 embAudioSegAdjusted = true
@@ -2637,11 +2638,84 @@ object MediaMuxerHelper {
         }
     }
 
+    fun hasValidLargeMp4Container(file: File): Boolean {
+        val len = file.length()
+        if (len <= 0xFFFFFFFFL) return true
+        return try {
+            RandomAccessFile(file, "r").use { raf ->
+                hasValidLargeMp4ContainerForLength(raf, len)
+            }
+        } catch (_: Throwable) {
+            false
+        }
+    }
+
+    internal fun hasValidLargeMp4ContainerForLength(raf: RandomAccessFile, totalLength: Long): Boolean {
+        if (totalLength <= 0xFFFFFFFFL) return true
+        val state = BooleanArray(3) // [0]=sawMoov, [1]=sawStco, [2]=sawCo64
+        scanLargeMp4Boxes(raf, 0L, totalLength, depth = 0, state = state)
+        return state[0] && (state[2] || !state[1])
+    }
+
+    private fun scanLargeMp4Boxes(
+        raf: RandomAccessFile,
+        startPos: Long,
+        endPos: Long,
+        depth: Int,
+        state: BooleanArray
+    ) {
+        if (depth > 8 || startPos >= endPos) return
+        val hdr = ByteArray(16)
+        var pos = startPos
+        while (pos + 8L <= endPos) {
+            raf.seek(pos)
+            if (raf.read(hdr, 0, 8) < 8) break
+            val size32 = ((hdr[0].toLong() and 0xFF) shl 24) or
+                ((hdr[1].toLong() and 0xFF) shl 16) or
+                ((hdr[2].toLong() and 0xFF) shl 8) or
+                (hdr[3].toLong() and 0xFF)
+            val type = String(hdr, 4, 4, Charsets.US_ASCII)
+            var headerSize = 8L
+            var boxSize = size32
+            if (size32 == 1L) {
+                if (pos + 16L > endPos || raf.read(hdr, 8, 8) < 8) break
+                headerSize = 16L
+                boxSize = ((hdr[8].toLong() and 0xFF) shl 56) or
+                    ((hdr[9].toLong() and 0xFF) shl 48) or
+                    ((hdr[10].toLong() and 0xFF) shl 40) or
+                    ((hdr[11].toLong() and 0xFF) shl 32) or
+                    ((hdr[12].toLong() and 0xFF) shl 24) or
+                    ((hdr[13].toLong() and 0xFF) shl 16) or
+                    ((hdr[14].toLong() and 0xFF) shl 8) or
+                    (hdr[15].toLong() and 0xFF)
+            } else if (size32 == 0L) {
+                boxSize = endPos - pos
+            }
+            if (boxSize < headerSize || pos + boxSize > endPos) break
+            val boxEnd = pos + boxSize
+            when (type) {
+                "moov" -> {
+                    state[0] = true
+                    scanLargeMp4Boxes(raf, pos + headerSize, boxEnd, depth + 1, state)
+                }
+                "trak", "mdia", "minf", "stbl" -> {
+                    scanLargeMp4Boxes(raf, pos + headerSize, boxEnd, depth + 1, state)
+                }
+                "stco" -> state[1] = true
+                "co64" -> state[2] = true
+            }
+            pos = boxEnd
+        }
+    }
+
     fun hasPlayableMediaTrack(file: File, expectedExt: String? = null): Boolean {
         if (!file.exists() || file.length() < 512L) return false
         if (containsEncryptedMp4Track(file)) return false
         when (expectedExt?.lowercase()) {
-            "mp4", "m4a", "m4v" -> if (!looksLikeMp4File(file)) return false
+            "mp4", "m4a", "m4v" -> {
+                if (!looksLikeMp4File(file)) return false
+                if (!hasValidLargeMp4Container(file)) return false
+            }
             "webm" -> if (!looksLikeWebmFile(file)) return false
             "ts" -> if (!looksLikeMpegTsFile(file)) return false
         }
@@ -2676,6 +2750,12 @@ object MediaMuxerHelper {
                         if (extractor.sampleTrackIndex < 0) return false
                         val midSampleSize = readSampleSafe(extractor, sampleBuf) { grown -> sampleBuf = grown }
                         if (midSampleSize <= 0) return false
+                        if (file.length() > 0xFFFFFFFFL && durationUs >= 20_000_000L) {
+                            extractor.seekTo((durationUs * 95L) / 100L, MediaExtractor.SEEK_TO_PREVIOUS_SYNC)
+                            if (extractor.sampleTrackIndex < 0) return false
+                            val tailSampleSize = readSampleSafe(extractor, sampleBuf) { grown -> sampleBuf = grown }
+                            if (tailSampleSize <= 0) return false
+                        }
                     }
                     return true
                 }

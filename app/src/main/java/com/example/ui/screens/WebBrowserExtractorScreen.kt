@@ -24,6 +24,7 @@ import android.webkit.WebView
 import android.webkit.WebViewClient
 import androidx.activity.compose.BackHandler
 import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
@@ -34,6 +35,7 @@ import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.WindowInsets
+import androidx.compose.foundation.layout.defaultMinSize
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
@@ -53,11 +55,13 @@ import androidx.compose.foundation.text.KeyboardActions
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.ArrowBack
+import androidx.compose.material.icons.automirrored.filled.ArrowForward
 import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.Computer
 import androidx.compose.material.icons.filled.ExpandLess
 import androidx.compose.material.icons.filled.ExpandMore
 import androidx.compose.material.icons.filled.Refresh
+import androidx.compose.material.icons.filled.Shield
 import androidx.compose.material.icons.filled.Smartphone
 import androidx.compose.material.icons.filled.VideoFile
 import androidx.compose.material.icons.filled.Warning
@@ -88,6 +92,7 @@ import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.SolidColor
@@ -134,6 +139,8 @@ fun WebBrowserExtractorScreen(
     detectedStreams: List<DetectedStream>,
     autoCloseOnDetect: Boolean,
     blockedUrlPatterns: List<String> = emptyList(),
+    adBlockerEnabled: Boolean = true,
+    onToggleAdBlocker: (Boolean) -> Unit = {},
     onResourceSeen: (resourceUrl: String, pageUrl: String, pageTitle: String, userAgent: String?, hintIsAudio: Boolean, hintLanguage: String?) -> Unit,
     onPageChanged: (String) -> Unit = {},
     onPageTitleChanged: (String) -> Unit,
@@ -148,6 +155,7 @@ fun WebBrowserExtractorScreen(
     var loadProgress by remember { mutableIntStateOf(0) }
     var isPanelExpanded by remember { mutableStateOf(true) }
     var isDesktopMode by remember { mutableStateOf(false) }
+    var canGoForward by remember { mutableStateOf(false) }
     var pageErrorMessage by remember { mutableStateOf<String?>(null) }
     var isBlankPageHintVisible by remember { mutableStateOf(false) }
     var lastJsError by remember { mutableStateOf<String?>(null) }
@@ -169,6 +177,7 @@ fun WebBrowserExtractorScreen(
             @Volatile var pageUrl: String = initialUrl
             @Volatile var pageTitle: String = ""
             @Volatile var blockedPatterns: List<String> = blockedUrlPatterns
+            @Volatile var adBlockerEnabled: Boolean = adBlockerEnabled
             @Volatile var activeUa: String = MediaStreamParser.DEFAULT_USER_AGENT
             @Volatile var resourceCallback: (String, String, String, String?, Boolean, String?) -> Unit = onResourceSeen
         }
@@ -177,6 +186,7 @@ fun WebBrowserExtractorScreen(
         bridgeState.pageUrl = currentPageUrl
         bridgeState.pageTitle = currentPageTitle
         bridgeState.blockedPatterns = blockedUrlPatterns
+        bridgeState.adBlockerEnabled = adBlockerEnabled
         bridgeState.resourceCallback = onResourceSeen
     }
 
@@ -1236,7 +1246,7 @@ fun WebBrowserExtractorScreen(
             .fillMaxSize()
             .background(DarkBackground)
     ) {
-        // Browser Top Bar
+        // Browser Top Bar (URL Row + Quick Controls Row with prominent AdBlock pill)
         Column(
             modifier = Modifier
                 .fillMaxWidth()
@@ -1246,20 +1256,9 @@ fun WebBrowserExtractorScreen(
             Row(
                 modifier = Modifier
                     .fillMaxWidth()
-                    .padding(horizontal = 4.dp, vertical = 6.dp),
+                    .padding(start = 12.dp, end = 4.dp, top = 6.dp, bottom = 2.dp),
                 verticalAlignment = Alignment.CenterVertically
             ) {
-                IconButton(
-                    onClick = { navigateBackInBrowser(exitIfAtRoot = false) },
-                    modifier = Modifier.testTag("browser_back_button")
-                ) {
-                    Icon(
-                        imageVector = Icons.AutoMirrored.Filled.ArrowBack,
-                        contentDescription = strings.back,
-                        tint = Color.White
-                    )
-                }
-
                 Surface(
                     color = Color.Black.copy(alpha = 0.28f),
                     shape = RoundedCornerShape(20.dp),
@@ -1297,13 +1296,48 @@ fun WebBrowserExtractorScreen(
                 }
 
                 IconButton(
-                    onClick = { applyDesktopModeAndReload(!isDesktopMode) },
-                    modifier = Modifier.testTag("browser_desktop_mode_button")
+                    onClick = onClose,
+                    modifier = Modifier.testTag("browser_close_button")
                 ) {
                     Icon(
-                        imageVector = if (isDesktopMode) Icons.Filled.Computer else Icons.Filled.Smartphone,
-                        contentDescription = if (isDesktopMode) strings.desktopMode else strings.mobileMode,
-                        tint = if (isDesktopMode) CyanAccent else Color.White
+                        imageVector = Icons.Filled.Close,
+                        contentDescription = strings.close,
+                        tint = Color.White
+                    )
+                }
+            }
+
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(start = 4.dp, end = 12.dp, bottom = 4.dp),
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                IconButton(
+                    onClick = { navigateBackInBrowser(exitIfAtRoot = false) },
+                    modifier = Modifier.testTag("browser_back_button")
+                ) {
+                    Icon(
+                        imageVector = Icons.AutoMirrored.Filled.ArrowBack,
+                        contentDescription = strings.back,
+                        tint = Color.White
+                    )
+                }
+
+                IconButton(
+                    onClick = {
+                        if (webView.canGoForward()) {
+                            webView.goForward()
+                            canGoForward = webView.canGoForward()
+                        }
+                    },
+                    enabled = canGoForward,
+                    modifier = Modifier.testTag("browser_forward_button")
+                ) {
+                    Icon(
+                        imageVector = Icons.AutoMirrored.Filled.ArrowForward,
+                        contentDescription = strings.forward,
+                        tint = if (canGoForward) Color.White else Color.White.copy(alpha = 0.35f)
                     )
                 }
 
@@ -1328,14 +1362,79 @@ fun WebBrowserExtractorScreen(
                 }
 
                 IconButton(
-                    onClick = onClose,
-                    modifier = Modifier.testTag("browser_close_button")
+                    onClick = { applyDesktopModeAndReload(!isDesktopMode) },
+                    modifier = Modifier.testTag("browser_desktop_mode_button")
                 ) {
                     Icon(
-                        imageVector = Icons.Filled.Close,
-                        contentDescription = strings.close,
-                        tint = Color.White
+                        imageVector = if (isDesktopMode) Icons.Filled.Computer else Icons.Filled.Smartphone,
+                        contentDescription = if (isDesktopMode) strings.desktopMode else strings.mobileMode,
+                        tint = if (isDesktopMode) CyanAccent else Color.White
                     )
+                }
+
+                Spacer(modifier = Modifier.weight(1f))
+
+                Box(
+                    modifier = Modifier
+                        .defaultMinSize(minHeight = 48.dp)
+                        .clip(RoundedCornerShape(20.dp))
+                        .clickable {
+                            val nextState = !adBlockerEnabled
+                            bridgeState.adBlockerEnabled = nextState
+                            onToggleAdBlocker(nextState)
+                            android.widget.Toast.makeText(
+                                context,
+                                if (nextState) strings.adBlockerOnStatus else strings.adBlockerOffStatus,
+                                android.widget.Toast.LENGTH_SHORT
+                            ).show()
+                            val cur = currentPageUrl
+                            if (cur.startsWith("http://") || cur.startsWith("https://")) {
+                                loadUrlWithLanguageHeaders(cur)
+                            } else {
+                                webView.reload()
+                            }
+                        }
+                        .testTag("browser_ad_blocker_button"),
+                    contentAlignment = Alignment.Center
+                ) {
+                    Surface(
+                        color = if (adBlockerEnabled) {
+                            Color(0xFF0E3D2E).copy(alpha = 0.92f)
+                        } else {
+                            Color.Black.copy(alpha = 0.30f)
+                        },
+                        shape = RoundedCornerShape(18.dp),
+                        border = BorderStroke(
+                            width = 1.dp,
+                            color = if (adBlockerEnabled) {
+                                MintSection.copy(alpha = 0.9f)
+                            } else {
+                                Color.White.copy(alpha = 0.25f)
+                            }
+                        )
+                    ) {
+                        Row(
+                            modifier = Modifier.padding(horizontal = 12.dp, vertical = 7.dp),
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Icon(
+                                imageVector = Icons.Filled.Shield,
+                                contentDescription = null,
+                                tint = if (adBlockerEnabled) MintSection else Color.White.copy(alpha = 0.55f),
+                                modifier = Modifier.size(16.dp)
+                            )
+                            Spacer(modifier = Modifier.width(6.dp))
+                            Text(
+                                text = if (adBlockerEnabled) strings.adBlockChipOn else strings.adBlockChipOff,
+                                style = MaterialTheme.typography.labelMedium,
+                                fontWeight = FontWeight.SemiBold,
+                                color = if (adBlockerEnabled) Color.White else Color.White.copy(alpha = 0.78f),
+                                maxLines = 1,
+                                softWrap = false,
+                                overflow = TextOverflow.Ellipsis
+                            )
+                        }
+                    }
                 }
             }
 
@@ -1360,6 +1459,7 @@ fun WebBrowserExtractorScreen(
                         webChromeClient = object : WebChromeClient() {
                             override fun onProgressChanged(view: WebView?, newProgress: Int) {
                                 loadProgress = newProgress
+                                canGoForward = view?.canGoForward() == true
                             }
 
                             override fun onReceivedTitle(view: WebView?, title: String?) {
@@ -1432,7 +1532,8 @@ fun WebBrowserExtractorScreen(
                                                 val scheme = uri.scheme?.lowercase().orEmpty()
                                                 if (scheme == "http" || scheme == "https") {
                                                     val targetUrl = uri.toString()
-                                                    if (!WebAdBlocker.isAuthOrVerificationPage(targetUrl) &&
+                                                    if (bridgeState.adBlockerEnabled &&
+                                                        !WebAdBlocker.isAuthOrVerificationPage(targetUrl) &&
                                                         WebAdBlocker.isAdOrTrackerRequest(targetUrl, isMainFrame = false, bridgeState.blockedPatterns, bridgeState.pageUrl)
                                                     ) {
                                                         childView?.post { closePopupWebView() }
@@ -1465,7 +1566,8 @@ fun WebBrowserExtractorScreen(
                                             ) {
                                                 if (!url.isNullOrBlank()) {
                                                     curPopupPageUrl = url
-                                                    if (!WebAdBlocker.isAuthOrVerificationPage(url) &&
+                                                    if (bridgeState.adBlockerEnabled &&
+                                                        !WebAdBlocker.isAuthOrVerificationPage(url) &&
                                                         WebAdBlocker.isAdOrTrackerRequest(url, isMainFrame = false, bridgeState.blockedPatterns, bridgeState.pageUrl)
                                                     ) {
                                                         childView?.post { closePopupWebView() }
@@ -1483,7 +1585,10 @@ fun WebBrowserExtractorScreen(
                                             ): WebResourceResponse? {
                                                 val resUrl = request?.url?.toString()
                                                 val isMain = request?.isForMainFrame == true
-                                                if (resUrl != null && WebAdBlocker.isAdOrTrackerRequest(resUrl, isMain, bridgeState.blockedPatterns, curPopupPageUrl)) {
+                                                if (resUrl != null &&
+                                                    bridgeState.adBlockerEnabled &&
+                                                    WebAdBlocker.isAdOrTrackerRequest(resUrl, isMain, bridgeState.blockedPatterns, curPopupPageUrl)
+                                                ) {
                                                     return WebAdBlocker.emptyAdBlockResponse(resUrl)
                                                 }
                                                 return super.shouldInterceptRequest(childView, request)
@@ -1538,6 +1643,7 @@ fun WebBrowserExtractorScreen(
                             }
 
                             override fun onPageStarted(view: WebView?, url: String?, favicon: Bitmap?) {
+                                canGoForward = view?.canGoForward() == true
                                 if (url != null) {
                                     currentPageUrl = url
                                     addressText = url
@@ -1549,22 +1655,28 @@ fun WebBrowserExtractorScreen(
                                 val isAuthPage = WebAdBlocker.isAuthOrVerificationPage(url ?: currentPageUrl)
                                 if (!isAuthPage) {
                                     view?.evaluateJavascript(compatShimJs, null)
-                                    view?.evaluateJavascript(WebAdBlocker.AD_BLOCK_JS, null)
+                                    if (bridgeState.adBlockerEnabled) {
+                                        view?.evaluateJavascript(WebAdBlocker.AD_BLOCK_JS, null)
+                                    }
                                 }
                             }
 
                             override fun onPageCommitVisible(view: WebView?, url: String?) {
                                 super.onPageCommitVisible(view, url)
+                                canGoForward = view?.canGoForward() == true
                                 val isAuthPage = WebAdBlocker.isAuthOrVerificationPage(url ?: currentPageUrl)
                                 if (!isAuthPage) {
                                     view?.evaluateJavascript(compatShimJs, null)
-                                    view?.evaluateJavascript(WebAdBlocker.AD_BLOCK_JS, null)
+                                    if (bridgeState.adBlockerEnabled) {
+                                        view?.evaluateJavascript(WebAdBlocker.AD_BLOCK_JS, null)
+                                    }
                                     view?.evaluateJavascript(snifferJs, null)
                                 }
                             }
 
                             override fun doUpdateVisitedHistory(view: WebView?, url: String?, isReload: Boolean) {
                                 super.doUpdateVisitedHistory(view, url, isReload)
+                                canGoForward = view?.canGoForward() == true
                                 if (url != null) {
                                     currentPageUrl = url
                                     addressText = url
@@ -1572,8 +1684,13 @@ fun WebBrowserExtractorScreen(
                                 }
                                 val isAuthPage = WebAdBlocker.isAuthOrVerificationPage(url ?: currentPageUrl)
                                 if (!isAuthPage) {
+                                    val adSweep = if (bridgeState.adBlockerEnabled) {
+                                        "if(window.__vdAdBlockSweep){window.__vdAdBlockSweep();}"
+                                    } else {
+                                        ""
+                                    }
                                     view?.evaluateJavascript(
-                                        "if(window.__vdAdBlockSweep){window.__vdAdBlockSweep();}if(window.__vdSnifferScan){window.__vdSnifferScan();}",
+                                        "${adSweep}if(window.__vdSnifferScan){window.__vdSnifferScan();}",
                                         null
                                     )
                                 }
@@ -1588,8 +1705,12 @@ fun WebBrowserExtractorScreen(
                                 val snapPageUrl = bridgeState.pageUrl
                                 val snapTitle = bridgeState.pageTitle
                                 val snapBlocked = bridgeState.blockedPatterns
+                                val snapAdBlockOn = bridgeState.adBlockerEnabled
                                 val snapUa = bridgeState.activeUa
-                                if (resUrl != null && WebAdBlocker.isAdOrTrackerRequest(resUrl, isMain, snapBlocked, snapPageUrl)) {
+                                if (resUrl != null &&
+                                    snapAdBlockOn &&
+                                    WebAdBlocker.isAdOrTrackerRequest(resUrl, isMain, snapBlocked, snapPageUrl)
+                                ) {
                                     return WebAdBlocker.emptyAdBlockResponse(resUrl)
                                 }
                                 val isPost = request?.method?.equals("POST", ignoreCase = true) == true
@@ -1602,11 +1723,14 @@ fun WebBrowserExtractorScreen(
 
                             override fun onPageFinished(view: WebView?, url: String?) {
                                 super.onPageFinished(view, url)
+                                canGoForward = view?.canGoForward() == true
                                 runCatching { CookieManager.getInstance().flush() }
                                 val isAuthPage = WebAdBlocker.isAuthOrVerificationPage(url ?: currentPageUrl)
                                 if (!isAuthPage) {
                                     view?.evaluateJavascript(compatShimJs, null)
-                                    view?.evaluateJavascript(WebAdBlocker.AD_BLOCK_JS, null)
+                                    if (bridgeState.adBlockerEnabled) {
+                                        view?.evaluateJavascript(WebAdBlocker.AD_BLOCK_JS, null)
+                                    }
                                     view?.evaluateJavascript(snifferJs, null)
                                 }
                             }

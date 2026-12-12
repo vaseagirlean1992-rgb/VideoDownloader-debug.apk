@@ -703,4 +703,59 @@ class MediaStreamParserBehaviorTest {
             )
         )
     }
+
+    @Test
+    fun mediaMuxerHelper_validatesLargeMp4Co64VsStcoOverflow() {
+        fun mp4Box(type: String, payload: ByteArray): ByteArray {
+            val size = 8 + payload.size
+            val out = ByteArray(size)
+            out[0] = ((size ushr 24) and 0xFF).toByte()
+            out[1] = ((size ushr 16) and 0xFF).toByte()
+            out[2] = ((size ushr 8) and 0xFF).toByte()
+            out[3] = (size and 0xFF).toByte()
+            System.arraycopy(type.toByteArray(Charsets.US_ASCII), 0, out, 4, 4)
+            System.arraycopy(payload, 0, out, 8, payload.size)
+            return out
+        }
+
+        val largeOffset = 4_300_000_000L
+        val mdatLen = largeOffset - 24L
+        val ftyp = mp4Box("ftyp", "isom\u0000\u0000\u0002\u0000isommp41".toByteArray(Charsets.US_ASCII))
+        val mdatHdr = ByteArray(16).apply {
+            this[3] = 1
+            System.arraycopy("mdat".toByteArray(Charsets.US_ASCII), 0, this, 4, 4)
+            for (b in 0..7) {
+                this[8 + b] = ((mdatLen ushr ((7 - b) * 8)) and 0xFF).toByte()
+            }
+        }
+        val stcoMoov = mp4Box("moov", mp4Box("trak", mp4Box("mdia", mp4Box("minf", mp4Box("stbl", mp4Box("stco", ByteArray(8)))))))
+        val co64Moov = mp4Box("moov", mp4Box("trak", mp4Box("mdia", mp4Box("minf", mp4Box("stbl", mp4Box("co64", ByteArray(8)))))))
+
+        val badFile = kotlin.io.path.createTempFile("bad_4gb", ".mp4").toFile()
+        val okFile = kotlin.io.path.createTempFile("ok_4gb", ".mp4").toFile()
+        try {
+            java.io.RandomAccessFile(badFile, "rw").use { raf ->
+                raf.write(ftyp)
+                raf.write(mdatHdr)
+                raf.seek(ftyp.size + mdatLen)
+                raf.write(stcoMoov)
+                val totalLen = raf.length()
+                assertTrue(totalLen > 0xFFFFFFFFL)
+                assertTrue(!com.example.download.MediaMuxerHelper.hasValidLargeMp4ContainerForLength(raf, totalLen))
+            }
+
+            java.io.RandomAccessFile(okFile, "rw").use { raf ->
+                raf.write(ftyp)
+                raf.write(mdatHdr)
+                raf.seek(ftyp.size + mdatLen)
+                raf.write(co64Moov)
+                val totalLen = raf.length()
+                assertTrue(totalLen > 0xFFFFFFFFL)
+                assertTrue(com.example.download.MediaMuxerHelper.hasValidLargeMp4ContainerForLength(raf, totalLen))
+            }
+        } finally {
+            badFile.delete()
+            okFile.delete()
+        }
+    }
 }

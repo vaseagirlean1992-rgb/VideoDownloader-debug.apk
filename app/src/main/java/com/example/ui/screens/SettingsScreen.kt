@@ -84,6 +84,7 @@ fun SettingsScreen(
     onUpdateMaxConnections: (Int) -> Unit,
     onUpdateSound: (Boolean) -> Unit,
     onUpdateVibrate: (Boolean) -> Unit,
+    onUpdateAdBlocker: (Boolean) -> Unit,
     onToggleIgnoreRule: (IgnoreRuleEntity) -> Unit,
     onAddCustomIgnoreRule: (String) -> Unit,
     onDeleteCustomIgnoreRule: (Long) -> Unit,
@@ -225,6 +226,14 @@ fun SettingsScreen(
 
                 // Ignore URL list Section
                 SectionHeader(strings.sectionIgnoreUrls)
+
+                SettingsSwitchItem(
+                    title = strings.adBlockerTitle,
+                    subtitle = strings.adBlockerSubtitle,
+                    checked = settings.adBlockerEnabled,
+                    onCheckedChange = onUpdateAdBlocker,
+                    testTag = "settings_ad_blocker"
+                )
 
                 SettingsClickItem(
                     title = strings.predefinedIgnoreTitle,

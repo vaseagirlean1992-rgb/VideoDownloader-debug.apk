@@ -50,6 +50,7 @@ import com.example.ui.theme.MintSection
 import com.example.ui.theme.TextMuted
 import com.example.ui.theme.TextSecondary
 import com.example.ui.theme.VioletBright
+import com.example.ui.theme.WarningOrange
 
 data class QualityPickerUiState(
     val isVisible: Boolean = false,
@@ -285,6 +286,14 @@ fun QualityPickerDialog(
                                             style = MaterialTheme.typography.bodySmall,
                                             color = secondaryColor
                                         )
+                                        if (option.contentLengthBytes >= 4_000_000_000L) {
+                                            Spacer(Modifier.height(3.dp))
+                                            Text(
+                                                text = strings.over4GbQualityWarning,
+                                                style = MaterialTheme.typography.labelSmall,
+                                                color = WarningOrange
+                                            )
+                                        }
                                     }
                                     Spacer(Modifier.width(12.dp))
                                     if (isSelected) {
