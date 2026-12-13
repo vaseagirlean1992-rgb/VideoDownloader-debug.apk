@@ -3211,16 +3211,27 @@ object MediaMuxerHelper {
         }
 
         val chunkLen = minOf(4096L, expectedSize).toInt()
-        val srcHead = ByteArray(chunkLen)
-        val srcTail = ByteArray(chunkLen)
+        val maxStart = (expectedSize - chunkLen).coerceAtLeast(0L)
+        val probeOffsets = buildList {
+            add(0L)
+            if (maxStart > chunkLen * 4L) {
+                for (pct in intArrayOf(15, 30, 50, 70, 85)) {
+                    val off = ((maxStart * pct) / 100L).coerceIn(1L, maxStart - 1L)
+                    if (off !in this) add(off)
+                }
+            }
+            if (maxStart > 0L && maxStart !in this) add(maxStart)
+        }
+        val expectedChunks = ArrayList<Pair<Long, ByteArray>>(probeOffsets.size)
         RandomAccessFile(sourceFile, "r").use { raf ->
-            raf.seek(0L)
-            raf.readFully(srcHead)
-            if (expectedSize > chunkLen) {
-                raf.seek(expectedSize - chunkLen)
-                raf.readFully(srcTail)
+            for (off in probeOffsets) {
+                val buf = ByteArray(chunkLen)
+                raf.seek(off)
+                raf.readFully(buf)
+                expectedChunks.add(off to buf)
             }
         }
+        val srcHead = expectedChunks.first().second
 
         val pfd = runCatching { resolver.openFileDescriptor(savedUri, "r") }.getOrNull()
         if (pfd != null) {
@@ -3238,21 +3249,19 @@ object MediaMuxerHelper {
                 if (!seekOk) {
                     true
                 } else {
-                    val headBuf = ByteBuffer.allocate(chunkLen)
-                    while (headBuf.hasRemaining()) {
-                        if (ch.read(headBuf) < 0) break
-                    }
-                    if (headBuf.position() != chunkLen || !srcHead.contentEquals(headBuf.array())) {
-                        return "Storage corrupted file header bytes"
-                    }
-                    if (expectedSize > chunkLen) {
-                        val tailBuf = ByteBuffer.allocate(chunkLen)
-                        ch.position(expectedSize - chunkLen)
-                        while (tailBuf.hasRemaining()) {
-                            if (ch.read(tailBuf) < 0) break
+                    for ((idx, pair) in expectedChunks.withIndex()) {
+                        val (off, expectedBytes) = pair
+                        val probeBuf = ByteBuffer.allocate(chunkLen)
+                        ch.position(off)
+                        while (probeBuf.hasRemaining()) {
+                            if (ch.read(probeBuf) < 0) break
                         }
-                        if (tailBuf.position() != chunkLen || !srcTail.contentEquals(tailBuf.array())) {
-                            return "Storage corrupted end of file bytes"
+                        if (probeBuf.position() != chunkLen || !expectedBytes.contentEquals(probeBuf.array())) {
+                            return when {
+                                idx == 0 -> "Storage corrupted file header bytes"
+                                off == maxStart -> "Storage corrupted end of file bytes"
+                                else -> "Storage corrupted file data at ${((off * 100L) / expectedSize)}%"
+                            }
                         }
                     }
                     false
@@ -3338,22 +3347,27 @@ object MediaMuxerHelper {
             val checkMidpointSeek = expectedExt.lowercase() in setOf("mp4", "m4a", "m4v", "webm") &&
                 durationUs >= 10_000_000L
             if (checkMidpointSeek) {
-                extractor.seekTo(durationUs / 2L, MediaExtractor.SEEK_TO_PREVIOUS_SYNC)
-                if (extractor.sampleTrackIndex < 0) {
-                    return "Saved file cannot seek to midpoint"
+                val checkpoints = if (sourceFile.length() > 0xFFFFFFFFL && durationUs >= 20_000_000L) {
+                    intArrayOf(25, 50, 75, 95)
+                } else {
+                    intArrayOf(50)
                 }
-                val midSampleSize = readSampleSafe(extractor, sampleBuf) { grown -> sampleBuf = grown }
-                if (midSampleSize <= 0) {
-                    return "Saved file midpoint sample unreadable"
-                }
-                if (sourceFile.length() > 0xFFFFFFFFL && durationUs >= 20_000_000L) {
-                    extractor.seekTo((durationUs * 95L) / 100L, MediaExtractor.SEEK_TO_PREVIOUS_SYNC)
+                for (pct in checkpoints) {
+                    extractor.seekTo((durationUs * pct.toLong()) / 100L, MediaExtractor.SEEK_TO_PREVIOUS_SYNC)
                     if (extractor.sampleTrackIndex < 0) {
-                        return "Saved file cannot seek past 4 GB boundary"
+                        return if (pct >= 90 && sourceFile.length() > 0xFFFFFFFFL) {
+                            "Saved file cannot seek past 4 GB boundary"
+                        } else {
+                            "Saved file cannot seek to $pct%"
+                        }
                     }
-                    val tailSampleSize = readSampleSafe(extractor, sampleBuf) { grown -> sampleBuf = grown }
-                    if (tailSampleSize <= 0) {
-                        return "Saved file sample past 4 GB boundary unreadable"
+                    val sampleSize = readSampleSafe(extractor, sampleBuf) { grown -> sampleBuf = grown }
+                    if (sampleSize <= 0) {
+                        return if (pct >= 90 && sourceFile.length() > 0xFFFFFFFFL) {
+                            "Saved file sample past 4 GB boundary unreadable"
+                        } else {
+                            "Saved file sample at $pct% unreadable"
+                        }
                     }
                 }
             }

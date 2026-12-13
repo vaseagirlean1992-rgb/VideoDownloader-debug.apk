@@ -627,10 +627,11 @@ class MediaStreamParserBehaviorTest {
         val context = org.robolectric.RuntimeEnvironment.getApplication()
         val src = kotlin.io.path.createTempFile("src_vid", ".mp4").toFile()
         val dstOk = kotlin.io.path.createTempFile("dst_ok", ".mp4").toFile()
+        val dstCorruptMid = kotlin.io.path.createTempFile("dst_bad_mid", ".mp4").toFile()
         val dstCorruptTail = kotlin.io.path.createTempFile("dst_bad_tail", ".mp4").toFile()
         val dstTruncated = kotlin.io.path.createTempFile("dst_trunc", ".mp4").toFile()
         try {
-            val payload = ByteArray(16 * 1024) { idx -> ((idx * 31) and 0xFF).toByte() }
+            val payload = ByteArray(128 * 1024) { idx -> ((idx * 31) and 0xFF).toByte() }
             src.writeBytes(payload)
 
             dstOk.writeBytes(payload)
@@ -642,6 +643,20 @@ class MediaStreamParserBehaviorTest {
                     android.net.Uri.fromFile(dstOk)
                 )
             )
+
+            // Corrupt only the middle of the file (~50%), leaving first 4 KB and last 4 KB completely intact
+            val corruptMid = payload.copyOf()
+            val midStart = (corruptMid.size / 2) - 256
+            for (i in midStart until (midStart + 512)) {
+                corruptMid[i] = (corruptMid[i].toInt() xor 0x55).toByte()
+            }
+            dstCorruptMid.writeBytes(corruptMid)
+            val midErr = com.example.download.MediaMuxerHelper.compareSourceAndUriHeadTail(
+                context,
+                src,
+                android.net.Uri.fromFile(dstCorruptMid)
+            )
+            assertTrue("Expected mid-file corruption error, got null", midErr != null)
 
             val corruptTail = payload.copyOf()
             for (i in (corruptTail.size - 512) until corruptTail.size) {
@@ -665,6 +680,7 @@ class MediaStreamParserBehaviorTest {
         } finally {
             src.delete()
             dstOk.delete()
+            dstCorruptMid.delete()
             dstCorruptTail.delete()
             dstTruncated.delete()
         }

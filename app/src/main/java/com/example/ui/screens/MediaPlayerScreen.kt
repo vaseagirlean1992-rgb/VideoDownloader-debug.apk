@@ -238,7 +238,7 @@ fun MediaPlayerScreen(
                 Column(
                     modifier = Modifier.padding(24.dp),
                     horizontalAlignment = Alignment.CenterHorizontally,
-                    verticalArrangement = Arrangement.spacedBy(10.dp)
+                    verticalArrangement = Arrangement.spacedBy(12.dp)
                 ) {
                     Text(
                         text = playerError!!,
@@ -252,6 +252,20 @@ fun MediaPlayerScreen(
                         style = MaterialTheme.typography.bodySmall,
                         textAlign = TextAlign.Center
                     )
+                    if (media.mediaStoreUri != null) {
+                        androidx.compose.material3.OutlinedButton(
+                            onClick = onOpenExternal,
+                            modifier = Modifier.testTag("player_error_open_external_button")
+                        ) {
+                            Icon(
+                                Icons.AutoMirrored.Filled.OpenInNew,
+                                contentDescription = null,
+                                modifier = Modifier.size(18.dp)
+                            )
+                            Spacer(Modifier.width(8.dp))
+                            Text(strings.openWithExternalPlayer)
+                        }
+                    }
                 }
             } else if (isAudio) {
                 Box(
