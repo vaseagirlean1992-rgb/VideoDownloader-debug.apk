@@ -352,6 +352,7 @@ object MediaMuxerHelper {
                 initSegmentFile?.delete()
                 audioInitSegmentFile?.delete()
                 directAudioFile?.delete()
+                recoveredFiles.forEach { it.delete() }
                 moveMoovToFrontFastStart(muxedFile, workDir)
             }
             onProgress?.invoke(1f)
@@ -2998,6 +2999,12 @@ object MediaMuxerHelper {
                     if (bodyStart + 8 > boxEnd) return -1L
                     val entryCount = readUInt32(data, bodyStart + 4)
                     if (upgradeStcoToCo64) 16L + entryCount * 8L else 16L + entryCount * 4L
+                }
+                "co64" -> {
+                    val bodyStart = pos + hdrSize
+                    if (bodyStart + 8 > boxEnd) return -1L
+                    val entryCount = readUInt32(data, bodyStart + 4)
+                    16L + entryCount * 8L
                 }
                 else -> (boxEnd - pos).toLong()
             }
