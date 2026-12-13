@@ -21,6 +21,7 @@ import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.filled.OpenInNew
 import androidx.compose.material.icons.filled.Delete
 import androidx.compose.material.icons.filled.MoreVert
 import androidx.compose.material.icons.filled.Movie
@@ -83,6 +84,7 @@ fun LibraryScreen(
     settings: DownloaderSettings,
     onRefresh: () -> Unit,
     onPlayMedia: (DownloadTaskEntity) -> Unit,
+    onOpenExternal: (DownloadTaskEntity) -> Unit = {},
     onShareMedia: (DownloadTaskEntity) -> Unit,
     onDeleteMedia: (DownloadTaskEntity) -> Unit,
     modifier: Modifier = Modifier
@@ -204,6 +206,7 @@ fun LibraryScreen(
                         LibraryMediaRow(
                             item = item,
                             onPlay = { onPlayMedia(item) },
+                            onOpenExternal = { onOpenExternal(item) },
                             onShare = { onShareMedia(item) },
                             onDelete = { onDeleteMedia(item) }
                         )
@@ -219,6 +222,7 @@ fun LibraryScreen(
 private fun LibraryMediaRow(
     item: DownloadTaskEntity,
     onPlay: () -> Unit,
+    onOpenExternal: () -> Unit,
     onShare: () -> Unit,
     onDelete: () -> Unit
 ) {
@@ -362,6 +366,14 @@ private fun LibraryMediaRow(
                     }
                 )
                 if (item.mediaStoreUri != null) {
+                    DropdownMenuItem(
+                        text = { Text(strings.openWithExternalPlayer) },
+                        leadingIcon = { Icon(Icons.AutoMirrored.Filled.OpenInNew, null) },
+                        onClick = {
+                            menuExpanded = false
+                            onOpenExternal()
+                        }
+                    )
                     DropdownMenuItem(
                         text = { Text(strings.share) },
                         leadingIcon = { Icon(Icons.Filled.Share, null) },

@@ -1152,6 +1152,9 @@ class DownloadEngine(
         settings: com.example.data.settings.DownloaderSettings,
         onSaveProgress: ((Float) -> Unit)? = null
     ) {
+        if (ext.equals("mp4", ignoreCase = true) && finalFile.exists() && finalFile.length() > 0L) {
+            MediaMuxerHelper.moveMoovToFrontFastStart(finalFile, finalFile.parentFile ?: context.cacheDir)
+        }
         if (!finalFile.exists() || finalFile.length() < 512L || !MediaMuxerHelper.hasPlayableMediaTrack(finalFile, expectedExt = ext)) {
             val badLen = if (finalFile.exists()) finalFile.length() else 0L
             val isDrm = MediaMuxerHelper.containsEncryptedMp4Track(finalFile)

@@ -1821,6 +1821,25 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         })
     }
 
+    fun openMediaExternal(item: DownloadTaskEntity) {
+        val uri = item.mediaStoreUri?.let { Uri.parse(it) } ?: return
+        val mime = when {
+            item.outputType == MediaOutputType.AUDIO.name -> "audio/*"
+            item.formatTag.equals("mp4", ignoreCase = true) -> "video/mp4"
+            item.formatTag.equals("webm", ignoreCase = true) -> "video/webm"
+            else -> "video/*"
+        }
+        val intent = Intent(Intent.ACTION_VIEW).apply {
+            setDataAndType(uri, mime)
+            addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION or Intent.FLAG_ACTIVITY_NEW_TASK)
+        }
+        runCatching {
+            app.startActivity(Intent.createChooser(intent, item.title).apply {
+                addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+            })
+        }
+    }
+
     fun toggleIgnoreRule(rule: IgnoreRuleEntity) {
         viewModelScope.launch(Dispatchers.IO) {
             dao.updateIgnoreRule(rule.copy(isEnabled = !rule.isEnabled))

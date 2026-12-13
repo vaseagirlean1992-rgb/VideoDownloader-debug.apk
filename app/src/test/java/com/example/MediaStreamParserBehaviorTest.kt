@@ -758,4 +758,182 @@ class MediaStreamParserBehaviorTest {
             okFile.delete()
         }
     }
+
+    @Test
+    fun resolveBrowserInputUrl_searchesKeywordsAndNormalizesDomains() {
+        assertEquals(
+            "https://www.google.com/search?q=viju",
+            MediaStreamParser.resolveBrowserInputUrl("viju")
+        )
+        assertEquals(
+            "https://www.google.com/search?q=viju+filme+online",
+            MediaStreamParser.resolveBrowserInputUrl("viju filme online")
+        )
+        assertEquals(
+            "https://viju.am/movies/123",
+            MediaStreamParser.resolveBrowserInputUrl("viju.am/movies/123")
+        )
+        assertEquals(
+            "https://hd.kinopoisk.ru",
+            MediaStreamParser.resolveBrowserInputUrl("https://hd.kinopoisk.ru")
+        )
+        assertEquals(
+            "http://192.168.1.5:8080/video",
+            MediaStreamParser.resolveBrowserInputUrl("192.168.1.5:8080/video")
+        )
+    }
+
+    @Test
+    fun mediaMuxerHelper_moveMoovToFrontFastStart_shiftsStcoAndMovesMoovBeforeMdat() {
+        fun be32(v: Int): ByteArray = byteArrayOf(
+            ((v ushr 24) and 0xFF).toByte(),
+            ((v ushr 16) and 0xFF).toByte(),
+            ((v ushr 8) and 0xFF).toByte(),
+            (v and 0xFF).toByte()
+        )
+        fun mp4Box(type: String, payload: ByteArray): ByteArray {
+            return be32(8 + payload.size) + type.toByteArray(Charsets.US_ASCII) + payload
+        }
+        fun readUInt32At(bytes: ByteArray, offset: Int): Long {
+            return ((bytes[offset].toLong() and 0xFF) shl 24) or
+                ((bytes[offset + 1].toLong() and 0xFF) shl 16) or
+                ((bytes[offset + 2].toLong() and 0xFF) shl 8) or
+                (bytes[offset + 3].toLong() and 0xFF)
+        }
+
+        val ftyp = mp4Box("ftyp", "isom\u0000\u0000\u0002\u0000isommp41".toByteArray(Charsets.US_ASCII))
+        val free = mp4Box("free", ByteArray(16))
+        val sampleChunk0 = "CHUNK_ZERO_PAYLOAD".toByteArray(Charsets.US_ASCII)
+        val sampleChunk1 = "CHUNK_ONE_PAYLOAD!".toByteArray(Charsets.US_ASCII)
+        val mdatPayload = ByteArray(20) + sampleChunk0 + ByteArray(25) + sampleChunk1 + ByteArray(10)
+        val mdat = mp4Box("mdat", mdatPayload)
+
+        val oldMdatDataStart = ftyp.size + free.size + 8
+        val oldOff0 = oldMdatDataStart + 20
+        val oldOff1 = oldMdatDataStart + 20 + sampleChunk0.size + 25
+        val stcoPayload = ByteArray(4) + be32(2) + be32(oldOff0) + be32(oldOff1)
+        val moov = mp4Box(
+            "moov",
+            mp4Box("mvhd", ByteArray(32)) +
+                mp4Box("trak", mp4Box("mdia", mp4Box("minf", mp4Box("stbl", mp4Box("stco", stcoPayload)))))
+        )
+
+        val tmpDir = kotlin.io.path.createTempDirectory("faststart_test").toFile()
+        val mp4File = java.io.File(tmpDir, "movie.mp4")
+        try {
+            mp4File.writeBytes(ftyp + free + mdat + moov)
+            val moved = com.example.download.MediaMuxerHelper.moveMoovToFrontFastStart(mp4File, tmpDir)
+            assertTrue("Expected moveMoovToFrontFastStart to return true", moved)
+
+            val out = mp4File.readBytes()
+            // Top-level order must now be ftyp -> moov -> mdat (with free removed)
+            assertEquals("ftyp", String(out, 4, 4, Charsets.US_ASCII))
+            val moovPos = readUInt32At(out, 0).toInt()
+            assertEquals("moov", String(out, moovPos + 4, 4, Charsets.US_ASCII))
+            val moovSize = readUInt32At(out, moovPos).toInt()
+            val mdatPos = moovPos + moovSize
+            assertEquals("mdat", String(out, mdatPos + 4, 4, Charsets.US_ASCII))
+            assertEquals(ftyp.size + moov.size + mdat.size, out.size)
+
+            // Find stco inside rewritten moov and confirm offsets point to exact chunk payloads
+            val moovSlice = String(out, moovPos, moovSize, Charsets.ISO_8859_1)
+            val stcoIdx = moovPos + moovSlice.indexOf("stco") - 4
+            assertTrue(stcoIdx > moovPos)
+            val entryCount = readUInt32At(out, stcoIdx + 12).toInt()
+            assertEquals(2, entryCount)
+            val newOff0 = readUInt32At(out, stcoIdx + 16).toInt()
+            val newOff1 = readUInt32At(out, stcoIdx + 20).toInt()
+            assertEquals("CHUNK_ZERO_PAYLOAD", String(out, newOff0, sampleChunk0.size, Charsets.US_ASCII))
+            assertEquals("CHUNK_ONE_PAYLOAD!", String(out, newOff1, sampleChunk1.size, Charsets.US_ASCII))
+        } finally {
+            tmpDir.deleteRecursively()
+        }
+    }
+
+    @Test
+    fun mediaMuxerHelper_transformMoovForFastStart_upgradesStcoToCo64Near4GbAndShiftsCo64() {
+        fun be32(v: Long): ByteArray = byteArrayOf(
+            ((v ushr 24) and 0xFF).toByte(),
+            ((v ushr 16) and 0xFF).toByte(),
+            ((v ushr 8) and 0xFF).toByte(),
+            (v and 0xFF).toByte()
+        )
+        fun be64(v: Long): ByteArray = byteArrayOf(
+            ((v ushr 56) and 0xFF).toByte(),
+            ((v ushr 48) and 0xFF).toByte(),
+            ((v ushr 40) and 0xFF).toByte(),
+            ((v ushr 32) and 0xFF).toByte(),
+            ((v ushr 24) and 0xFF).toByte(),
+            ((v ushr 16) and 0xFF).toByte(),
+            ((v ushr 8) and 0xFF).toByte(),
+            (v and 0xFF).toByte()
+        )
+        fun mp4Box(type: String, payload: ByteArray): ByteArray {
+            return be32(8L + payload.size) + type.toByteArray(Charsets.US_ASCII) + payload
+        }
+        fun readUInt32At(bytes: ByteArray, offset: Int): Long {
+            return ((bytes[offset].toLong() and 0xFF) shl 24) or
+                ((bytes[offset + 1].toLong() and 0xFF) shl 16) or
+                ((bytes[offset + 2].toLong() and 0xFF) shl 8) or
+                (bytes[offset + 3].toLong() and 0xFF)
+        }
+        fun readInt64At(bytes: ByteArray, offset: Int): Long {
+            return ((bytes[offset].toLong() and 0xFF) shl 56) or
+                ((bytes[offset + 1].toLong() and 0xFF) shl 48) or
+                ((bytes[offset + 2].toLong() and 0xFF) shl 40) or
+                ((bytes[offset + 3].toLong() and 0xFF) shl 32) or
+                ((bytes[offset + 4].toLong() and 0xFF) shl 24) or
+                ((bytes[offset + 5].toLong() and 0xFF) shl 16) or
+                ((bytes[offset + 6].toLong() and 0xFF) shl 8) or
+                (bytes[offset + 7].toLong() and 0xFF)
+        }
+
+        // Case (a): stco entry near 4 GiB crosses 0xFFFFFFFFL once moov moves before mdat -> upgrades to co64
+        val stcoNearMax = 0xFFFFFFF0L
+        val stcoPayload = ByteArray(4) + be32(2L) + be32(1024L) + be32(stcoNearMax)
+        val moovWithStco = mp4Box(
+            "moov",
+            mp4Box("trak", mp4Box("mdia", mp4Box("minf", mp4Box("stbl", mp4Box("stco", stcoPayload)))))
+        )
+        val patchedUpgraded = com.example.download.MediaMuxerHelper.transformMoovForFastStart(
+            moovBytes = moovWithStco,
+            moovHeaderSize = 8,
+            ftypLen = 32L,
+            oldMdatStart = 48L // after skipping 16-byte free + shifting forward by newMoovSize
+        )!!
+        assertEquals(moovWithStco.size + 8, patchedUpgraded.size)
+        assertEquals(patchedUpgraded.size.toLong(), readUInt32At(patchedUpgraded, 0))
+        // Walk box hierarchy to ensure every parent container grew by +8 bytes and stco became co64
+        val trakPos = 8
+        assertEquals("trak", String(patchedUpgraded, trakPos + 4, 4, Charsets.US_ASCII))
+        assertEquals(patchedUpgraded.size.toLong() - 8L, readUInt32At(patchedUpgraded, trakPos))
+        val stblPos = 8 + 8 + 8 + 8
+        assertEquals("stbl", String(patchedUpgraded, stblPos + 4, 4, Charsets.US_ASCII))
+        val co64Pos = stblPos + 8
+        assertEquals("co64", String(patchedUpgraded, co64Pos + 4, 4, Charsets.US_ASCII))
+        val expectedShift = (32L + patchedUpgraded.size) - 48L
+        assertEquals(1024L + expectedShift, readInt64At(patchedUpgraded, co64Pos + 16))
+        assertEquals(stcoNearMax + expectedShift, readInt64At(patchedUpgraded, co64Pos + 24))
+        assertTrue(readInt64At(patchedUpgraded, co64Pos + 24) > 0xFFFFFFFFL)
+
+        // Case (b): existing co64 past 4.3 GB preserves co64 and shifts 64-bit offsets cleanly
+        val over4GbOffset = 4_450_000_000L
+        val co64Payload = ByteArray(4) + be32(2L) + be64(4096L) + be64(over4GbOffset)
+        val moovWithCo64 = mp4Box(
+            "moov",
+            mp4Box("trak", mp4Box("mdia", mp4Box("minf", mp4Box("stbl", mp4Box("co64", co64Payload)))))
+        )
+        val patchedCo64 = com.example.download.MediaMuxerHelper.transformMoovForFastStart(
+            moovBytes = moovWithCo64,
+            moovHeaderSize = 8,
+            ftypLen = 32L,
+            oldMdatStart = 48L
+        )!!
+        assertEquals(moovWithCo64.size, patchedCo64.size)
+        val shiftCo64 = (32L + patchedCo64.size) - 48L
+        assertEquals("co64", String(patchedCo64, co64Pos + 4, 4, Charsets.US_ASCII))
+        assertEquals(4096L + shiftCo64, readInt64At(patchedCo64, co64Pos + 16))
+        assertEquals(over4GbOffset + shiftCo64, readInt64At(patchedCo64, co64Pos + 24))
+    }
 }
+

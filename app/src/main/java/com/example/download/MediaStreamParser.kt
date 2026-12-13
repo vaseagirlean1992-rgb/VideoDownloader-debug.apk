@@ -236,6 +236,53 @@ class MediaStreamParser(private val client: OkHttpClient) {
             setOf(RegexOption.IGNORE_CASE, RegexOption.DOT_MATCHES_ALL)
         )
 
+        fun resolveBrowserInputUrl(raw: String): String {
+            val trimmed = raw.trim()
+            if (trimmed.isEmpty()) return ""
+            val lower = trimmed.lowercase()
+            if (lower.startsWith("http://") ||
+                lower.startsWith("https://") ||
+                lower.startsWith("about:") ||
+                lower.startsWith("data:") ||
+                lower.startsWith("blob:") ||
+                lower.startsWith("file:") ||
+                lower.startsWith("javascript:")
+            ) {
+                return trimmed
+            }
+            if (trimmed.any { it.isWhitespace() }) {
+                val encoded = java.net.URLEncoder.encode(trimmed, "UTF-8")
+                return "https://www.google.com/search?q=$encoded"
+            }
+            val authority = trimmed
+                .substringBefore('/')
+                .substringBefore('?')
+                .substringBefore('#')
+            val hostOnly = authority.substringBefore(':').lowercase()
+            val portSuffix = authority.substringAfter(':', "")
+            val hasValidPort = portSuffix.isEmpty() || (portSuffix.toIntOrNull() in 1..65535)
+            val isLocalhost = hostOnly == "localhost" && hasValidPort
+            val isIpv4 = Regex("""^(\d{1,3}\.){3}\d{1,3}$""").matches(hostOnly) &&
+                hostOnly.split('.').all { it.toIntOrNull() in 0..255 } &&
+                hasValidPort
+            if (isLocalhost || isIpv4) {
+                return "http://$trimmed"
+            }
+            val hasValidDomainDot = hostOnly.contains('.') &&
+                !hostOnly.startsWith('.') &&
+                !hostOnly.endsWith('.') &&
+                !hostOnly.contains("..") &&
+                hasValidPort &&
+                hostOnly.substringAfterLast('.').let { tld ->
+                    tld.length >= 2 && (tld.all { it in 'a'..'z' } || tld.startsWith("xn--"))
+                }
+            if (hasValidDomainDot) {
+                return "https://$trimmed"
+            }
+            val encoded = java.net.URLEncoder.encode(trimmed, "UTF-8")
+            return "https://www.google.com/search?q=$encoded"
+        }
+
         fun hasExplicitMediaExtension(url: String): Boolean {
             val clean = url.substringBefore('?').substringBefore('#').lowercase()
             return clean.endsWith(".m3u8") ||

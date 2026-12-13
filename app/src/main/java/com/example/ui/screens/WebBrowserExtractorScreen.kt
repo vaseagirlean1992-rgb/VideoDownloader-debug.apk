@@ -1266,32 +1266,59 @@ fun WebBrowserExtractorScreen(
                         .weight(1f)
                         .height(40.dp)
                 ) {
-                    Box(
+                    Row(
                         modifier = Modifier
                             .fillMaxSize()
-                            .padding(horizontal = 14.dp),
-                        contentAlignment = Alignment.CenterStart
+                            .padding(start = 14.dp, end = 4.dp),
+                        verticalAlignment = Alignment.CenterVertically
                     ) {
-                        BasicTextField(
-                            value = addressText,
-                            onValueChange = { addressText = it },
-                            singleLine = true,
-                            textStyle = MaterialTheme.typography.bodySmall.copy(
-                                color = Color.White,
-                                fontFamily = JetBrainsMono
-                            ),
-                            cursorBrush = SolidColor(VioletBright),
-                            keyboardOptions = KeyboardOptions(imeAction = ImeAction.Go),
-                            keyboardActions = KeyboardActions(
-                                onGo = {
-                                    val target = if (addressText.startsWith("http")) addressText else "https://$addressText"
-                                    pageErrorMessage = null
-                                    isBlankPageHintVisible = false
-                                    loadUrlWithLanguageHeaders(target)
-                                }
-                            ),
-                            modifier = Modifier.fillMaxWidth()
-                        )
+                        Box(
+                            modifier = Modifier.weight(1f),
+                            contentAlignment = Alignment.CenterStart
+                        ) {
+                            BasicTextField(
+                                value = addressText,
+                                onValueChange = { addressText = it },
+                                singleLine = true,
+                                textStyle = MaterialTheme.typography.bodySmall.copy(
+                                    color = Color.White,
+                                    fontFamily = JetBrainsMono
+                                ),
+                                cursorBrush = SolidColor(VioletBright),
+                                keyboardOptions = KeyboardOptions(
+                                    keyboardType = androidx.compose.ui.text.input.KeyboardType.Text,
+                                    imeAction = ImeAction.Go
+                                ),
+                                keyboardActions = KeyboardActions(
+                                    onGo = {
+                                        val target = MediaStreamParser.resolveBrowserInputUrl(addressText)
+                                        if (target.isNotBlank()) {
+                                            pageErrorMessage = null
+                                            isBlankPageHintVisible = false
+                                            loadUrlWithLanguageHeaders(target)
+                                        }
+                                    }
+                                ),
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .testTag("browser_url_input")
+                            )
+                        }
+                        if (addressText.isNotEmpty()) {
+                            IconButton(
+                                onClick = { addressText = "" },
+                                modifier = Modifier
+                                    .size(36.dp)
+                                    .testTag("browser_clear_url_button")
+                            ) {
+                                Icon(
+                                    imageVector = Icons.Filled.Close,
+                                    contentDescription = strings.clearUrl,
+                                    tint = Color.White.copy(alpha = 0.72f),
+                                    modifier = Modifier.size(16.dp)
+                                )
+                            }
+                        }
                     }
                 }
 
@@ -1922,6 +1949,26 @@ fun WebBrowserExtractorScreen(
                                     }
                                 ) {
                                     Text(strings.retry)
+                                }
+                                if (pageErrorMessage?.contains("ERR_NAME_NOT_RESOLVED", ignoreCase = true) == true) {
+                                    val fallbackQuery = runCatching {
+                                        Uri.parse(currentPageUrl).host.orEmpty().removePrefix("www.")
+                                    }.getOrDefault("").ifBlank {
+                                        addressText.removePrefix("https://").removePrefix("http://").trimEnd('/')
+                                    }
+                                    if (fallbackQuery.isNotBlank()) {
+                                        FilledTonalButton(
+                                            onClick = {
+                                                pageErrorMessage = null
+                                                isBlankPageHintVisible = false
+                                                val encoded = java.net.URLEncoder.encode(fallbackQuery, "UTF-8")
+                                                loadUrlWithLanguageHeaders("https://www.google.com/search?q=$encoded")
+                                            },
+                                            modifier = Modifier.testTag("browser_search_google_fallback_button")
+                                        ) {
+                                            Text(strings.searchOnGoogle)
+                                        }
+                                    }
                                 }
                                 if (!isDesktopMode) {
                                     OutlinedButton(

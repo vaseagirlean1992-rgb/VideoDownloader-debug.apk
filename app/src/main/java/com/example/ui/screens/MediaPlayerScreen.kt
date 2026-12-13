@@ -24,6 +24,7 @@ import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.ArrowBack
+import androidx.compose.material.icons.automirrored.filled.OpenInNew
 import androidx.compose.material.icons.filled.Forward10
 import androidx.compose.material.icons.filled.MusicNote
 import androidx.compose.material.icons.filled.Pause
@@ -86,6 +87,7 @@ import java.io.File
 @Composable
 fun MediaPlayerScreen(
     media: DownloadTaskEntity,
+    onOpenExternal: () -> Unit = {},
     onShare: () -> Unit,
     onBack: () -> Unit
 ) {
@@ -208,6 +210,16 @@ fun MediaPlayerScreen(
                 modifier = Modifier.weight(1f)
             )
             if (media.mediaStoreUri != null) {
+                IconButton(
+                    onClick = onOpenExternal,
+                    modifier = Modifier.testTag("player_open_external_button")
+                ) {
+                    Icon(
+                        Icons.AutoMirrored.Filled.OpenInNew,
+                        contentDescription = strings.openWithExternalPlayer,
+                        tint = Color.White
+                    )
+                }
                 IconButton(onClick = onShare) {
                     Icon(Icons.Filled.Share, contentDescription = strings.share, tint = Color.White)
                 }

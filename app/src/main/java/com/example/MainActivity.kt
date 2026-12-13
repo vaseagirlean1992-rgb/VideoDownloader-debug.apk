@@ -203,7 +203,7 @@ private fun VideoDownloaderRoot(viewModel: MainViewModel) {
                 ignoreRules.filter { it.isEnabled }.map { it.pattern }
             }
             WebBrowserExtractorScreen(
-                initialUrl = viewModel.normalizeUrl(route.url),
+                initialUrl = com.example.download.MediaStreamParser.resolveBrowserInputUrl(route.url),
                 preferredLanguageCode = effectiveLangCode,
                 preferredOutputType = selectedOutputType,
                 detectedStreams = detectedStreams,
@@ -260,6 +260,7 @@ private fun VideoDownloaderRoot(viewModel: MainViewModel) {
         is OverlayRoute.Player -> {
             MediaPlayerScreen(
                 media = route.media,
+                onOpenExternal = { viewModel.openMediaExternal(route.media) },
                 onShare = { viewModel.shareMedia(route.media) },
                 onBack = { overlayRoute = OverlayRoute.None }
             )
@@ -536,6 +537,7 @@ private fun VideoDownloaderRoot(viewModel: MainViewModel) {
                             onPlayMedia = { media ->
                                 overlayRoute = OverlayRoute.Player(media)
                             },
+                            onOpenExternal = viewModel::openMediaExternal,
                             onShareMedia = viewModel::shareMedia,
                             onDeleteMedia = viewModel::deleteCompletedMedia
                         )

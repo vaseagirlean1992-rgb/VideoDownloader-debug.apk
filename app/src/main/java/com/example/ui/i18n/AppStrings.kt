@@ -193,6 +193,9 @@ data class AppStrings(
     val forward: String = "Forward",
     val adBlockChipOn: String = "AdBlock ON",
     val adBlockChipOff: String = "AdBlock OFF",
+    val webpageOrSearchHint: String = "URL or search site/movie (e.g. viju)",
+    val searchOnGoogle: String = "Search on Google",
+    val openWithExternalPlayer: String = "Open in external player",
     val over4GbQualityWarning: String = "> 4 GB • May not play in some players or copy to FAT32 USB/SD (720p recommended)"
 ) {
     fun describeHeight(height: Int): String {
@@ -421,6 +424,9 @@ object StringsProvider {
         forward = "Înainte",
         adBlockChipOn = "AdBlock PORNIT",
         adBlockChipOff = "AdBlock OPRIT",
+        webpageOrSearchHint = "URL sau caută site/film (ex. viju)",
+        searchOnGoogle = "Caută pe Google",
+        openWithExternalPlayer = "Deschide cu alt player",
         over4GbQualityWarning = "> 4 GB • Unele playere sau USB/SD FAT32 nu îl citesc (recomandat 720p)"
     )
 
@@ -558,6 +564,9 @@ object StringsProvider {
         forward = "Вперёд",
         adBlockChipOn = "AdBlock ВКЛ",
         adBlockChipOff = "AdBlock ВЫКЛ",
+        webpageOrSearchHint = "URL или поиск сайта/фильма (напр. viju)",
+        searchOnGoogle = "Найти в Google",
+        openWithExternalPlayer = "Открыть в другом плеере",
         over4GbQualityWarning = "> 4 ГБ • Может не открыться в некоторых плеерах или на FAT32 (лучше 720p)"
     )
 
@@ -603,7 +612,10 @@ object StringsProvider {
         segmentsLabel = "сегментів",
         forward = "Вперед",
         adBlockChipOn = "AdBlock УВІМК",
-        adBlockChipOff = "AdBlock ВИМК"
+        adBlockChipOff = "AdBlock ВИМК",
+        webpageOrSearchHint = "URL або пошук сайту/фільму",
+        searchOnGoogle = "Шукати в Google",
+        openWithExternalPlayer = "Відкрити в іншому плеєрі"
     )
 
     private val spanishStrings = AppStrings(

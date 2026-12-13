@@ -83,10 +83,7 @@ data class QuickSitePreset(
 private val VIDEO_SITES = listOf(
     QuickSitePreset("Kinopoisk", "https://hd.kinopoisk.ru", MediaOutputType.VIDEO),
     QuickSitePreset("Ivi.ru", "https://www.ivi.ru", MediaOutputType.VIDEO),
-    QuickSitePreset("Megogo", "https://megogo.net", MediaOutputType.VIDEO),
-    QuickSitePreset("Wink", "https://wink.ru", MediaOutputType.VIDEO),
-    QuickSitePreset("Okko", "https://okko.tv", MediaOutputType.VIDEO),
-    QuickSitePreset("Netflix", "https://www.netflix.com", MediaOutputType.VIDEO)
+    QuickSitePreset("Megogo", "https://megogo.net", MediaOutputType.VIDEO)
 )
 
 @OptIn(ExperimentalLayoutApi::class)
@@ -178,7 +175,7 @@ fun TaskScreen(
                     placeholder = {
                         Text(
                             text = if (selectedSubTab == 0) {
-                                "https://hd.kinopoisk.ru/..."
+                                strings.webpageOrSearchHint
                             } else {
                                 strings.directUrlPlaceholder
                             },
@@ -189,7 +186,7 @@ fun TaskScreen(
                         fontFamily = com.example.ui.theme.JetBrainsMono
                     ),
                     keyboardOptions = KeyboardOptions(
-                        keyboardType = KeyboardType.Uri,
+                        keyboardType = if (selectedSubTab == 0) KeyboardType.Text else KeyboardType.Uri,
                         imeAction = ImeAction.Go
                     ),
                     keyboardActions = KeyboardActions(

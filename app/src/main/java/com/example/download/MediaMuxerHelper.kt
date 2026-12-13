@@ -343,15 +343,21 @@ object MediaMuxerHelper {
                 }
             }
         }
-        onProgress?.invoke(1f)
-
-        recoveredFiles.forEach { it.delete() }
-
         if (result.success && muxedFile.exists() && muxedFile.length() > 0L) {
             combinedRaw.delete()
             combinedAudioRaw?.delete()
+            if (targetExt.equals("mp4", ignoreCase = true) && hasPlayableMediaTrack(muxedFile, targetExt)) {
+                segmentFiles.forEach { it.delete() }
+                audioSegmentFiles.forEach { it.delete() }
+                initSegmentFile?.delete()
+                audioInitSegmentFile?.delete()
+                directAudioFile?.delete()
+                moveMoovToFrontFastStart(muxedFile, workDir)
+            }
+            onProgress?.invoke(1f)
             return muxedFile to targetExt
         }
+        onProgress?.invoke(1f)
 
         // Fallback: preserve actual container extension so MPEG-TS streams are never mislabeled as .mp4
         muxedFile.delete()
@@ -420,10 +426,12 @@ object MediaMuxerHelper {
                 transcodedAudio.delete()
             }
         }
-        onProgress?.invoke(1f)
         return if (result.success && muxedFile.exists() && muxedFile.length() > 0L) {
+            moveMoovToFrontFastStart(muxedFile, workDir)
+            onProgress?.invoke(1f)
             muxedFile to "mp4"
         } else {
+            onProgress?.invoke(1f)
             muxedFile.delete()
             videoFile to videoFile.extension.ifBlank { "mp4" }
         }
@@ -2053,6 +2061,7 @@ object MediaMuxerHelper {
             onProgress = onProgress
         )
         return if (res.success && res.videoSamples > 0 && outMp4.exists() && outMp4.length() > 0L) {
+            moveMoovToFrontFastStart(outMp4, workDir)
             onProgress?.invoke(1f)
             outMp4 to "mp4"
         } else {
@@ -2615,6 +2624,7 @@ object MediaMuxerHelper {
         )
         return if (res.success && res.videoSamples > 0 && outMp4.exists() && outMp4.length() > 0L) {
             if (tsSource == cleanTs) cleanTs.delete()
+            moveMoovToFrontFastStart(outMp4, workDir)
             outMp4 to "mp4"
         } else {
             outMp4.delete()
@@ -2706,6 +2716,420 @@ object MediaMuxerHelper {
             }
             pos = boxEnd
         }
+    }
+
+    private data class TopLevelMp4Box(
+        val type: String,
+        val startOffset: Long,
+        val headerSize: Long,
+        val totalSize: Long
+    )
+
+    fun moveMoovToFrontFastStart(
+        mp4File: File,
+        workDir: File = mp4File.parentFile ?: mp4File,
+        onProgress: ((Float) -> Unit)? = null
+    ): Boolean {
+        if (!mp4File.exists() || mp4File.length() < 32L) return false
+        val totalLen = mp4File.length()
+        val topBoxes = mutableListOf<TopLevelMp4Box>()
+        try {
+            RandomAccessFile(mp4File, "r").use { raf ->
+                val hdr = ByteArray(16)
+                var pos = 0L
+                while (pos + 8L <= totalLen) {
+                    raf.seek(pos)
+                    if (raf.read(hdr, 0, 8) < 8) return false
+                    val size32 = readUInt32(hdr, 0)
+                    val type = String(hdr, 4, 4, Charsets.US_ASCII)
+                    var headerSize = 8L
+                    var boxSize = size32
+                    if (size32 == 1L) {
+                        if (pos + 16L > totalLen || raf.read(hdr, 8, 8) < 8) return false
+                        headerSize = 16L
+                        boxSize = readInt64(hdr, 8)
+                    } else if (size32 == 0L) {
+                        boxSize = totalLen - pos
+                    }
+                    if (boxSize < headerSize || pos + boxSize > totalLen) return false
+                    topBoxes.add(TopLevelMp4Box(type, pos, headerSize, boxSize))
+                    pos += boxSize
+                }
+                if (pos != totalLen) return false
+            }
+        } catch (_: Throwable) {
+            return false
+        }
+
+        if (topBoxes.any { it.type == "moof" }) return false
+        val allowedTopTypes = setOf("ftyp", "free", "skip", "wide", "mdat", "moov")
+        if (topBoxes.any { it.type !in allowedTopTypes }) return false
+        val ftypBoxes = topBoxes.filter { it.type == "ftyp" }
+        val mdatBoxes = topBoxes.filter { it.type == "mdat" }
+        val moovBoxes = topBoxes.filter { it.type == "moov" }
+        if (ftypBoxes.size != 1 || mdatBoxes.size != 1 || moovBoxes.size != 1) return false
+
+        val ftyp = ftypBoxes[0]
+        val mdat = mdatBoxes[0]
+        val moov = moovBoxes[0]
+        if (moov.startOffset < mdat.startOffset) {
+            onProgress?.invoke(1f)
+            return false
+        }
+        if (ftyp.totalSize !in 8L..(1024L * 1024L) || moov.totalSize !in 16L..(96L * 1024L * 1024L)) {
+            return false
+        }
+        val targetDir = (mp4File.parentFile ?: workDir).takeIf { it.exists() } ?: workDir
+        val usable = runCatching { targetDir.usableSpace }.getOrDefault(0L)
+        if (usable > 0L && usable < totalLen + 64L * 1024L * 1024L) {
+            return false
+        }
+
+        val ftypBytes = ByteArray(ftyp.totalSize.toInt())
+        val moovBytes = ByteArray(moov.totalSize.toInt())
+        try {
+            RandomAccessFile(mp4File, "r").use { raf ->
+                raf.seek(ftyp.startOffset)
+                raf.readFully(ftypBytes)
+                raf.seek(moov.startOffset)
+                raf.readFully(moovBytes)
+            }
+        } catch (_: Throwable) {
+            return false
+        }
+
+        val patchedMoov = transformMoovForFastStart(
+            moovBytes = moovBytes,
+            moovHeaderSize = moov.headerSize.toInt(),
+            ftypLen = ftypBytes.size.toLong(),
+            oldMdatStart = mdat.startOffset
+        ) ?: return false
+
+        val expectedSize = ftypBytes.size.toLong() + patchedMoov.size.toLong() + mdat.totalSize
+        val tmpOut = File(targetDir, "${mp4File.name}.faststart.tmp")
+        return try {
+            val copyBuf = ByteArray(1024 * 1024)
+            FileOutputStream(tmpOut).use { out ->
+                out.write(ftypBytes)
+                out.write(patchedMoov)
+                FileInputStream(mp4File).use { inp ->
+                    var skipRem = mdat.startOffset
+                    while (skipRem > 0L) {
+                        val sk = inp.skip(skipRem)
+                        if (sk > 0L) {
+                            skipRem -= sk
+                        } else {
+                            val r = inp.read(copyBuf, 0, minOf(copyBuf.size.toLong(), skipRem).toInt())
+                            if (r <= 0) throw IllegalStateException("Unexpected EOF skipping to mdat")
+                            skipRem -= r
+                        }
+                    }
+                    var rem = mdat.totalSize
+                    var copied = 0L
+                    var lastReportMs = 0L
+                    while (rem > 0L) {
+                        val toRead = minOf(copyBuf.size.toLong(), rem).toInt()
+                        val r = inp.read(copyBuf, 0, toRead)
+                        if (r <= 0) throw IllegalStateException("Unexpected EOF copying mdat")
+                        out.write(copyBuf, 0, r)
+                        rem -= r
+                        copied += r
+                        if (onProgress != null && mdat.totalSize > 0L) {
+                            val now = System.currentTimeMillis()
+                            if (now - lastReportMs >= 250L || rem == 0L) {
+                                lastReportMs = now
+                                onProgress((copied.toFloat() / mdat.totalSize.toFloat()).coerceIn(0f, 1f))
+                            }
+                        }
+                    }
+                }
+                out.fd.sync()
+            }
+            if (!tmpOut.exists() || tmpOut.length() != expectedSize || !hasValidLargeMp4Container(tmpOut)) {
+                tmpOut.delete()
+                return false
+            }
+            if (!mp4File.delete()) {
+                tmpOut.delete()
+                return false
+            }
+            if (!tmpOut.renameTo(mp4File)) {
+                tmpOut.copyTo(mp4File, overwrite = true)
+                tmpOut.delete()
+            }
+            true
+        } catch (_: Throwable) {
+            tmpOut.delete()
+            false
+        } finally {
+            if (tmpOut.exists() && tmpOut != mp4File) {
+                tmpOut.delete()
+            }
+        }
+    }
+
+    internal fun transformMoovForFastStart(
+        moovBytes: ByteArray,
+        moovHeaderSize: Int,
+        ftypLen: Long,
+        oldMdatStart: Long
+    ): ByteArray? {
+        if (moovHeaderSize !in setOf(8, 16) || moovBytes.size <= moovHeaderSize) return null
+        val stats = longArrayOf(-1L, 0L) // [0]=maxStcoOffset, [1]=totalUpgradeDelta
+        if (!scanMoovStcoOffsets(moovBytes, moovHeaderSize, moovBytes.size, depth = 0, stats = stats)) {
+            return null
+        }
+        val maxStco = stats[0]
+        val maxUpgradeDelta = stats[1]
+        val rawMoovChildrenSize = (moovBytes.size - moovHeaderSize).toLong()
+        val tentativeNewMoovSize = 8L + rawMoovChildrenSize + maxUpgradeDelta
+        val tentativeShift = (ftypLen + tentativeNewMoovSize) - oldMdatStart
+        val upgradeStcoToCo64 = maxStco >= 0L && (maxStco + tentativeShift) > 0xFFFFFFFFL
+
+        val newChildrenSize = computeMoovChildrenSize(
+            data = moovBytes,
+            start = moovHeaderSize,
+            end = moovBytes.size,
+            depth = 0,
+            upgradeStcoToCo64 = upgradeStcoToCo64
+        )
+        if (newChildrenSize <= 0L || 8L + newChildrenSize > 128L * 1024L * 1024L) return null
+        val newMoovSize = 8L + newChildrenSize
+        val exactShift = (ftypLen + newMoovSize) - oldMdatStart
+
+        val childrenOut = java.io.ByteArrayOutputStream(newChildrenSize.toInt())
+        if (!writeRewrittenMoovChildren(
+                data = moovBytes,
+                start = moovHeaderSize,
+                end = moovBytes.size,
+                depth = 0,
+                shiftDelta = exactShift,
+                upgradeStcoToCo64 = upgradeStcoToCo64,
+                out = childrenOut
+            )
+        ) {
+            return null
+        }
+        if (childrenOut.size().toLong() != newChildrenSize) return null
+
+        val finalOut = java.io.ByteArrayOutputStream(newMoovSize.toInt())
+        writeUInt32(finalOut, newMoovSize)
+        finalOut.write(byteArrayOf('m'.code.toByte(), 'o'.code.toByte(), 'o'.code.toByte(), 'v'.code.toByte()))
+        finalOut.write(childrenOut.toByteArray())
+        return finalOut.toByteArray()
+    }
+
+    private fun scanMoovStcoOffsets(
+        data: ByteArray,
+        start: Int,
+        end: Int,
+        depth: Int,
+        stats: LongArray
+    ): Boolean {
+        if (depth > 8) return false
+        var pos = start
+        while (pos + 8 <= end) {
+            val size32 = readUInt32(data, pos)
+            val type = String(data, pos + 4, 4, Charsets.US_ASCII)
+            var hdrSize = 8
+            var boxSize = size32
+            if (size32 == 1L) {
+                if (pos + 16 > end) return false
+                hdrSize = 16
+                boxSize = readInt64(data, pos + 8)
+            } else if (size32 == 0L) {
+                boxSize = (end - pos).toLong()
+            }
+            if (boxSize < hdrSize || pos.toLong() + boxSize > end.toLong()) return false
+            val boxEnd = pos + boxSize.toInt()
+            when (type) {
+                "trak", "mdia", "minf", "stbl" -> {
+                    if (!scanMoovStcoOffsets(data, pos + hdrSize, boxEnd, depth + 1, stats)) return false
+                }
+                "stco" -> {
+                    val bodyStart = pos + hdrSize
+                    if (bodyStart + 8 > boxEnd) return false
+                    val entryCount = readUInt32(data, bodyStart + 4)
+                    if (bodyStart + 8L + entryCount * 4L > boxEnd.toLong()) return false
+                    for (i in 0 until entryCount.toInt()) {
+                        val off = readUInt32(data, bodyStart + 8 + i * 4)
+                        if (off > stats[0]) stats[0] = off
+                    }
+                    stats[1] += entryCount * 4L
+                }
+            }
+            pos = boxEnd
+        }
+        return pos == end
+    }
+
+    private fun computeMoovChildrenSize(
+        data: ByteArray,
+        start: Int,
+        end: Int,
+        depth: Int,
+        upgradeStcoToCo64: Boolean
+    ): Long {
+        if (depth > 8) return -1L
+        var pos = start
+        var total = 0L
+        while (pos + 8 <= end) {
+            val size32 = readUInt32(data, pos)
+            val type = String(data, pos + 4, 4, Charsets.US_ASCII)
+            var hdrSize = 8
+            var boxSize = size32
+            if (size32 == 1L) {
+                if (pos + 16 > end) return -1L
+                hdrSize = 16
+                boxSize = readInt64(data, pos + 8)
+            } else if (size32 == 0L) {
+                boxSize = (end - pos).toLong()
+            }
+            if (boxSize < hdrSize || pos.toLong() + boxSize > end.toLong()) return -1L
+            val boxEnd = pos + boxSize.toInt()
+            total += when (type) {
+                "trak", "mdia", "minf", "stbl" -> {
+                    val subSize = computeMoovChildrenSize(data, pos + hdrSize, boxEnd, depth + 1, upgradeStcoToCo64)
+                    if (subSize < 0L) return -1L
+                    8L + subSize
+                }
+                "stco" -> {
+                    val bodyStart = pos + hdrSize
+                    if (bodyStart + 8 > boxEnd) return -1L
+                    val entryCount = readUInt32(data, bodyStart + 4)
+                    if (upgradeStcoToCo64) 16L + entryCount * 8L else 16L + entryCount * 4L
+                }
+                else -> (boxEnd - pos).toLong()
+            }
+            pos = boxEnd
+        }
+        return if (pos == end) total else -1L
+    }
+
+    private fun writeRewrittenMoovChildren(
+        data: ByteArray,
+        start: Int,
+        end: Int,
+        depth: Int,
+        shiftDelta: Long,
+        upgradeStcoToCo64: Boolean,
+        out: java.io.ByteArrayOutputStream
+    ): Boolean {
+        if (depth > 8) return false
+        var pos = start
+        while (pos + 8 <= end) {
+            val size32 = readUInt32(data, pos)
+            val type = String(data, pos + 4, 4, Charsets.US_ASCII)
+            var hdrSize = 8
+            var boxSize = size32
+            if (size32 == 1L) {
+                if (pos + 16 > end) return false
+                hdrSize = 16
+                boxSize = readInt64(data, pos + 8)
+            } else if (size32 == 0L) {
+                boxSize = (end - pos).toLong()
+            }
+            if (boxSize < hdrSize || pos.toLong() + boxSize > end.toLong()) return false
+            val boxEnd = pos + boxSize.toInt()
+            when (type) {
+                "trak", "mdia", "minf", "stbl" -> {
+                    val subOut = java.io.ByteArrayOutputStream()
+                    if (!writeRewrittenMoovChildren(
+                            data,
+                            pos + hdrSize,
+                            boxEnd,
+                            depth + 1,
+                            shiftDelta,
+                            upgradeStcoToCo64,
+                            subOut
+                        )
+                    ) {
+                        return false
+                    }
+                    writeUInt32(out, 8L + subOut.size())
+                    out.write(type.toByteArray(Charsets.US_ASCII))
+                    out.write(subOut.toByteArray())
+                }
+                "stco" -> {
+                    val bodyStart = pos + hdrSize
+                    if (bodyStart + 8 > boxEnd) return false
+                    val entryCount = readUInt32(data, bodyStart + 4)
+                    if (bodyStart + 8L + entryCount * 4L > boxEnd.toLong()) return false
+                    if (upgradeStcoToCo64) {
+                        writeUInt32(out, 16L + entryCount * 8L)
+                        out.write(byteArrayOf('c'.code.toByte(), 'o'.code.toByte(), '6'.code.toByte(), '4'.code.toByte()))
+                        out.write(data, bodyStart, 8)
+                        for (i in 0 until entryCount.toInt()) {
+                            val shifted = readUInt32(data, bodyStart + 8 + i * 4) + shiftDelta
+                            if (shifted < 0L) return false
+                            writeInt64(out, shifted)
+                        }
+                    } else {
+                        writeUInt32(out, 16L + entryCount * 4L)
+                        out.write(byteArrayOf('s'.code.toByte(), 't'.code.toByte(), 'c'.code.toByte(), 'o'.code.toByte()))
+                        out.write(data, bodyStart, 8)
+                        for (i in 0 until entryCount.toInt()) {
+                            val shifted = readUInt32(data, bodyStart + 8 + i * 4) + shiftDelta
+                            if (shifted !in 0L..0xFFFFFFFFL) return false
+                            writeUInt32(out, shifted)
+                        }
+                    }
+                }
+                "co64" -> {
+                    val bodyStart = pos + hdrSize
+                    if (bodyStart + 8 > boxEnd) return false
+                    val entryCount = readUInt32(data, bodyStart + 4)
+                    if (bodyStart + 8L + entryCount * 8L > boxEnd.toLong()) return false
+                    writeUInt32(out, 16L + entryCount * 8L)
+                    out.write(byteArrayOf('c'.code.toByte(), 'o'.code.toByte(), '6'.code.toByte(), '4'.code.toByte()))
+                    out.write(data, bodyStart, 8)
+                    for (i in 0 until entryCount.toInt()) {
+                        val shifted = readInt64(data, bodyStart + 8 + i * 8) + shiftDelta
+                        if (shifted < 0L) return false
+                        writeInt64(out, shifted)
+                    }
+                }
+                else -> out.write(data, pos, boxEnd - pos)
+            }
+            pos = boxEnd
+        }
+        return pos == end
+    }
+
+    private fun readUInt32(buf: ByteArray, off: Int): Long {
+        return ((buf[off].toLong() and 0xFF) shl 24) or
+            ((buf[off + 1].toLong() and 0xFF) shl 16) or
+            ((buf[off + 2].toLong() and 0xFF) shl 8) or
+            (buf[off + 3].toLong() and 0xFF)
+    }
+
+    private fun readInt64(buf: ByteArray, off: Int): Long {
+        return ((buf[off].toLong() and 0xFF) shl 56) or
+            ((buf[off + 1].toLong() and 0xFF) shl 48) or
+            ((buf[off + 2].toLong() and 0xFF) shl 40) or
+            ((buf[off + 3].toLong() and 0xFF) shl 32) or
+            ((buf[off + 4].toLong() and 0xFF) shl 24) or
+            ((buf[off + 5].toLong() and 0xFF) shl 16) or
+            ((buf[off + 6].toLong() and 0xFF) shl 8) or
+            (buf[off + 7].toLong() and 0xFF)
+    }
+
+    private fun writeUInt32(out: java.io.ByteArrayOutputStream, value: Long) {
+        out.write(((value ushr 24) and 0xFF).toInt())
+        out.write(((value ushr 16) and 0xFF).toInt())
+        out.write(((value ushr 8) and 0xFF).toInt())
+        out.write((value and 0xFF).toInt())
+    }
+
+    private fun writeInt64(out: java.io.ByteArrayOutputStream, value: Long) {
+        out.write(((value ushr 56) and 0xFF).toInt())
+        out.write(((value ushr 48) and 0xFF).toInt())
+        out.write(((value ushr 40) and 0xFF).toInt())
+        out.write(((value ushr 32) and 0xFF).toInt())
+        out.write(((value ushr 24) and 0xFF).toInt())
+        out.write(((value ushr 16) and 0xFF).toInt())
+        out.write(((value ushr 8) and 0xFF).toInt())
+        out.write((value and 0xFF).toInt())
     }
 
     fun hasPlayableMediaTrack(file: File, expectedExt: String? = null): Boolean {
@@ -2914,6 +3338,16 @@ object MediaMuxerHelper {
                 val midSampleSize = readSampleSafe(extractor, sampleBuf) { grown -> sampleBuf = grown }
                 if (midSampleSize <= 0) {
                     return "Saved file midpoint sample unreadable"
+                }
+                if (sourceFile.length() > 0xFFFFFFFFL && durationUs >= 20_000_000L) {
+                    extractor.seekTo((durationUs * 95L) / 100L, MediaExtractor.SEEK_TO_PREVIOUS_SYNC)
+                    if (extractor.sampleTrackIndex < 0) {
+                        return "Saved file cannot seek past 4 GB boundary"
+                    }
+                    val tailSampleSize = readSampleSafe(extractor, sampleBuf) { grown -> sampleBuf = grown }
+                    if (tailSampleSize <= 0) {
+                        return "Saved file sample past 4 GB boundary unreadable"
+                    }
                 }
             }
             return null
