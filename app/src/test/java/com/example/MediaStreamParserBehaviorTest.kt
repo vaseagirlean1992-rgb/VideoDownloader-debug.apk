@@ -1230,6 +1230,206 @@ class MediaStreamParserBehaviorTest {
             )
         }
     }
+
+    private fun runTool(vararg cmd: String): Pair<Int, String> {
+        val pb = ProcessBuilder(*cmd)
+        pb.redirectErrorStream(true)
+        val proc = pb.start()
+        val out = proc.inputStream.bufferedReader().readText()
+        val code = proc.waitFor()
+        return code to out
+    }
+
+    @Test
+    fun media3Remuxer_hlsTsWithBFramesCroppedHeightAndDiscontinuity_preservesExactSyncAndFastStart() {
+        val ffmpeg = java.io.File("/usr/bin/ffmpeg")
+        val ffprobe = java.io.File("/usr/bin/ffprobe")
+        org.junit.Assume.assumeTrue(ffmpeg.exists() && ffprobe.exists())
+
+        val workDir = java.nio.file.Files.createTempDirectory("m3_hls_ts_test").toFile()
+        try {
+            val seg1 = java.io.File(workDir, "seg_000.ts")
+            val seg2 = java.io.File(workDir, "seg_001.ts")
+
+            // Segment 1: non-mod16 640x364 video with B-frames + 48kHz AAC, starting at PTS ~10s
+            val (c1, o1) = runTool(
+                ffmpeg.absolutePath, "-y",
+                "-f", "lavfi", "-i", "testsrc2=size=640x364:rate=24:duration=2.0",
+                "-f", "lavfi", "-i", "sine=frequency=440:sample_rate=48000:duration=2.0",
+                "-c:v", "libx264", "-profile:v", "high", "-bf", "3", "-g", "24", "-pix_fmt", "yuv420p",
+                "-c:a", "aac", "-b:a", "128k",
+                "-output_ts_offset", "10.0",
+                "-f", "mpegts", seg1.absolutePath
+            )
+            assertEquals("ffmpeg seg1 failed: $o1", 0, c1)
+
+            // Segment 2: discontinuity reset back to PTS 0s
+            val (c2, o2) = runTool(
+                ffmpeg.absolutePath, "-y",
+                "-f", "lavfi", "-i", "testsrc2=size=640x364:rate=24:duration=2.0",
+                "-f", "lavfi", "-i", "sine=frequency=660:sample_rate=48000:duration=2.0",
+                "-c:v", "libx264", "-profile:v", "high", "-bf", "3", "-g", "24", "-pix_fmt", "yuv420p",
+                "-c:a", "aac", "-b:a", "128k",
+                "-output_ts_offset", "0.0",
+                "-f", "mpegts", seg2.absolutePath
+            )
+            assertEquals("ffmpeg seg2 failed: $o2", 0, c2)
+
+            val (outFile, ext) = com.example.download.MediaMuxerHelper.mergeSegmentsToOutput(
+                segmentFiles = listOf(seg1, seg2),
+                initSegmentFile = null,
+                workDir = workDir,
+                wantAudioOnly = false,
+                segmentDiscontinuities = listOf(0, 1)
+            )
+            assertEquals("mp4", ext)
+            assertTrue(outFile.exists() && outFile.length() > 1024L)
+
+            // Verify FastStart layout by walking top-level MP4 boxes: moov appears before mdat
+            val fileBytes = outFile.readBytes()
+            var pos = 0L
+            var moovPos = -1L
+            var mdatPos = -1L
+            while (pos + 8L <= fileBytes.size.toLong()) {
+                val off = pos.toInt()
+                val size32 = ((fileBytes[off].toLong() and 0xFF) shl 24) or
+                    ((fileBytes[off + 1].toLong() and 0xFF) shl 16) or
+                    ((fileBytes[off + 2].toLong() and 0xFF) shl 8) or
+                    (fileBytes[off + 3].toLong() and 0xFF)
+                val boxType = String(fileBytes, off + 4, 4, Charsets.ISO_8859_1)
+                if (boxType == "moov" && moovPos < 0L) moovPos = pos
+                if (boxType == "mdat" && mdatPos < 0L) mdatPos = pos
+                val boxSize = if (size32 == 1L && pos + 16L <= fileBytes.size.toLong()) {
+                    ((fileBytes[off + 8].toLong() and 0xFF) shl 56) or
+                        ((fileBytes[off + 9].toLong() and 0xFF) shl 48) or
+                        ((fileBytes[off + 10].toLong() and 0xFF) shl 40) or
+                        ((fileBytes[off + 11].toLong() and 0xFF) shl 32) or
+                        ((fileBytes[off + 12].toLong() and 0xFF) shl 24) or
+                        ((fileBytes[off + 13].toLong() and 0xFF) shl 16) or
+                        ((fileBytes[off + 14].toLong() and 0xFF) shl 8) or
+                        (fileBytes[off + 15].toLong() and 0xFF)
+                } else size32
+                if (boxSize < 8L) break
+                pos += boxSize
+            }
+            assertTrue("Expected moov before mdat (moov=$moovPos, mdat=$mdatPos)", moovPos > 0L && mdatPos > moovPos)
+
+            // Verify stream count, visible cropped dimensions (640x364), and A/V sync via ffprobe
+            val (pc, pOut) = runTool(
+                ffprobe.absolutePath, "-v", "error",
+                "-show_entries", "stream=codec_type,codec_name,width,height,sample_rate,duration",
+                "-of", "default=noprint_wrappers=1",
+                outFile.absolutePath
+            )
+            assertEquals("ffprobe failed: $pOut", 0, pc)
+            assertTrue("Expected h264 640x364 in ffprobe:\n$pOut", pOut.contains("width=640") && pOut.contains("height=364"))
+            assertTrue("Expected aac 48000 in ffprobe:\n$pOut", pOut.contains("codec_name=aac") && pOut.contains("sample_rate=48000"))
+
+            val durations = Regex("duration=([0-9.]+)").findAll(pOut).map { it.groupValues[1].toDouble() }.toList()
+            assertEquals("Expected 2 stream durations:\n$pOut", 2, durations.size)
+            assertTrue("Expected ~4.0s durations, got $durations", durations.all { it in 3.8..4.3 })
+            assertTrue("A/V duration drift too high: $durations", kotlin.math.abs(durations[0] - durations[1]) < 0.12)
+
+            // Verify B-frame reordering offsets (pts != dts) exist in packets
+            val (kc, kOut) = runTool(
+                ffprobe.absolutePath, "-v", "error",
+                "-select_streams", "v:0",
+                "-show_entries", "packet=pts,dts",
+                "-of", "csv=p=0",
+                "-read_intervals", "%+#24",
+                outFile.absolutePath
+            )
+            assertEquals(0, kc)
+            val hasReorderedBFrames = kOut.lines().any { line ->
+                val parts = line.trim().split(',')
+                parts.size == 2 && parts[0].toLongOrNull() != null && parts[1].toLongOrNull() != null && parts[0] != parts[1]
+            }
+            assertTrue("Expected valid B-frame PTS/DTS composition offsets (ctts), got:\n$kOut", hasReorderedBFrames)
+
+            // Decode every frame with ffmpeg to verify zero macroblock/bitstream errors
+            val (dc, dOut) = runTool(ffmpeg.absolutePath, "-v", "error", "-i", outFile.absolutePath, "-f", "null", "-")
+            assertEquals("Decode errors found: $dOut", 0, dc)
+            assertTrue("Expected clean stderr from decode, got: $dOut", dOut.isBlank())
+        } finally {
+            workDir.deleteRecursively()
+        }
+    }
+
+    @Test
+    fun media3Remuxer_segmentedFmp4VideoAndSeparateAudio_preservesAlignmentAndSync() {
+        val ffmpeg = java.io.File("/usr/bin/ffmpeg")
+        val ffprobe = java.io.File("/usr/bin/ffprobe")
+        org.junit.Assume.assumeTrue(ffmpeg.exists() && ffprobe.exists())
+
+        val workDir = java.nio.file.Files.createTempDirectory("m3_fmp4_test").toFile()
+        try {
+            val vFull = java.io.File(workDir, "v_fmp4.mp4")
+            val aFull = java.io.File(workDir, "a_fmp4.mp4")
+
+            val (vc, vo) = runTool(
+                ffmpeg.absolutePath, "-y",
+                "-f", "lavfi", "-i", "testsrc2=size=640x364:rate=24:duration=3.0",
+                "-c:v", "libx264", "-bf", "2", "-g", "24", "-pix_fmt", "yuv420p",
+                "-movflags", "+frag_keyframe+empty_moov+default_base_moof",
+                "-output_ts_offset", "5.0",
+                vFull.absolutePath
+            )
+            assertEquals("ffmpeg fmp4 video failed: $vo", 0, vc)
+
+            val (ac, ao) = runTool(
+                ffmpeg.absolutePath, "-y",
+                "-f", "lavfi", "-i", "sine=frequency=523:sample_rate=48000:duration=3.0",
+                "-c:a", "aac", "-b:a", "128k",
+                "-movflags", "+frag_keyframe+empty_moov+default_base_moof",
+                "-output_ts_offset", "5.0",
+                aFull.absolutePath
+            )
+            assertEquals("ffmpeg fmp4 audio failed: $ao", 0, ac)
+
+            // Split fMP4 into [init(ftyp+moov), seg1(moof+mdat...)] to exercise segmented fMP4 path
+            fun splitFmp4(src: java.io.File, prefix: String): Pair<java.io.File, List<java.io.File>> {
+                val raw = src.readBytes()
+                val firstMoof = String(raw, Charsets.ISO_8859_1).indexOf("moof") - 4
+                assertTrue("Expected moof in ${src.name}", firstMoof > 8)
+                val initF = java.io.File(workDir, "${prefix}_init.mp4").apply { writeBytes(raw.copyOfRange(0, firstMoof)) }
+                val segF = java.io.File(workDir, "${prefix}_seg0.m4s").apply { writeBytes(raw.copyOfRange(firstMoof, raw.size)) }
+                return initF to listOf(segF)
+            }
+
+            val (vInit, vSegs) = splitFmp4(vFull, "v")
+            val (aInit, aSegs) = splitFmp4(aFull, "a")
+
+            val (outFile, ext) = com.example.download.MediaMuxerHelper.mergeSegmentsToOutput(
+                segmentFiles = vSegs,
+                initSegmentFile = vInit,
+                workDir = workDir,
+                wantAudioOnly = false,
+                audioSegmentFiles = aSegs,
+                audioInitSegmentFile = aInit
+            )
+            assertEquals("mp4", ext)
+            assertTrue(outFile.exists() && outFile.length() > 1024L)
+
+            val (pc, pOut) = runTool(
+                ffprobe.absolutePath, "-v", "error",
+                "-show_entries", "stream=codec_type,codec_name,width,height,duration",
+                "-of", "default=noprint_wrappers=1",
+                outFile.absolutePath
+            )
+            assertEquals("ffprobe failed: $pOut", 0, pc)
+            val durations = Regex("duration=([0-9.]+)").findAll(pOut).map { it.groupValues[1].toDouble() }.toList()
+            assertEquals("Expected 2 tracks:\n$pOut", 2, durations.size)
+            assertTrue("Expected ~3.0s durations, got $durations", durations.all { it in 2.8..3.3 })
+            assertTrue("A/V duration drift too high: $durations", kotlin.math.abs(durations[0] - durations[1]) < 0.12)
+
+            val (dc, dOut) = runTool(ffmpeg.absolutePath, "-v", "error", "-i", outFile.absolutePath, "-f", "null", "-")
+            assertEquals("Decode errors found: $dOut", 0, dc)
+            assertTrue("Expected clean stderr from decode, got: $dOut", dOut.isBlank())
+        } finally {
+            workDir.deleteRecursively()
+        }
+    }
 }
+
 
 

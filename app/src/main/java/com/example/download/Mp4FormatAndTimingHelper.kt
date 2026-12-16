@@ -475,8 +475,13 @@ internal object Mp4FormatAndTimingHelper {
         val stblBox = minfChildren.firstOrNull { it.type == "stbl" } ?: return null
         val stblChildren = parseChildBoxes(data, stblBox.bodyStart, stblBox.end) ?: return null
 
-        val hasCtts = stblChildren.any { it.type == "ctts" }
-        if (hasCtts && !forceRepairCtts) return null
+        val cttsBox = stblChildren.firstOrNull { it.type == "ctts" }
+        val sttsBox = stblChildren.firstOrNull { it.type == "stts" }
+        val existingCttsDegenerate = cttsBox != null && isSingleConstantEntryTable(data, cttsBox.bodyStart, cttsBox.end)
+        val existingSttsCompressed = sttsBox != null && hasSubMillisecondDeltaInStts(data, sttsBox.bodyStart, sttsBox.end)
+        if (cttsBox != null && !forceRepairCtts && !existingCttsDegenerate && !existingSttsCompressed) {
+            return null
+        }
 
         val stszBox = stblChildren.firstOrNull { it.type == "stsz" } ?: return null
         val stszSampleCount = parseStszSampleCount(data, stszBox.bodyStart, stszBox.end)
@@ -604,6 +609,23 @@ internal object Mp4FormatAndTimingHelper {
     private fun parseStszSampleCount(data: ByteArray, bodyStart: Int, bodyEnd: Int): Int {
         if (bodyStart + 12 > bodyEnd) return -1
         return readU32(data, bodyStart + 8).toInt()
+    }
+
+    private fun isSingleConstantEntryTable(data: ByteArray, bodyStart: Int, bodyEnd: Int): Boolean {
+        if (bodyStart + 8 > bodyEnd) return false
+        return readU32(data, bodyStart + 4) <= 1L
+    }
+
+    private fun hasSubMillisecondDeltaInStts(data: ByteArray, bodyStart: Int, bodyEnd: Int): Boolean {
+        if (bodyStart + 8 > bodyEnd) return false
+        val count = readU32(data, bodyStart + 4).toInt().coerceAtMost(4096)
+        for (i in 0 until count) {
+            val pos = bodyStart + 8 + i * 8
+            if (pos + 8 > bodyEnd) break
+            val delta = readU32(data, pos + 4)
+            if (delta in 1L..5L) return true
+        }
+        return false
     }
 
     private fun shiftElstMediaTimeInEdts(

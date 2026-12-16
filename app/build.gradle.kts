@@ -109,6 +109,8 @@ dependencies {
   implementation(libs.androidx.webkit)
   implementation(libs.androidx.media3.exoplayer)
   implementation(libs.androidx.media3.common)
+  implementation(libs.androidx.media3.extractor)
+  implementation(libs.androidx.media3.muxer)
   // implementation(libs.coil.compose)
   // implementation(libs.converter.moshi)
   // implementation(libs.firebase.ai)
