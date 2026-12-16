@@ -20,13 +20,130 @@ object MediaMuxerHelper {
     private data class RemuxResult(
         val success: Boolean,
         val videoSamples: Int,
-        val audioSamples: Int
+        val audioSamples: Int,
+        val videoIntendedPtsUs: LongArray? = null,
+        val forceRepairCtts: Boolean = false
     )
 
     private data class TrackFormatSetup(
         val format: MediaFormat,
         val stripAdtsHeader: Boolean
     )
+
+    private data class StreamPtsWindow(
+        val minVideoPtsUs: Long? = null,
+        val maxVideoPtsUs: Long? = null,
+        val minAudioPtsUs: Long? = null,
+        val videoMime: String? = null,
+        val visibleWidth: Int = 0,
+        val visibleHeight: Int = 0
+    )
+
+    private fun peekStreamPtsWindow(
+        file: File,
+        maxSamplesPerTrack: Int = 18
+    ): StreamPtsWindow? {
+        if (!file.exists() || file.length() < 64L) return null
+        val ext = MediaExtractor()
+        return try {
+            ext.setDataSource(file.absolutePath)
+            var vTrack = -1
+            var aTrack = -1
+            var videoMime: String? = null
+            var visibleW = 0
+            var visibleH = 0
+            for (i in 0 until ext.trackCount) {
+                val fmt = ext.getTrackFormat(i)
+                val mime = fmt.getString(MediaFormat.KEY_MIME).orEmpty()
+                if (mime.startsWith("video/") && vTrack < 0) {
+                    vTrack = i
+                    videoMime = mime
+                    val dims = Mp4FormatAndTimingHelper.extractVisibleVideoDimensions(fmt)
+                    visibleW = dims.first
+                    visibleH = dims.second
+                    ext.selectTrack(i)
+                } else if (mime.startsWith("audio/") && aTrack < 0) {
+                    aTrack = i
+                    ext.selectTrack(i)
+                }
+            }
+            if (vTrack < 0 && aTrack < 0) return null
+
+            var vMin: Long? = null
+            var vMax: Long? = null
+            var aMin: Long? = null
+            var vSeen = 0
+            var aSeen = 0
+            var totalSeen = 0
+            while (ext.sampleTrackIndex >= 0 && totalSeen < maxSamplesPerTrack * 3) {
+                val tr = ext.sampleTrackIndex
+                val t = ext.sampleTime
+                if (t >= 0L) {
+                    if (tr == vTrack) {
+                        if (vMin == null || t < vMin) vMin = t
+                        if (vMax == null || t > vMax) vMax = t
+                        vSeen++
+                    } else if (tr == aTrack) {
+                        if (aMin == null || t < aMin) aMin = t
+                        aSeen++
+                    }
+                }
+                totalSeen++
+                val enoughVideo = (vTrack < 0 || vSeen >= maxSamplesPerTrack)
+                val enoughAudio = (aTrack < 0 || aSeen >= 8)
+                if (enoughVideo && enoughAudio) break
+                if (!ext.advance()) break
+            }
+            StreamPtsWindow(
+                minVideoPtsUs = vMin,
+                maxVideoPtsUs = vMax,
+                minAudioPtsUs = aMin,
+                videoMime = videoMime,
+                visibleWidth = visibleW,
+                visibleHeight = visibleH
+            )
+        } catch (_: Throwable) {
+            null
+        } finally {
+            runCatching { ext.release() }
+        }
+    }
+
+    private fun peekMpegTsSegmentWindow(seg: File, tempOut: File): StreamPtsWindow? {
+        if (!seg.exists() || seg.length() < 188L) return null
+        val headBuf = ByteArray(64 * 1024)
+        val syncOff = try {
+            seg.inputStream().use { inp ->
+                val r = inp.read(headBuf)
+                if (r > 0) findMpegTsSyncOffset(headBuf, r) else -1
+            }
+        } catch (_: Throwable) {
+            -1
+        }
+        if (syncOff < 0) return null
+        val path = if (syncOff == 0) {
+            seg
+        } else {
+            val copyBuf = ByteArray(64 * 1024)
+            seg.inputStream().use { inp ->
+                var rem = syncOff.toLong()
+                while (rem > 0L) {
+                    val sk = inp.skip(rem)
+                    if (sk <= 0L) break
+                    rem -= sk
+                }
+                FileOutputStream(tempOut).use { out ->
+                    while (true) {
+                        val r = inp.read(copyBuf)
+                        if (r <= 0) break
+                        out.write(copyBuf, 0, r)
+                    }
+                }
+            }
+            tempOut
+        }
+        return peekStreamPtsWindow(path, maxSamplesPerTrack = 16)
+    }
 
     private fun combineFilesBuffered(
         initFile: File?,
@@ -96,33 +213,118 @@ object MediaMuxerHelper {
         audioSegmentFiles: List<File> = emptyList(),
         audioInitSegmentFile: File? = null,
         directAudioFile: File? = null,
+        segmentDiscontinuities: List<Int> = emptyList(),
+        audioDiscontinuities: List<Int> = emptyList(),
         onProgress: ((Float) -> Unit)? = null
     ): Pair<File, String> {
         val rawExt = if (initSegmentFile != null) "mp4" else "ts"
         val combinedRaw = File(workDir, "combined_raw.$rawExt")
-        val isMultiSegFmp4Video = !wantAudioOnly && initSegmentFile != null && segmentFiles.size > 1
-        val isMultiSegFmp4AudioOnly = wantAudioOnly && initSegmentFile != null && segmentFiles.size > 1
-        val hasSeparateAudioSegs = !wantAudioOnly && audioSegmentFiles.size > 1 && audioInitSegmentFile != null
+
+        // Filter incompatible #EXT-X-DISCONTINUITY groups (e.g. ad/bumper segments with mismatched resolution/codec)
+        var effectiveVideoSegs = segmentFiles
+        var effectiveVideoDiscs = segmentDiscontinuities
+        var effectiveAudioSegs = audioSegmentFiles
+        val probeTmp = File(workDir, "tmp_disc_probe.ts")
+        val groupTempFiles = mutableListOf<File>()
+        val excludedDiscIds = mutableSetOf<Int>()
+        val hasExplicitDiscGroups = !wantAudioOnly &&
+            initSegmentFile == null &&
+            segmentDiscontinuities.size == segmentFiles.size &&
+            segmentDiscontinuities.distinct().size > 1
+
+        if (hasExplicitDiscGroups) {
+            data class GroupStats(val discId: Int, val indices: List<Int>, val totalBytes: Long, val sig: StreamPtsWindow?)
+            val byDisc = segmentFiles.indices.groupBy { segmentDiscontinuities[it] }
+            val stats = byDisc.map { (discId, idxs) ->
+                val rep = idxs.map { segmentFiles[it] }.firstOrNull { it.exists() && it.length() >= 188L }
+                val sig = rep?.let { peekMpegTsSegmentWindow(it, probeTmp) }
+                val bytes = idxs.sumOf { i -> segmentFiles[i].takeIf { it.exists() }?.length() ?: 0L }
+                GroupStats(discId, idxs, bytes, sig)
+            }
+            val validSigStats = stats.filter { it.sig != null && it.sig.visibleWidth > 0 && it.sig.visibleHeight > 0 }
+            val dominantSig = validSigStats
+                .groupBy { Triple(it.sig!!.videoMime.orEmpty(), it.sig.visibleWidth, it.sig.visibleHeight) }
+                .maxByOrNull { (_, list) -> list.sumOf { it.indices.size } }
+                ?.key
+            if (dominantSig != null) {
+                for (st in validSigStats) {
+                    val k = Triple(st.sig!!.videoMime.orEmpty(), st.sig.visibleWidth, st.sig.visibleHeight)
+                    if (k != dominantSig && st.indices.size < segmentFiles.size / 2) {
+                        excludedDiscIds.add(st.discId)
+                    }
+                }
+            }
+            probeTmp.delete()
+            if (excludedDiscIds.isNotEmpty()) {
+                val keptIndices = segmentFiles.indices.filter { segmentDiscontinuities[it] !in excludedDiscIds }
+                if (keptIndices.isNotEmpty()) {
+                    effectiveVideoSegs = keptIndices.map { segmentFiles[it] }
+                    effectiveVideoDiscs = keptIndices.map { segmentDiscontinuities[it] }
+                    if (audioDiscontinuities.size == audioSegmentFiles.size && audioSegmentFiles.isNotEmpty()) {
+                        val keptAudio = audioSegmentFiles.indices.filter { audioDiscontinuities[it] !in excludedDiscIds }
+                        if (keptAudio.isNotEmpty()) {
+                            effectiveAudioSegs = keptAudio.map { audioSegmentFiles[it] }
+                        }
+                    }
+                }
+            }
+        }
+
+        // Build per-discontinuity-group TS files when > 1 continuity group remains OR per-segment PTS resets exist
+        val tsMuxUnits: List<File> = if (!wantAudioOnly && initSegmentFile == null && effectiveVideoSegs.size > 1) {
+            val remainingGroups = if (effectiveVideoDiscs.size == effectiveVideoSegs.size) {
+                effectiveVideoDiscs.distinct().size
+            } else 1
+            if (remainingGroups > 1) {
+                val grouped = effectiveVideoSegs.indices.groupBy { effectiveVideoDiscs[it] }
+                val units = mutableListOf<File>()
+                var gIdx = 0
+                for ((_, idxs) in grouped) {
+                    val gFile = File(workDir, "disc_group_${gIdx++}.ts")
+                    combineFilesBuffered(null, idxs.map { effectiveVideoSegs[it] }, gFile)
+                    if (gFile.exists() && gFile.length() >= 188L) {
+                        units.add(gFile)
+                        groupTempFiles.add(gFile)
+                    }
+                }
+                units
+            } else {
+                // Probe first 2 segments to detect implicit per-segment PTS resets (where every seg resets to ~0)
+                val s0 = effectiveVideoSegs.getOrNull(0)?.let { peekMpegTsSegmentWindow(it, probeTmp) }
+                val s1 = effectiveVideoSegs.getOrNull(1)?.let { peekMpegTsSegmentWindow(it, probeTmp) }
+                probeTmp.delete()
+                val hasImplicitPtsReset = s0 != null && s1 != null &&
+                    s0.maxVideoPtsUs != null && s1.minVideoPtsUs != null &&
+                    (s1.minVideoPtsUs + 500_000L < s0.maxVideoPtsUs || s1.minVideoPtsUs > s0.maxVideoPtsUs + 15_000_000L)
+                if (hasImplicitPtsReset) effectiveVideoSegs else emptyList()
+            }
+        } else emptyList()
+
+        val isMultiSegFmp4Video = !wantAudioOnly && initSegmentFile != null && effectiveVideoSegs.size > 1
+        val isMultiSegFmp4AudioOnly = wantAudioOnly && initSegmentFile != null && effectiveVideoSegs.size > 1
+        val hasSeparateAudioSegs = !wantAudioOnly && effectiveAudioSegs.size > 1 && audioInitSegmentFile != null
+        val preferSegmentedTsPath = tsMuxUnits.size > 1
+
         fun ensureCombinedRaw(combineStart: Float = 0f, combineEnd: Float = 0.25f): File {
             if (!combinedRaw.exists() || combinedRaw.length() == 0L) {
-                combineFilesBuffered(initSegmentFile, segmentFiles, combinedRaw) { p ->
+                combineFilesBuffered(initSegmentFile, effectiveVideoSegs, combinedRaw) { p ->
                     onProgress?.invoke(combineStart + (combineEnd - combineStart) * p)
                 }
             }
             return combinedRaw
         }
-        val combineEndFrac = if (audioSegmentFiles.isNotEmpty() && audioInitSegmentFile == null) 0.20f else 0.25f
-        if (!isMultiSegFmp4Video && !isMultiSegFmp4AudioOnly) {
+        val combineEndFrac = if (effectiveAudioSegs.isNotEmpty() && audioInitSegmentFile == null) 0.20f else 0.25f
+        if (!isMultiSegFmp4Video && !isMultiSegFmp4AudioOnly && !preferSegmentedTsPath) {
             ensureCombinedRaw(0f, combineEndFrac)
         }
 
         var combinedAudioRaw: File? = null
         fun ensureCombinedAudioRaw(startFrac: Float = 0.20f, endFrac: Float = 0.25f): File? {
-            if (audioSegmentFiles.isEmpty()) return null
+            if (effectiveAudioSegs.isEmpty()) return null
             if (combinedAudioRaw == null) {
                 val audExt = if (audioInitSegmentFile != null) "m4a" else "ts"
                 val audOut = File(workDir, "combined_audio.$audExt")
-                combineFilesBuffered(audioInitSegmentFile, audioSegmentFiles, audOut) { p ->
+                combineFilesBuffered(audioInitSegmentFile, effectiveAudioSegs, audOut) { p ->
                     onProgress?.invoke(startFrac + (endFrac - startFrac) * p)
                 }
                 combinedAudioRaw = audOut
@@ -132,8 +334,8 @@ object MediaMuxerHelper {
 
         var audioInputFile: File? = if (!wantAudioOnly) {
             when {
-                audioSegmentFiles.isNotEmpty() && audioInitSegmentFile != null && audioSegmentFiles.size > 1 -> null
-                audioSegmentFiles.isNotEmpty() -> ensureCombinedAudioRaw(0.20f, 0.25f)
+                effectiveAudioSegs.isNotEmpty() && audioInitSegmentFile != null && effectiveAudioSegs.size > 1 -> null
+                effectiveAudioSegs.isNotEmpty() -> ensureCombinedAudioRaw(0.20f, 0.25f)
                 directAudioFile != null && directAudioFile.exists() && directAudioFile.length() > 0L -> directAudioFile
                 else -> null
             }
@@ -148,7 +350,7 @@ object MediaMuxerHelper {
             // For multi-segment fMP4 audio (DASH / fMP4 HLS), rebuild per-segment so MPEG4Extractor never truncates at segment 0
             if (hasSeparateAudioSegs) {
                 val perSegAudio = File(workDir, "recovered_seg_audio.m4a")
-                val rebuildOk = rebuildSegmentedAudioToM4a(audioInitSegmentFile!!, audioSegmentFiles, perSegAudio, workDir) { p ->
+                val rebuildOk = rebuildSegmentedAudioToM4a(audioInitSegmentFile!!, effectiveAudioSegs, perSegAudio, workDir) { p ->
                     onProgress?.invoke(0.25f * p)
                 }
                 if (rebuildOk && perSegAudio.exists() && perSegAudio.length() > 0L) {
@@ -157,7 +359,7 @@ object MediaMuxerHelper {
                 } else {
                     perSegAudio.delete()
                     val transcodedAudio = File(workDir, "transcoded_audio.m4a")
-                    val transOk = transcodeSegmentedAudioToAacM4a(audioInitSegmentFile, audioSegmentFiles, transcodedAudio, workDir) { p ->
+                    val transOk = transcodeSegmentedAudioToAacM4a(audioInitSegmentFile, effectiveAudioSegs, transcodedAudio, workDir) { p ->
                         onProgress?.invoke(0.10f + 0.15f * p)
                     }
                     if (transOk && transcodedAudio.exists() && transcodedAudio.length() > 0L) {
@@ -175,7 +377,18 @@ object MediaMuxerHelper {
                 // Multi-segment fMP4 video: remux per-segment directly (handles both separate audioInputFile and embedded fMP4 audio)
                 result = remuxSegmentedFmp4VideoWithAudio(
                     videoInitFile = initSegmentFile!!,
-                    videoSegmentFiles = segmentFiles,
+                    videoSegmentFiles = effectiveVideoSegs,
+                    audioInputFile = audioInputFile,
+                    outputMp4 = muxedFile,
+                    workDir = workDir,
+                    onProgress = { p ->
+                        onProgress?.invoke(videoStart + (1f - videoStart) * p)
+                    }
+                )
+            } else if (preferSegmentedTsPath) {
+                val videoStart = if (audioInputFile != null) 0.25f else 0f
+                result = remuxSegmentedTsVideoWithAudio(
+                    segmentFiles = tsMuxUnits,
                     audioInputFile = audioInputFile,
                     outputMp4 = muxedFile,
                     workDir = workDir,
@@ -187,7 +400,7 @@ object MediaMuxerHelper {
 
             if (!result.success || result.videoSamples == 0) {
                 muxedFile.delete()
-                val remuxStart = if (isMultiSegFmp4Video) 0f else 0.25f
+                val remuxStart = if (isMultiSegFmp4Video || preferSegmentedTsPath) 0f else 0.25f
                 result = tryRemuxWithMediaMuxer(
                     inputFile = ensureCombinedRaw(),
                     outputFile = muxedFile,
@@ -199,10 +412,10 @@ object MediaMuxerHelper {
                 )
             }
 
-            if ((!result.success || result.videoSamples == 0) && initSegmentFile == null && segmentFiles.size > 1) {
+            if ((!result.success || result.videoSamples == 0) && initSegmentFile == null && effectiveVideoSegs.size > 1) {
                 muxedFile.delete()
                 result = remuxSegmentedTsVideoWithAudio(
-                    segmentFiles = segmentFiles,
+                    segmentFiles = effectiveVideoSegs,
                     audioInputFile = audioInputFile,
                     outputMp4 = muxedFile,
                     workDir = workDir,
@@ -218,22 +431,23 @@ object MediaMuxerHelper {
 
             if (needsAudioRecovery) {
                 // 1) If segmented fMP4 audio exists, ensure clean AAC .m4a recovery
-                if (audioSegmentFiles.isNotEmpty() && audioInitSegmentFile != null) {
+                if (effectiveAudioSegs.isNotEmpty() && audioInitSegmentFile != null) {
                     val perSegAudio = File(workDir, "recovered_seg_audio_retry.m4a")
-                    if (rebuildSegmentedAudioToM4a(audioInitSegmentFile, audioSegmentFiles, perSegAudio, workDir) &&
+                    if (rebuildSegmentedAudioToM4a(audioInitSegmentFile, effectiveAudioSegs, perSegAudio, workDir) &&
                         perSegAudio.exists() && perSegAudio.length() > 0L
                     ) {
                         recoveredFiles.add(perSegAudio)
                         audioInputFile = perSegAudio
                         muxedFile.delete()
                         result = when {
-                            isMultiSegFmp4Video -> remuxSegmentedFmp4VideoWithAudio(initSegmentFile!!, segmentFiles, audioInputFile, muxedFile, workDir)
-                            initSegmentFile == null && segmentFiles.size > 1 -> {
+                            isMultiSegFmp4Video -> remuxSegmentedFmp4VideoWithAudio(initSegmentFile!!, effectiveVideoSegs, audioInputFile, muxedFile, workDir)
+                            preferSegmentedTsPath -> remuxSegmentedTsVideoWithAudio(tsMuxUnits, audioInputFile, muxedFile, workDir)
+                            initSegmentFile == null && effectiveVideoSegs.size > 1 -> {
                                 val directRes = tryRemuxWithMediaMuxer(ensureCombinedRaw(), muxedFile, false, audioInputFile)
                                 if (directRes.success && directRes.videoSamples > 0) directRes
                                 else {
                                     muxedFile.delete()
-                                    remuxSegmentedTsVideoWithAudio(segmentFiles, audioInputFile, muxedFile, workDir)
+                                    remuxSegmentedTsVideoWithAudio(effectiveVideoSegs, audioInputFile, muxedFile, workDir)
                                 }
                             }
                             else -> tryRemuxWithMediaMuxer(ensureCombinedRaw(), muxedFile, false, audioInputFile)
@@ -245,13 +459,13 @@ object MediaMuxerHelper {
                 if (!result.success || result.audioSamples == 0) {
                     val transcodedAudio = File(workDir, "transcoded_audio_retry.m4a")
                     val transcodedOk = when {
-                        audioSegmentFiles.isNotEmpty() && audioInitSegmentFile != null -> {
-                            transcodeSegmentedAudioToAacM4a(audioInitSegmentFile, audioSegmentFiles, transcodedAudio, workDir) ||
+                        effectiveAudioSegs.isNotEmpty() && audioInitSegmentFile != null -> {
+                            transcodeSegmentedAudioToAacM4a(audioInitSegmentFile, effectiveAudioSegs, transcodedAudio, workDir) ||
                                 (audioInputFile != null && transcodeAudioFileToAacM4a(audioInputFile, transcodedAudio))
                         }
                         audioInputFile != null -> transcodeAudioFileToAacM4a(audioInputFile, transcodedAudio)
                         isMultiSegFmp4Video -> {
-                            transcodeSegmentedAudioToAacM4a(initSegmentFile!!, segmentFiles, transcodedAudio, workDir) ||
+                            transcodeSegmentedAudioToAacM4a(initSegmentFile!!, effectiveVideoSegs, transcodedAudio, workDir) ||
                                 transcodeAudioFileToAacM4a(ensureCombinedRaw(), transcodedAudio)
                         }
                         else -> transcodeAudioFileToAacM4a(ensureCombinedRaw(), transcodedAudio)
@@ -261,13 +475,14 @@ object MediaMuxerHelper {
                         audioInputFile = transcodedAudio
                         muxedFile.delete()
                         result = when {
-                            isMultiSegFmp4Video -> remuxSegmentedFmp4VideoWithAudio(initSegmentFile!!, segmentFiles, audioInputFile, muxedFile, workDir)
-                            initSegmentFile == null && segmentFiles.size > 1 -> {
+                            isMultiSegFmp4Video -> remuxSegmentedFmp4VideoWithAudio(initSegmentFile!!, effectiveVideoSegs, audioInputFile, muxedFile, workDir)
+                            preferSegmentedTsPath -> remuxSegmentedTsVideoWithAudio(tsMuxUnits, audioInputFile, muxedFile, workDir)
+                            initSegmentFile == null && effectiveVideoSegs.size > 1 -> {
                                 val directRes = tryRemuxWithMediaMuxer(ensureCombinedRaw(), muxedFile, false, audioInputFile)
                                 if (directRes.success && directRes.videoSamples > 0) directRes
                                 else {
                                     muxedFile.delete()
-                                    remuxSegmentedTsVideoWithAudio(segmentFiles, audioInputFile, muxedFile, workDir)
+                                    remuxSegmentedTsVideoWithAudio(effectiveVideoSegs, audioInputFile, muxedFile, workDir)
                                 }
                             }
                             else -> tryRemuxWithMediaMuxer(ensureCombinedRaw(), muxedFile, false, audioInputFile)
@@ -282,13 +497,20 @@ object MediaMuxerHelper {
                 result = when {
                     isMultiSegFmp4Video -> remuxSegmentedFmp4VideoWithAudio(
                         videoInitFile = initSegmentFile!!,
-                        videoSegmentFiles = segmentFiles,
+                        videoSegmentFiles = effectiveVideoSegs,
                         audioInputFile = null,
                         outputMp4 = muxedFile,
                         workDir = workDir,
                         includeEmbeddedAudio = false
                     )
-                    initSegmentFile == null && segmentFiles.size > 1 -> {
+                    preferSegmentedTsPath -> remuxSegmentedTsVideoWithAudio(
+                        segmentFiles = tsMuxUnits,
+                        audioInputFile = null,
+                        outputMp4 = muxedFile,
+                        workDir = workDir,
+                        includeEmbeddedAudio = false
+                    )
+                    initSegmentFile == null && effectiveVideoSegs.size > 1 -> {
                         val combinedFallback = tryRemuxWithMediaMuxer(
                             inputFile = ensureCombinedRaw(),
                             outputFile = muxedFile,
@@ -300,7 +522,7 @@ object MediaMuxerHelper {
                         } else {
                             muxedFile.delete()
                             remuxSegmentedTsVideoWithAudio(
-                                segmentFiles = segmentFiles,
+                                segmentFiles = effectiveVideoSegs,
                                 audioInputFile = null,
                                 outputMp4 = muxedFile,
                                 workDir = workDir,
@@ -343,6 +565,7 @@ object MediaMuxerHelper {
                 }
             }
         }
+        groupTempFiles.forEach { it.delete() }
         if (result.success && muxedFile.exists() && muxedFile.length() > 0L) {
             combinedRaw.delete()
             combinedAudioRaw?.delete()
@@ -353,7 +576,12 @@ object MediaMuxerHelper {
                 audioInitSegmentFile?.delete()
                 directAudioFile?.delete()
                 recoveredFiles.forEach { it.delete() }
-                moveMoovToFrontFastStart(muxedFile, workDir)
+                moveMoovToFrontFastStart(
+                    mp4File = muxedFile,
+                    workDir = workDir,
+                    videoIntendedPtsUs = result.videoIntendedPtsUs,
+                    forceRepairCtts = result.forceRepairCtts
+                )
             }
             onProgress?.invoke(1f)
             return muxedFile to targetExt
@@ -428,7 +656,12 @@ object MediaMuxerHelper {
             }
         }
         return if (result.success && muxedFile.exists() && muxedFile.length() > 0L) {
-            moveMoovToFrontFastStart(muxedFile, workDir)
+            moveMoovToFrontFastStart(
+                mp4File = muxedFile,
+                workDir = workDir,
+                videoIntendedPtsUs = result.videoIntendedPtsUs,
+                forceRepairCtts = result.forceRepairCtts
+            )
             onProgress?.invoke(1f)
             muxedFile to "mp4"
         } else {
@@ -658,6 +891,7 @@ object MediaMuxerHelper {
             var maxInputSize = 4 * 1024 * 1024
             var buffer = ByteBuffer.allocate(maxInputSize)
             val bufferInfo = MediaCodec.BufferInfo()
+            val intendedVideoPts = Mp4FormatAndTimingHelper.LongArrayBuilder()
 
             var maxVideoPts = Long.MIN_VALUE
             var lastWrittenVideoPts = -1L
@@ -670,7 +904,8 @@ object MediaMuxerHelper {
             var embAudioSegOffset = 0L
             var embAudioInitOffset = false
             var embAudioStripAdts = false
-            val aFirstPts = if (audioExt != null && audioExt.sampleTrackIndex >= 0) maxOf(0L, audioExt.sampleTime) else 0L
+            val separateAudioMinPts = if (audioExt != null) peekStreamPtsWindow(audioInputFile!!, 12)?.minAudioPtsUs else null
+            var separateAudioShiftUs = 0L
             var audioMore = audioExt != null && muxAudioTrack >= 0 && audioExt.sampleTrackIndex >= 0
 
             val segCopyBuf = ByteArray(128 * 1024)
@@ -705,7 +940,8 @@ object MediaMuxerHelper {
                         val mime = fmt.getString(MediaFormat.KEY_MIME).orEmpty()
                         if (mime.startsWith("video/") && vSrcIdx < 0) {
                             if (!muxStarted) {
-                                muxVideoTrack = addTrackWithSanitizedFallback(muxer, fmt)
+                                val sanitizedVideoFmt = Mp4FormatAndTimingHelper.inspectAndSanitizeVideoFormat(fmt)
+                                muxVideoTrack = addTrackWithSanitizedFallback(muxer, sanitizedVideoFmt)
                                 if (muxVideoTrack < 0) return RemuxResult(false, 0, 0)
                                 if (fmt.containsKey(MediaFormat.KEY_FRAME_RATE)) {
                                     val fps = runCatching { fmt.getFloat(MediaFormat.KEY_FRAME_RATE) }.getOrNull()
@@ -745,8 +981,45 @@ object MediaMuxerHelper {
                     }
                     if (vSrcIdx < 0 || !muxStarted) continue
 
-                    var videoSegAdjusted = false
-                    var embAudioSegAdjusted = false
+                    val segWindow = peekStreamPtsWindow(tempSeg, maxSamplesPerTrack = 16)
+                    if (!videoInitializedOffset) {
+                        val vMin = segWindow?.minVideoPtsUs ?: maxOf(0L, vExt.sampleTime)
+                        val aMin = separateAudioMinPts ?: segWindow?.minAudioPtsUs
+                        val (vShift, aShift) = Mp4FormatAndTimingHelper.computeInitialTrackShifts(vMin, aMin)
+                        videoSegOffset = vShift
+                        embAudioSegOffset = aShift
+                        separateAudioShiftUs = aShift
+                        videoInitializedOffset = true
+                        if (embAudioSrcIdx >= 0) embAudioInitOffset = true
+                    } else {
+                        val vSegMin = segWindow?.minVideoPtsUs
+                        val aSegMin = segWindow?.minAudioPtsUs
+                        val candV = vSegMin?.let { it + videoSegOffset }
+                        val candA = aSegMin?.let { it + embAudioSegOffset }
+                        val vJump = candV != null && maxVideoPts != Long.MIN_VALUE &&
+                            (candV + 1_500_000L < maxVideoPts || candV > maxVideoPts + 15_000_000L)
+                        val aJump = candA != null && lastAudioPts >= 0L &&
+                            (candA + 200_000L < lastAudioPts || candA > lastAudioPts + 15_000_000L)
+                        if (embAudioSrcIdx >= 0 && vSegMin != null && aSegMin != null && kotlin.math.abs(vSegMin - aSegMin) <= 2_000_000L) {
+                            if (vJump || aJump) {
+                                val anchor = maxOf(
+                                    if (maxVideoPts != Long.MIN_VALUE) maxVideoPts + videoFrameDeltaUs else 250_000L,
+                                    if (lastAudioPts >= 0L) lastAudioPts + 21_333L else 250_000L
+                                )
+                                val sharedShift = anchor - minOf(vSegMin, aSegMin)
+                                videoSegOffset = sharedShift
+                                embAudioSegOffset = sharedShift
+                            }
+                        } else {
+                            if (vJump && vSegMin != null) {
+                                videoSegOffset = (maxVideoPts + videoFrameDeltaUs) - vSegMin
+                            }
+                            if (aJump && aSegMin != null) {
+                                embAudioSegOffset = (lastAudioPts + 21_333L) - aSegMin
+                            }
+                        }
+                    }
+
                     var segEndVideoPts = maxVideoPts
                     var segEndEmbAudioPts = lastAudioPts
 
@@ -755,17 +1028,6 @@ object MediaMuxerHelper {
                         val rawTime = maxOf(0L, vExt.sampleTime)
 
                         if (curTrack == embAudioSrcIdx && muxAudioTrack >= 0) {
-                            if (!embAudioInitOffset) {
-                                embAudioSegOffset = -rawTime + 250_000L
-                                embAudioInitOffset = true
-                                embAudioSegAdjusted = true
-                            } else if (!embAudioSegAdjusted) {
-                                val cand = rawTime + embAudioSegOffset
-                                if (cand + 200_000L < lastAudioPts || cand > lastAudioPts + 15_000_000L) {
-                                    embAudioSegOffset = (lastAudioPts + 21_333L) - rawTime
-                                }
-                                embAudioSegAdjusted = true
-                            }
                             buffer.clear()
                             val aSz = readSampleSafe(vExt, buffer) { newBuf -> buffer = newBuf }
                             if (aSz < 0) break
@@ -793,25 +1055,11 @@ object MediaMuxerHelper {
                             continue
                         }
 
-                        if (!videoInitializedOffset) {
-                            // Leave small 250ms headroom so leading B-frames before first P/I frame never clamp to 0
-                            videoSegOffset = -rawTime + 250_000L
-                            videoInitializedOffset = true
-                            videoSegAdjusted = true
-                        } else if (!videoSegAdjusted) {
-                            val candidateStart = rawTime + videoSegOffset
-                            if (maxVideoPts != Long.MIN_VALUE &&
-                                (candidateStart + 1_500_000L < maxVideoPts || candidateStart > maxVideoPts + 15_000_000L)
-                            ) {
-                                videoSegOffset = (maxVideoPts + videoFrameDeltaUs) - rawTime
-                            }
-                            videoSegAdjusted = true
-                        }
                         val vPts = maxOf(0L, rawTime + videoSegOffset)
 
                         // Interleave separate audio samples up to current video PTS
                         while (audioMore && audioExt != null) {
-                            val aPtsRaw = maxOf(0L, audioExt.sampleTime - aFirstPts) + 250_000L
+                            val aPtsRaw = maxOf(0L, audioExt.sampleTime + separateAudioShiftUs)
                             if (aPtsRaw > vPts) break
                             buffer.clear()
                             val aSz = readSampleSafe(audioExt, buffer) { newBuf -> buffer = newBuf }
@@ -845,6 +1093,7 @@ object MediaMuxerHelper {
                         val vSz = readSampleSafe(vExt, buffer) { newBuf -> buffer = newBuf }
                         if (vSz < 0) break
                         if (vSz > 0) {
+                            val sampleIntendedPts = vPts
                             var writeVPts = vPts
                             if (forceMonotonicVideo && writeVPts <= lastWrittenVideoPts) {
                                 writeVPts = lastWrittenVideoPts + 1L
@@ -871,6 +1120,7 @@ object MediaMuxerHelper {
                                 } else false
                             }
                             if (writtenOk) {
+                                intendedVideoPts.append(sampleIntendedPts)
                                 videoSamples++
                                 val prevWritten = lastWrittenVideoPts
                                 lastWrittenVideoPts = writeVPts
@@ -904,7 +1154,7 @@ object MediaMuxerHelper {
                     val headerSkip = if (audioStripAdts) adtsHeaderLengthIfPresent(buffer, aSz) else 0
                     val finalASz = aSz - headerSkip
                     if (finalASz > 0) {
-                        var writeAPts = maxOf(0L, audioExt.sampleTime - aFirstPts) + 250_000L
+                        var writeAPts = maxOf(0L, audioExt.sampleTime + separateAudioShiftUs)
                         if (writeAPts <= lastAudioPts) writeAPts = lastAudioPts + 1L
                         lastAudioPts = writeAPts
                         buffer.position(headerSkip)
@@ -924,7 +1174,13 @@ object MediaMuxerHelper {
 
             if (muxStarted && videoSamples > 0) {
                 muxer.stop()
-                RemuxResult(true, videoSamples, audioSamples)
+                RemuxResult(
+                    success = true,
+                    videoSamples = videoSamples,
+                    audioSamples = audioSamples,
+                    videoIntendedPtsUs = intendedVideoPts.toArray(),
+                    forceRepairCtts = forceMonotonicVideo
+                )
             } else {
                 RemuxResult(false, videoSamples, audioSamples)
             }
@@ -986,6 +1242,7 @@ object MediaMuxerHelper {
             var maxInputSize = 4 * 1024 * 1024
             var buffer = ByteBuffer.allocate(maxInputSize)
             val bufferInfo = MediaCodec.BufferInfo()
+            val intendedVideoPts = Mp4FormatAndTimingHelper.LongArrayBuilder()
 
             var maxVideoPts = Long.MIN_VALUE
             var lastWrittenVideoPts = -1L
@@ -998,7 +1255,8 @@ object MediaMuxerHelper {
             var embAudioSegOffset = 0L
             var embAudioInitOffset = false
             var embAudioStripAdts = false
-            val aFirstPts = if (audioExt != null && audioExt.sampleTrackIndex >= 0) maxOf(0L, audioExt.sampleTime) else 0L
+            val separateAudioMinPts = if (audioExt != null) peekStreamPtsWindow(audioInputFile!!, 12)?.minAudioPtsUs else null
+            var separateAudioShiftUs = 0L
             var audioMore = audioExt != null && muxAudioTrack >= 0 && audioExt.sampleTrackIndex >= 0
 
             val headBuf = ByteArray(64 * 1024)
@@ -1050,7 +1308,8 @@ object MediaMuxerHelper {
                         val mime = fmt.getString(MediaFormat.KEY_MIME).orEmpty()
                         if (mime.startsWith("video/") && vSrcIdx < 0) {
                             if (!muxStarted) {
-                                muxVideoTrack = addTrackWithSanitizedFallback(muxer, fmt)
+                                val sanitizedVideoFmt = Mp4FormatAndTimingHelper.inspectAndSanitizeVideoFormat(fmt)
+                                muxVideoTrack = addTrackWithSanitizedFallback(muxer, sanitizedVideoFmt)
                                 if (muxVideoTrack < 0) return RemuxResult(false, 0, 0)
                                 if (fmt.containsKey(MediaFormat.KEY_FRAME_RATE)) {
                                     val fps = runCatching { fmt.getFloat(MediaFormat.KEY_FRAME_RATE) }.getOrNull()
@@ -1090,8 +1349,45 @@ object MediaMuxerHelper {
                     }
                     if (vSrcIdx < 0 || !muxStarted) continue
 
-                    var videoSegAdjusted = false
-                    var embAudioSegAdjusted = false
+                    val segWindow = peekStreamPtsWindow(segFileRef, maxSamplesPerTrack = 18)
+                    if (!videoInitializedOffset) {
+                        val vMin = segWindow?.minVideoPtsUs ?: maxOf(0L, vExt.sampleTime)
+                        val aMin = separateAudioMinPts ?: segWindow?.minAudioPtsUs
+                        val (vShift, aShift) = Mp4FormatAndTimingHelper.computeInitialTrackShifts(vMin, aMin)
+                        videoSegOffset = vShift
+                        embAudioSegOffset = aShift
+                        separateAudioShiftUs = aShift
+                        videoInitializedOffset = true
+                        if (embAudioSrcIdx >= 0) embAudioInitOffset = true
+                    } else {
+                        val vSegMin = segWindow?.minVideoPtsUs
+                        val aSegMin = segWindow?.minAudioPtsUs
+                        val candV = vSegMin?.let { it + videoSegOffset }
+                        val candA = aSegMin?.let { it + embAudioSegOffset }
+                        val vJump = candV != null && maxVideoPts != Long.MIN_VALUE &&
+                            (candV + 1_500_000L < maxVideoPts || candV > maxVideoPts + 15_000_000L)
+                        val aJump = candA != null && lastAudioPts >= 0L &&
+                            (candA + 200_000L < lastAudioPts || candA > lastAudioPts + 15_000_000L)
+                        if (embAudioSrcIdx >= 0 && vSegMin != null && aSegMin != null && kotlin.math.abs(vSegMin - aSegMin) <= 2_000_000L) {
+                            if (vJump || aJump) {
+                                val anchor = maxOf(
+                                    if (maxVideoPts != Long.MIN_VALUE) maxVideoPts + videoFrameDeltaUs else 250_000L,
+                                    if (lastAudioPts >= 0L) lastAudioPts + 21_333L else 250_000L
+                                )
+                                val sharedShift = anchor - minOf(vSegMin, aSegMin)
+                                videoSegOffset = sharedShift
+                                embAudioSegOffset = sharedShift
+                            }
+                        } else {
+                            if (vJump && vSegMin != null) {
+                                videoSegOffset = (maxVideoPts + videoFrameDeltaUs) - vSegMin
+                            }
+                            if (aJump && aSegMin != null) {
+                                embAudioSegOffset = (lastAudioPts + 21_333L) - aSegMin
+                            }
+                        }
+                    }
+
                     var segEndVideoPts = maxVideoPts
                     var segEndEmbAudioPts = lastAudioPts
 
@@ -1100,17 +1396,6 @@ object MediaMuxerHelper {
                         val rawTime = maxOf(0L, vExt.sampleTime)
 
                         if (curTrack == embAudioSrcIdx && muxAudioTrack >= 0) {
-                            if (!embAudioInitOffset) {
-                                embAudioSegOffset = -rawTime + 250_000L
-                                embAudioInitOffset = true
-                                embAudioSegAdjusted = true
-                            } else if (!embAudioSegAdjusted) {
-                                val cand = rawTime + embAudioSegOffset
-                                if (cand + 200_000L < lastAudioPts || cand > lastAudioPts + 15_000_000L) {
-                                    embAudioSegOffset = (lastAudioPts + 21_333L) - rawTime
-                                }
-                                embAudioSegAdjusted = true
-                            }
                             buffer.clear()
                             val aSz = readSampleSafe(vExt, buffer) { newBuf -> buffer = newBuf }
                             if (aSz < 0) break
@@ -1138,23 +1423,10 @@ object MediaMuxerHelper {
                             continue
                         }
 
-                        if (!videoInitializedOffset) {
-                            videoSegOffset = -rawTime + 250_000L
-                            videoInitializedOffset = true
-                            videoSegAdjusted = true
-                        } else if (!videoSegAdjusted) {
-                            val candidateStart = rawTime + videoSegOffset
-                            if (maxVideoPts != Long.MIN_VALUE &&
-                                (candidateStart + 1_500_000L < maxVideoPts || candidateStart > maxVideoPts + 15_000_000L)
-                            ) {
-                                videoSegOffset = (maxVideoPts + videoFrameDeltaUs) - rawTime
-                            }
-                            videoSegAdjusted = true
-                        }
                         val vPts = maxOf(0L, rawTime + videoSegOffset)
 
                         while (audioMore && audioExt != null) {
-                            val aPtsRaw = maxOf(0L, audioExt.sampleTime - aFirstPts) + 250_000L
+                            val aPtsRaw = maxOf(0L, audioExt.sampleTime + separateAudioShiftUs)
                             if (aPtsRaw > vPts) break
                             buffer.clear()
                             val aSz = readSampleSafe(audioExt, buffer) { newBuf -> buffer = newBuf }
@@ -1188,6 +1460,7 @@ object MediaMuxerHelper {
                         val vSz = readSampleSafe(vExt, buffer) { newBuf -> buffer = newBuf }
                         if (vSz < 0) break
                         if (vSz > 0) {
+                            val sampleIntendedPts = vPts
                             var writeVPts = vPts
                             if (forceMonotonicVideo && writeVPts <= lastWrittenVideoPts) {
                                 writeVPts = lastWrittenVideoPts + 1L
@@ -1214,6 +1487,7 @@ object MediaMuxerHelper {
                                 } else false
                             }
                             if (writtenOk) {
+                                intendedVideoPts.append(sampleIntendedPts)
                                 videoSamples++
                                 val prevWritten = lastWrittenVideoPts
                                 lastWrittenVideoPts = writeVPts
@@ -1246,7 +1520,7 @@ object MediaMuxerHelper {
                     val headerSkip = if (audioStripAdts) adtsHeaderLengthIfPresent(buffer, aSz) else 0
                     val finalASz = aSz - headerSkip
                     if (finalASz > 0) {
-                        var writeAPts = maxOf(0L, audioExt.sampleTime - aFirstPts) + 250_000L
+                        var writeAPts = maxOf(0L, audioExt.sampleTime + separateAudioShiftUs)
                         if (writeAPts <= lastAudioPts) writeAPts = lastAudioPts + 1L
                         lastAudioPts = writeAPts
                         buffer.position(headerSkip)
@@ -1266,7 +1540,13 @@ object MediaMuxerHelper {
 
             if (muxStarted && videoSamples > 0) {
                 muxer.stop()
-                RemuxResult(true, videoSamples, audioSamples)
+                RemuxResult(
+                    success = true,
+                    videoSamples = videoSamples,
+                    audioSamples = audioSamples,
+                    videoIntendedPtsUs = intendedVideoPts.toArray(),
+                    forceRepairCtts = forceMonotonicVideo
+                )
             } else {
                 RemuxResult(false, videoSamples, audioSamples)
             }
@@ -1360,7 +1640,8 @@ object MediaMuxerHelper {
                             initializedOffset = true
                             segAdjusted = true
                         } else if (!segAdjusted) {
-                            if ((rawTime + segOffset) + 200_000L < lastPts) {
+                            val candPts = rawTime + segOffset
+                            if (candPts + 200_000L < lastPts || candPts > lastPts + 15_000_000L) {
                                 segOffset = (lastPts + 21_333L) - rawTime
                             }
                             segAdjusted = true
@@ -2062,7 +2343,12 @@ object MediaMuxerHelper {
             onProgress = onProgress
         )
         return if (res.success && res.videoSamples > 0 && outMp4.exists() && outMp4.length() > 0L) {
-            moveMoovToFrontFastStart(outMp4, workDir)
+            moveMoovToFrontFastStart(
+                mp4File = outMp4,
+                workDir = workDir,
+                videoIntendedPtsUs = res.videoIntendedPtsUs,
+                forceRepairCtts = res.forceRepairCtts
+            )
             onProgress?.invoke(1f)
             outMp4 to "mp4"
         } else {
@@ -2189,10 +2475,12 @@ object MediaMuxerHelper {
                         (mime.startsWith("audio/") && (!hasPreferredEmbeddedAudio || i == preferredAudioTrackIndex))
                 }
                 if (include) {
-                    val setup = if (mime.startsWith("audio/") && outputFormat == MediaMuxer.OutputFormat.MUXER_OUTPUT_MPEG_4) {
-                        inspectAndSanitizeAudioFormat(inputFile, i, format)
-                    } else {
-                        TrackFormatSetup(format, stripAdtsHeader = false)
+                    val setup = when {
+                        mime.startsWith("audio/") && outputFormat == MediaMuxer.OutputFormat.MUXER_OUTPUT_MPEG_4 ->
+                            inspectAndSanitizeAudioFormat(inputFile, i, format)
+                        mime.startsWith("video/") && outputFormat == MediaMuxer.OutputFormat.MUXER_OUTPUT_MPEG_4 ->
+                            TrackFormatSetup(Mp4FormatAndTimingHelper.inspectAndSanitizeVideoFormat(format), stripAdtsHeader = false)
+                        else -> TrackFormatSetup(format, stripAdtsHeader = false)
                     }
                     val muxTrackIndex = addTrackWithSanitizedFallback(muxer, setup.format)
                     if (muxTrackIndex >= 0) {
@@ -2215,19 +2503,24 @@ object MediaMuxerHelper {
             var videoMore = videoTrackMap.isNotEmpty() && videoExtractor.sampleTrackIndex >= 0
             var audioMore = audioExtractor != null && audioTrackMap.isNotEmpty() && audioExtractor!!.sampleTrackIndex >= 0
 
-            val vFirstPts = if (videoMore) videoExtractor.sampleTime else -1L
-            val aFirstPts = if (audioMore) audioExtractor!!.sampleTime else -1L
-            val (videoBasePts, audioBasePts) = when {
-                vFirstPts >= 0L && aFirstPts >= 0L && kotlin.math.abs(vFirstPts - aFirstPts) > 2_000_000L ->
-                    maxOf(0L, vFirstPts - 250_000L) to maxOf(0L, aFirstPts - 250_000L)
-                vFirstPts > 400_000L && aFirstPts > 400_000L -> {
-                    val common = maxOf(0L, minOf(vFirstPts, aFirstPts) - 250_000L)
-                    common to common
-                }
-                vFirstPts > 400_000L && aFirstPts < 0L -> maxOf(0L, vFirstPts - 250_000L) to 0L
-                aFirstPts > 400_000L && vFirstPts < 0L -> 0L to maxOf(0L, aFirstPts - 250_000L)
-                else -> 0L to 0L
+            val primaryWindow = if (!audioOnly && outputFormat == MediaMuxer.OutputFormat.MUXER_OUTPUT_MPEG_4) {
+                peekStreamPtsWindow(inputFile, maxSamplesPerTrack = 18)
+            } else null
+            val sepAudioWindow = if (!audioOnly && audioExtractor != null && audioInputFile != null) {
+                peekStreamPtsWindow(audioInputFile, maxSamplesPerTrack = 12)
+            } else null
+
+            val vMinAnchor = primaryWindow?.minVideoPtsUs ?: if (videoMore) videoExtractor.sampleTime.takeIf { it >= 0L } else null
+            val aMinAnchor = when {
+                audioExtractor != null -> sepAudioWindow?.minAudioPtsUs ?: if (audioMore) audioExtractor!!.sampleTime.takeIf { it >= 0L } else null
+                !audioOnly -> primaryWindow?.minAudioPtsUs
+                else -> null
             }
+            val (initialVideoShiftUs, initialAudioShiftUs) = Mp4FormatAndTimingHelper.computeInitialTrackShifts(
+                vMinPtsUs = vMinAnchor,
+                aMinPtsUs = aMinAnchor,
+                targetAnchorUs = 250_000L
+            )
 
             muxer.start()
             var buffer = ByteBuffer.allocate(maxInputSize)
@@ -2269,22 +2562,41 @@ object MediaMuxerHelper {
 
             val trackMaxPts = LongArray(maxMuxTrackCount) { Long.MIN_VALUE }
             val trackLastWrittenPts = LongArray(maxMuxTrackCount) { -1L }
-            val trackDiscontinuityOffset = LongArray(maxMuxTrackCount) { 0L }
+            val trackShiftUs = LongArray(maxMuxTrackCount) { 0L }
             val trackForceMonotonic = BooleanArray(maxMuxTrackCount) { false }
+            for ((srcIdx, mIdx) in videoTrackMap) {
+                trackShiftUs[mIdx] = if (primaryIsVideo[srcIdx]) initialVideoShiftUs else initialAudioShiftUs
+            }
+            for ((_, mIdx) in audioTrackMap) {
+                trackShiftUs[mIdx] = initialAudioShiftUs
+            }
+            var pendingEmbeddedDiscEpochRaw = Long.MIN_VALUE
+            var pendingEmbeddedDiscShiftUs = 0L
+            var pendingEmbeddedDiscTriggerTrack = -1
+            val intendedVideoPts = Mp4FormatAndTimingHelper.LongArrayBuilder()
             val expectedTotalBytes = (inputFile.length() + (audioInputFile?.length() ?: 0L)).coerceAtLeast(1L)
             var writtenPayloadBytes = 0L
             var lastProgressReportMs = 0L
 
             while (videoMore || audioMore) {
-                val vNormTime = if (videoMore) maxOf(0L, videoExtractor.sampleTime - videoBasePts) else Long.MAX_VALUE
-                val aNormTime = if (audioMore) maxOf(0L, audioExtractor!!.sampleTime - audioBasePts) else Long.MAX_VALUE
+                val vAdjTime = if (videoMore) {
+                    val tr = videoExtractor.sampleTrackIndex
+                    val mIdx = if (tr in 0 until primaryMaxTrack) primaryMuxMap[tr] else -1
+                    val sh = if (mIdx >= 0) trackShiftUs[mIdx] else initialVideoShiftUs
+                    maxOf(0L, videoExtractor.sampleTime + sh)
+                } else Long.MAX_VALUE
+                val aAdjTime = if (audioMore) {
+                    val tr = audioExtractor!!.sampleTrackIndex
+                    val mIdx = if (tr in 0 until sepMaxTrack) sepMuxMap[tr] else -1
+                    val sh = if (mIdx >= 0) trackShiftUs[mIdx] else initialAudioShiftUs
+                    maxOf(0L, audioExtractor!!.sampleTime + sh)
+                } else Long.MAX_VALUE
                 val pickVideo = when {
-                    videoMore && audioMore -> vNormTime <= aNormTime
+                    videoMore && audioMore -> vAdjTime <= aAdjTime
                     videoMore -> true
                     else -> false
                 }
                 val activeExtractor = if (pickVideo) videoExtractor else audioExtractor!!
-                val basePts = if (pickVideo) videoBasePts else audioBasePts
 
                 val sampleTrack = activeExtractor.sampleTrackIndex
                 if (sampleTrack < 0) {
@@ -2314,18 +2626,40 @@ object MediaMuxerHelper {
                     val finalSize = sampleSize - headerSkip
                     if (finalSize > 0) {
                         val isVideoTrack = pickVideo && sampleTrack < primaryMaxTrack && primaryIsVideo[sampleTrack]
-                        val rawNorm = maxOf(0L, activeExtractor.sampleTime - basePts)
-                        var pts = rawNorm + trackDiscontinuityOffset[muxTrack]
+                        val rawSampleUs = maxOf(0L, activeExtractor.sampleTime)
+                        var pts = rawSampleUs + trackShiftUs[muxTrack]
                         val prevMax = trackMaxPts[muxTrack]
                         if (prevMax != Long.MIN_VALUE) {
                             val discBackwardLimit = if (isVideoTrack) 1_500_000L else 200_000L
                             if (pts + discBackwardLimit < prevMax || pts > prevMax + 15_000_000L) {
-                                val step = trackFrameDeltaUs[muxTrack].coerceIn(8_000L, 100_000L)
-                                trackDiscontinuityOffset[muxTrack] = (prevMax + step) - rawNorm
-                                pts = rawNorm + trackDiscontinuityOffset[muxTrack]
+                                if (audioExtractor == null &&
+                                    pendingEmbeddedDiscTriggerTrack >= 0 &&
+                                    pendingEmbeddedDiscTriggerTrack != muxTrack &&
+                                    kotlin.math.abs(rawSampleUs - pendingEmbeddedDiscEpochRaw) <= 2_000_000L &&
+                                    rawSampleUs + pendingEmbeddedDiscShiftUs > prevMax
+                                ) {
+                                    trackShiftUs[muxTrack] = pendingEmbeddedDiscShiftUs
+                                } else {
+                                    val anchor = if (audioExtractor == null) {
+                                        val globalPrevMax = trackMaxPts.filter { it != Long.MIN_VALUE }.maxOrNull() ?: prevMax
+                                        globalPrevMax + trackFrameDeltaUs[muxTrack].coerceIn(8_000L, 100_000L)
+                                    } else {
+                                        prevMax + trackFrameDeltaUs[muxTrack].coerceIn(8_000L, 100_000L)
+                                    }
+                                    val newShift = anchor - rawSampleUs
+                                    trackShiftUs[muxTrack] = newShift
+                                    if (audioExtractor == null) {
+                                        pendingEmbeddedDiscEpochRaw = rawSampleUs
+                                        pendingEmbeddedDiscShiftUs = newShift
+                                        pendingEmbeddedDiscTriggerTrack = muxTrack
+                                    }
+                                }
+                                pts = rawSampleUs + trackShiftUs[muxTrack]
                             }
                         }
+                        if (pts < 0L) pts = 0L
 
+                        val intendedPtsUs = pts
                         val lastWritten = trackLastWrittenPts[muxTrack]
                         if (!isVideoTrack || trackForceMonotonic[muxTrack]) {
                             if (pts <= lastWritten) {
@@ -2377,6 +2711,7 @@ object MediaMuxerHelper {
                             }
                             writtenPayloadBytes += finalSize
                             if (isVideoTrack) {
+                                intendedVideoPts.append(intendedPtsUs)
                                 videoSamples++
                             } else {
                                 audioSamples++
@@ -2385,7 +2720,7 @@ object MediaMuxerHelper {
                                 val now = System.currentTimeMillis()
                                 if (now - lastProgressReportMs >= 250L) {
                                     lastProgressReportMs = now
-                                    val curPtsUs = if (pickVideo && vNormTime != Long.MAX_VALUE) vNormTime else pts
+                                    val curPtsUs = if (pickVideo && vAdjTime != Long.MAX_VALUE) vAdjTime else pts
                                     val frac = if (totalDurationUs > 0L && curPtsUs > 0L) {
                                         (curPtsUs.toDouble() / totalDurationUs).toFloat().coerceIn(0f, 0.99f)
                                     } else {
@@ -2408,7 +2743,14 @@ object MediaMuxerHelper {
 
             muxer.stop()
             onProgress?.invoke(1f)
-            RemuxResult(true, videoSamples, audioSamples)
+            val anyForceMonotonic = primaryMuxMap.any { it >= 0 && trackForceMonotonic[it] }
+            RemuxResult(
+                success = true,
+                videoSamples = videoSamples,
+                audioSamples = audioSamples,
+                videoIntendedPtsUs = if (intendedVideoPts.size > 0) intendedVideoPts.toArray() else null,
+                forceRepairCtts = anyForceMonotonic
+            )
         } catch (_: Exception) {
             RemuxResult(false, videoSamples, audioSamples)
         } finally {
@@ -2625,7 +2967,12 @@ object MediaMuxerHelper {
         )
         return if (res.success && res.videoSamples > 0 && outMp4.exists() && outMp4.length() > 0L) {
             if (tsSource == cleanTs) cleanTs.delete()
-            moveMoovToFrontFastStart(outMp4, workDir)
+            moveMoovToFrontFastStart(
+                mp4File = outMp4,
+                workDir = workDir,
+                videoIntendedPtsUs = res.videoIntendedPtsUs,
+                forceRepairCtts = res.forceRepairCtts
+            )
             outMp4 to "mp4"
         } else {
             outMp4.delete()
@@ -2729,6 +3076,8 @@ object MediaMuxerHelper {
     fun moveMoovToFrontFastStart(
         mp4File: File,
         workDir: File = mp4File.parentFile ?: mp4File,
+        videoIntendedPtsUs: LongArray? = null,
+        forceRepairCtts: Boolean = false,
         onProgress: ((Float) -> Unit)? = null
     ): Boolean {
         if (!mp4File.exists() || mp4File.length() < 32L) return false
@@ -2803,7 +3152,9 @@ object MediaMuxerHelper {
             moovBytes = moovBytes,
             moovHeaderSize = moov.headerSize.toInt(),
             ftypLen = ftypBytes.size.toLong(),
-            oldMdatStart = mdat.startOffset
+            oldMdatStart = mdat.startOffset,
+            videoIntendedPtsUs = videoIntendedPtsUs,
+            forceRepairCtts = forceRepairCtts
         ) ?: return false
 
         val expectedSize = ftypBytes.size.toLong() + patchedMoov.size.toLong() + mdat.totalSize
@@ -2873,24 +3224,35 @@ object MediaMuxerHelper {
         moovBytes: ByteArray,
         moovHeaderSize: Int,
         ftypLen: Long,
-        oldMdatStart: Long
+        oldMdatStart: Long,
+        videoIntendedPtsUs: LongArray? = null,
+        forceRepairCtts: Boolean = false
     ): ByteArray? {
         if (moovHeaderSize !in setOf(8, 16) || moovBytes.size <= moovHeaderSize) return null
+        val timingRepairedChildren = Mp4FormatAndTimingHelper.repairVideoTimingInMoovIfNeeded(
+            moovChildrenBytes = moovBytes.copyOfRange(moovHeaderSize, moovBytes.size),
+            videoIntendedPtsUs = videoIntendedPtsUs,
+            forceRepairCtts = forceRepairCtts
+        )
+        val workingChildrenData = timingRepairedChildren
+        val workingStart = 0
+        val workingEnd = workingChildrenData.size
+
         val stats = longArrayOf(-1L, 0L) // [0]=maxStcoOffset, [1]=totalUpgradeDelta
-        if (!scanMoovStcoOffsets(moovBytes, moovHeaderSize, moovBytes.size, depth = 0, stats = stats)) {
+        if (!scanMoovStcoOffsets(workingChildrenData, workingStart, workingEnd, depth = 0, stats = stats)) {
             return null
         }
         val maxStco = stats[0]
         val maxUpgradeDelta = stats[1]
-        val rawMoovChildrenSize = (moovBytes.size - moovHeaderSize).toLong()
+        val rawMoovChildrenSize = workingEnd.toLong()
         val tentativeNewMoovSize = 8L + rawMoovChildrenSize + maxUpgradeDelta
         val tentativeShift = (ftypLen + tentativeNewMoovSize) - oldMdatStart
         val upgradeStcoToCo64 = maxStco >= 0L && (maxStco + tentativeShift) > 0xFFFFFFFFL
 
         val newChildrenSize = computeMoovChildrenSize(
-            data = moovBytes,
-            start = moovHeaderSize,
-            end = moovBytes.size,
+            data = workingChildrenData,
+            start = workingStart,
+            end = workingEnd,
             depth = 0,
             upgradeStcoToCo64 = upgradeStcoToCo64
         )
@@ -2900,9 +3262,9 @@ object MediaMuxerHelper {
 
         val childrenOut = java.io.ByteArrayOutputStream(newChildrenSize.toInt())
         if (!writeRewrittenMoovChildren(
-                data = moovBytes,
-                start = moovHeaderSize,
-                end = moovBytes.size,
+                data = workingChildrenData,
+                start = workingStart,
+                end = workingEnd,
                 depth = 0,
                 shiftDelta = exactShift,
                 upgradeStcoToCo64 = upgradeStcoToCo64,

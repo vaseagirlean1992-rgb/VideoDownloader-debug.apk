@@ -103,7 +103,8 @@ data class HlsSegment(
     val byteRangeLength: Long? = null,
     val initByteRangeStart: Long? = null,
     val initByteRangeLength: Long? = null,
-    val sequenceNumber: Int = 0
+    val sequenceNumber: Int = 0,
+    val discontinuitySequence: Int = 0
 )
 
 sealed class ParsedPlaylist {
@@ -999,7 +1000,8 @@ class MediaStreamParser(private val client: OkHttpClient) {
         val url: String,
         val durationSec: Double,
         val brStart: Long?,
-        val brLen: Long?
+        val brLen: Long?,
+        val discSeq: Int = 0
     )
 
     private data class HlsMediaPlaylistMeasurement(
@@ -1062,10 +1064,18 @@ class MediaStreamParser(private val client: OkHttpClient) {
         var nextContiguousOffset = 0L
         var lastSegRawUrl = ""
         var totalDurationSec = 0.0
+        var currentDiscSeq = 0
         val segmentEntries = mutableListOf<HlsSegEntry>()
 
         for (line in lines) {
             when {
+                line.startsWith("#EXT-X-DISCONTINUITY-SEQUENCE:") -> {
+                    currentDiscSeq = line.removePrefix("#EXT-X-DISCONTINUITY-SEQUENCE:")
+                        .trim().toIntOrNull() ?: currentDiscSeq
+                }
+                line == "#EXT-X-DISCONTINUITY" || line.startsWith("#EXT-X-DISCONTINUITY:") -> {
+                    currentDiscSeq++
+                }
                 line.startsWith("#EXT-X-KEY:") -> {
                     val m = Regex("METHOD=([^,]+)").find(line)?.groupValues?.getOrNull(1)?.uppercase()
                     keyMethod = m
@@ -1110,7 +1120,7 @@ class MediaStreamParser(private val client: OkHttpClient) {
                     if (br != null) {
                         nextContiguousOffset = br.first + br.second
                     }
-                    segmentEntries.add(HlsSegEntry(segResolved, pendingDur, br?.first, br?.second))
+                    segmentEntries.add(HlsSegEntry(segResolved, pendingDur, br?.first, br?.second, currentDiscSeq))
                     totalDurationSec += pendingDur
                     if (segmentEntries.size == 1) {
                         if (height == 0) height = inferHeightFromUrl(segResolved)
@@ -1193,9 +1203,11 @@ class MediaStreamParser(private val client: OkHttpClient) {
             estimatedTotalBytes = ((knownBandwidthBps * totalDurationSec) / 8.0).toLong()
         }
 
+        val dominantGroupSegs = segmentEntries.groupBy { it.discSeq }
+            .maxByOrNull { (_, segs) -> segs.size }?.value ?: segmentEntries
         val probeTargetSeg = when {
-            segmentEntries.size >= 4 -> segmentEntries[segmentEntries.size / 2]
-            else -> segmentEntries.firstOrNull()
+            dominantGroupSegs.size >= 4 -> dominantGroupSegs[dominantGroupSegs.size / 2]
+            else -> dominantGroupSegs.firstOrNull()
         }
 
         return HlsMediaPlaylistMeasurement(
@@ -2794,6 +2806,7 @@ class MediaStreamParser(private val client: OkHttpClient) {
         var initByteRangeStart: Long? = null
         var initByteRangeLength: Long? = null
         var mediaSequence = 0
+        var discontinuitySequence = 0
         var pendingDuration = 0.0
         var pendingByteRange: Pair<Long, Long>? = null
         var nextContiguousOffset = 0L
@@ -2806,6 +2819,16 @@ class MediaStreamParser(private val client: OkHttpClient) {
                     mediaSequence = line.removePrefix("#EXT-X-MEDIA-SEQUENCE:")
                         .trim()
                         .toIntOrNull() ?: 0
+                }
+
+                line.startsWith("#EXT-X-DISCONTINUITY-SEQUENCE:") -> {
+                    discontinuitySequence = line.removePrefix("#EXT-X-DISCONTINUITY-SEQUENCE:")
+                        .trim()
+                        .toIntOrNull() ?: discontinuitySequence
+                }
+
+                line == "#EXT-X-DISCONTINUITY" || line.startsWith("#EXT-X-DISCONTINUITY:") -> {
+                    discontinuitySequence++
                 }
 
                 line.startsWith("#EXT-X-KEY:") -> {
@@ -2870,7 +2893,8 @@ class MediaStreamParser(private val client: OkHttpClient) {
                             byteRangeLength = br?.second,
                             initByteRangeStart = initByteRangeStart,
                             initByteRangeLength = initByteRangeLength,
-                            sequenceNumber = mediaSequence + segments.size
+                            sequenceNumber = mediaSequence + segments.size,
+                            discontinuitySequence = discontinuitySequence
                         )
                     )
                     pendingDuration = 0.0

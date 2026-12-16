@@ -951,5 +951,285 @@ class MediaStreamParserBehaviorTest {
         assertEquals(4096L + shiftCo64, readInt64At(patchedCo64, co64Pos + 16))
         assertEquals(over4GbOffset + shiftCo64, readInt64At(patchedCo64, co64Pos + 24))
     }
+
+    @Test
+    fun parseHlsPlaylistText_parsesDiscontinuityAndSequenceTags() {
+        val m3u8 = """
+            #EXTM3U
+            #EXT-X-VERSION:3
+            #EXT-X-TARGETDURATION:6
+            #EXT-X-DISCONTINUITY-SEQUENCE:2
+            #EXTINF:5.0,
+            https://cdn.example.com/ad_0.ts
+            #EXT-X-DISCONTINUITY
+            #EXTINF:6.0,
+            https://cdn.example.com/main_0.ts
+            #EXTINF:6.0,
+            https://cdn.example.com/main_1.ts
+            #EXT-X-DISCONTINUITY
+            #EXTINF:4.0,
+            https://cdn.example.com/outro_0.ts
+        """.trimIndent()
+
+        val parsed = parser.parseHlsPlaylistText("https://cdn.example.com/playlist.m3u8", m3u8)
+        assertTrue(parsed is ParsedPlaylist.HlsMedia)
+        val segs = (parsed as ParsedPlaylist.HlsMedia).segments
+        assertEquals(4, segs.size)
+        assertEquals(2, segs[0].discontinuitySequence)
+        assertEquals(3, segs[1].discontinuitySequence)
+        assertEquals(3, segs[2].discontinuitySequence)
+        assertEquals(4, segs[3].discontinuitySequence)
+    }
+
+    @Test
+    fun mp4FormatHelper_parsesH264SpsCropAndSanitizesVideoFormat() {
+        class BitWriter {
+            private val bytes = java.io.ByteArrayOutputStream()
+            private var cur = 0
+            private var bitCount = 0
+
+            fun writeBit(b: Int) {
+                cur = (cur shl 1) or (b and 1)
+                bitCount++
+                if (bitCount == 8) {
+                    bytes.write(cur)
+                    cur = 0
+                    bitCount = 0
+                }
+            }
+
+            fun writeBits(v: Int, count: Int) {
+                for (i in (count - 1) downTo 0) {
+                    writeBit((v ushr i) and 1)
+                }
+            }
+
+            fun writeUe(v: Int) {
+                val codeNum = v + 1
+                val bits = 32 - Integer.numberOfLeadingZeros(codeNum)
+                for (i in 0 until (bits - 1)) writeBit(0)
+                writeBits(codeNum, bits)
+            }
+
+            fun finishWithRbspTrailing(): ByteArray {
+                writeBit(1)
+                while (bitCount != 0) writeBit(0)
+                return bytes.toByteArray()
+            }
+        }
+
+        fun buildSpsNal(
+            profileIdc: Int,
+            mbWidthMinus1: Int,
+            mbHeightMinus1: Int,
+            cropTopUnits: Int,
+            cropBottomUnits: Int
+        ): ByteArray {
+            val bw = BitWriter()
+            bw.writeBits(0x67, 8) // nal_unit_type = 7 (SPS)
+            bw.writeBits(profileIdc, 8)
+            bw.writeBits(0x00, 8) // constraint flags
+            bw.writeBits(40, 8) // level 4.0
+            bw.writeUe(0) // seq_parameter_set_id
+            if (profileIdc == 100) {
+                bw.writeUe(1) // chroma_format_idc = 1 (4:2:0)
+                bw.writeUe(0) // bit_depth_luma_minus8
+                bw.writeUe(0) // bit_depth_chroma_minus8
+                bw.writeBit(0) // qpprime_y_zero_transform_bypass_flag
+                bw.writeBit(0) // seq_scaling_matrix_present_flag
+            }
+            bw.writeUe(0) // log2_max_frame_num_minus4
+            bw.writeUe(0) // pic_order_cnt_type
+            bw.writeUe(4) // log2_max_pic_order_cnt_lsb_minus4
+            bw.writeUe(4) // max_num_ref_frames
+            bw.writeBit(0) // gaps_in_frame_num_value_allowed_flag
+            bw.writeUe(mbWidthMinus1)
+            bw.writeUe(mbHeightMinus1)
+            bw.writeBit(1) // frame_mbs_only_flag
+            bw.writeBit(1) // direct_8x8_inference_flag
+            val hasCrop = cropTopUnits > 0 || cropBottomUnits > 0
+            bw.writeBit(if (hasCrop) 1 else 0)
+            if (hasCrop) {
+                bw.writeUe(0) // left
+                bw.writeUe(0) // right
+                bw.writeUe(cropTopUnits)
+                bw.writeUe(cropBottomUnits)
+            }
+            bw.writeBit(0) // vui_parameters_present_flag
+            return bw.finishWithRbspTrailing()
+        }
+
+        // 1920x804 CinemaScope encoded inside 1920x816 coded MBs (bottom crop 6 * 2 = 12px)
+        val spsBottomCrop = buildSpsNal(profileIdc = 100, mbWidthMinus1 = 119, mbHeightMinus1 = 50, cropTopUnits = 0, cropBottomUnits = 6)
+        val annexB = byteArrayOf(0, 0, 0, 1) + spsBottomCrop
+        val parsedAnnexB = com.example.download.Mp4FormatAndTimingHelper.parseH264SpsCropInfo(annexB)
+        assertTrue(parsedAnnexB != null)
+        assertEquals(1920, parsedAnnexB!!.codedWidth)
+        assertEquals(816, parsedAnnexB.codedHeight)
+        assertEquals(1920, parsedAnnexB.croppedWidth)
+        assertEquals(804, parsedAnnexB.croppedHeight)
+        assertEquals(12, parsedAnnexB.cropBottomPx)
+
+        // Wrap same SPS in avcC record and verify identical result
+        val avcC = byteArrayOf(
+            0x01, 0x64, 0x00, 0x28, 0xFF.toByte(), 0xE1.toByte(),
+            ((spsBottomCrop.size ushr 8) and 0xFF).toByte(),
+            (spsBottomCrop.size and 0xFF).toByte()
+        ) + spsBottomCrop
+        val parsedAvcC = com.example.download.Mp4FormatAndTimingHelper.parseH264SpsCropInfo(avcC)
+        assertEquals(parsedAnnexB, parsedAvcC)
+
+        // 1920x804 with TOP crop = 12px (cropTopUnits = 6) — top-edge padding scenario
+        val spsTopCrop = buildSpsNal(profileIdc = 100, mbWidthMinus1 = 119, mbHeightMinus1 = 50, cropTopUnits = 6, cropBottomUnits = 0)
+        val parsedTop = com.example.download.Mp4FormatAndTimingHelper.parseH264SpsCropInfo(spsTopCrop)!!
+        assertEquals(1920, parsedTop.croppedWidth)
+        assertEquals(804, parsedTop.croppedHeight)
+        assertEquals(12, parsedTop.cropTopPx)
+        assertEquals(0, parsedTop.cropBottomPx)
+
+        // MediaFormat sanitization fixes coded 816 height + strips raw crop/stride & stale coded display-height
+        val rawFmt = android.media.MediaFormat.createVideoFormat(android.media.MediaFormat.MIMETYPE_VIDEO_AVC, 1920, 816).apply {
+            setByteBuffer("csd-0", java.nio.ByteBuffer.wrap(annexB))
+            setInteger("crop-left", 0)
+            setInteger("crop-top", 12)
+            setInteger("crop-right", 1919)
+            setInteger("crop-bottom", 815)
+            setInteger("stride", 1920)
+            setInteger("slice-height", 816)
+            setInteger("display-width", 1920)
+            setInteger("display-height", 816)
+        }
+        val cleanFmt = com.example.download.Mp4FormatAndTimingHelper.inspectAndSanitizeVideoFormat(rawFmt)
+        assertEquals(1920, cleanFmt.getInteger(android.media.MediaFormat.KEY_WIDTH))
+        assertEquals(804, cleanFmt.getInteger(android.media.MediaFormat.KEY_HEIGHT))
+        assertTrue(!cleanFmt.containsKey("crop-top"))
+        assertTrue(!cleanFmt.containsKey("stride"))
+        assertTrue(!cleanFmt.containsKey("slice-height"))
+        assertTrue(!cleanFmt.containsKey("display-height"))
+    }
+
+    @Test
+    fun mp4FormatHelper_computeInitialTrackShifts_alignsBFrameAndLeadAudioWithoutClamping() {
+        // Shared clock within 2s: B-frame min video = 1_166_667us, audio = 1_120_000us (I-frame was 1_250_000us)
+        val (vShiftShared, aShiftShared) = com.example.download.Mp4FormatAndTimingHelper.computeInitialTrackShifts(
+            vMinPtsUs = 1_166_667L,
+            aMinPtsUs = 1_120_000L
+        )
+        assertEquals(aShiftShared, vShiftShared)
+        assertEquals(250_000L, 1_120_000L + aShiftShared)
+        assertEquals(296_667L, 1_166_667L + vShiftShared)
+
+        // Separate timeline origins > 2s apart: align both independently to 250_000us
+        val (vShiftIndep, aShiftIndep) = com.example.download.Mp4FormatAndTimingHelper.computeInitialTrackShifts(
+            vMinPtsUs = 10_000_000L,
+            aMinPtsUs = 500_000L
+        )
+        assertEquals(250_000L, 10_000_000L + vShiftIndep)
+        assertEquals(250_000L, 500_000L + aShiftIndep)
+    }
+
+    @Test
+    fun mp4FormatHelper_repairVideoTimingInMoovIfNeeded_reconstructsExactCttsAndEdts() {
+        fun be32(v: Long): ByteArray = byteArrayOf(
+            ((v ushr 24) and 0xFF).toByte(),
+            ((v ushr 16) and 0xFF).toByte(),
+            ((v ushr 8) and 0xFF).toByte(),
+            (v and 0xFF).toByte()
+        )
+        fun mp4Box(type: String, payload: ByteArray): ByteArray {
+            return be32(8L + payload.size) + type.toByteArray(Charsets.US_ASCII) + payload
+        }
+        fun readU32(b: ByteArray, off: Int): Long =
+            ((b[off].toLong() and 0xFF) shl 24) or
+                ((b[off + 1].toLong() and 0xFF) shl 16) or
+                ((b[off + 2].toLong() and 0xFF) shl 8) or
+                (b[off + 3].toLong() and 0xFF)
+
+        // 8 samples in decode order (24fps -> ~41,667us per frame) with B-frame pyramid reordering
+        val intendedPtsUs = longArrayOf(
+            250_000L, // I0 (display 0)
+            416_667L, // P4 (display 4)
+            333_333L, // B2 (display 2)
+            291_667L, // B1 (display 1)
+            375_000L, // B3 (display 3)
+            583_333L, // P8 (display 8)
+            500_000L, // B6 (display 6)
+            458_333L  // B5 (display 5)
+        )
+
+        val mvhd = mp4Box("mvhd", ByteArray(12) + be32(1000L) + be32(500L) + ByteArray(80))
+        val tkhd = mp4Box("tkhd", ByteArray(20) + be32(500L) + ByteArray(60))
+        val hdlr = mp4Box("hdlr", ByteArray(8) + "vide".toByteArray(Charsets.US_ASCII) + ByteArray(12))
+        val mdhd = mp4Box("mdhd", ByteArray(12) + be32(90000L) + be32(30000L) + ByteArray(4))
+        val clampedStts = mp4Box("stts", ByteArray(4) + be32(1L) + be32(8L) + be32(1L))
+        val stsz = mp4Box("stsz", ByteArray(8) + be32(8L) + ByteArray(8 * 4))
+        val stco = mp4Box("stco", ByteArray(4) + be32(1L) + be32(1024L))
+        val stbl = mp4Box("stbl", clampedStts + stsz + stco)
+        val minf = mp4Box("minf", stbl)
+        val mdia = mp4Box("mdia", mdhd + hdlr + minf)
+        val trak = mp4Box("trak", tkhd + mdia)
+        val moov = mp4Box("moov", mvhd + trak)
+
+        val patched = com.example.download.MediaMuxerHelper.transformMoovForFastStart(
+            moovBytes = moov,
+            moovHeaderSize = 8,
+            ftypLen = 28L,
+            oldMdatStart = 64L,
+            videoIntendedPtsUs = intendedPtsUs,
+            forceRepairCtts = true
+        )!!
+
+        // Locate ctts, stts, and elst in the patched moov
+        val patchedIso = String(patched, Charsets.ISO_8859_1)
+        val sttsIdx = patchedIso.indexOf("stts") - 4
+        val cttsIdx = patchedIso.indexOf("ctts") - 4
+        val elstIdx = patchedIso.indexOf("elst") - 4
+        assertTrue("Expected stts box", sttsIdx > 0)
+        assertTrue("Expected ctts box", cttsIdx > 0)
+        assertTrue("Expected elst box", elstIdx > 0)
+
+        // Expand stts -> per-sample DTS in 90kHz ticks
+        val sttsCount = readU32(patched, sttsIdx + 12).toInt()
+        val dtsTicks = ArrayList<Long>()
+        var curDts = 0L
+        for (i in 0 until sttsCount) {
+            val cnt = readU32(patched, sttsIdx + 16 + i * 8)
+            val delta = readU32(patched, sttsIdx + 20 + i * 8)
+            assertTrue(delta > 0L)
+            repeat(cnt.toInt()) {
+                dtsTicks.add(curDts)
+                curDts += delta
+            }
+        }
+        assertEquals(8, dtsTicks.size)
+
+        // Expand ctts -> per-sample unsigned offset
+        val cttsCount = readU32(patched, cttsIdx + 12).toInt()
+        val cttsOffsets = ArrayList<Long>()
+        for (i in 0 until cttsCount) {
+            val cnt = readU32(patched, cttsIdx + 16 + i * 8)
+            val off = readU32(patched, cttsIdx + 20 + i * 8)
+            repeat(cnt.toInt()) {
+                cttsOffsets.add(off)
+            }
+        }
+        assertEquals(8, cttsOffsets.size)
+
+        // Read elst media_time (mdhd 90kHz ticks)
+        val elstMediaTime = readU32(patched, elstIdx + 20)
+
+        val originUs = intendedPtsUs.min()
+        for (i in 0 until 8) {
+            val reconstructedPtsUs = ((dtsTicks[i] + cttsOffsets[i] - elstMediaTime) * 1_000_000.0) / 90_000.0
+            val expectedRelativeUs = (intendedPtsUs[i] - originUs).toDouble()
+            assertEquals(
+                "Sample $i PTS mismatch",
+                expectedRelativeUs,
+                reconstructedPtsUs,
+                50.0
+            )
+        }
+    }
 }
+
 

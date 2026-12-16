@@ -625,6 +625,8 @@ class DownloadEngine(
                     audioSegmentFiles = audioSegmentFiles,
                     audioInitSegmentFile = audInitFile,
                     directAudioFile = directAudioFile,
+                    segmentDiscontinuities = parsed.segments.map { it.discontinuitySequence },
+                    audioDiscontinuities = audioSegs.map { it.discontinuitySequence },
                     onProgress = { f -> muxReporter.report(f * 0.78f) }
                 )
 
@@ -1086,7 +1088,8 @@ class DownloadEngine(
                         segmentFiles = segFiles,
                         initSegmentFile = initFile,
                         workDir = workDir,
-                        wantAudioOnly = true
+                        wantAudioOnly = true,
+                        segmentDiscontinuities = parsed.segments.map { it.discontinuitySequence }
                     )
                     mergedAudio.takeIf { it.exists() && it.length() > 0L }
                 }
