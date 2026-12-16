@@ -9,7 +9,12 @@ import okhttp3.OkHttpClient
 import okhttp3.Protocol
 import okhttp3.Response
 import okhttp3.ResponseBody.Companion.toResponseBody
+import org.junit.Assert.assertArrayEquals
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNotNull
+import org.junit.Assert.assertNull
+import org.junit.Assert.assertSame
 import org.junit.Assert.assertTrue
 import org.junit.Test
 import org.junit.runner.RunWith
@@ -1425,6 +1430,174 @@ class MediaStreamParserBehaviorTest {
             val (dc, dOut) = runTool(ffmpeg.absolutePath, "-v", "error", "-i", outFile.absolutePath, "-f", "null", "-")
             assertEquals("Decode errors found: $dOut", 0, dc)
             assertTrue("Expected clean stderr from decode, got: $dOut", dOut.isBlank())
+        } finally {
+            workDir.deleteRecursively()
+        }
+    }
+
+    @Test
+    fun media3Remuxer_sanitizeAnnexBToAvcc_inPlace4ByteAndCopy3ByteWithFillerStrip() {
+        // 1) Pure 4-byte start codes (SPS + IDR) -> rewritten IN-PLACE with zero allocation
+        val fourByte = byteArrayOf(
+            0, 0, 0, 1, 0x67, 0x42, 0x00, 0x1E,
+            0, 0, 0, 1, 0x65, 0x11, 0x22, 0x33, 0x44
+        )
+        val res4 = com.example.download.Media3Remuxer.sanitizeAnnexBToAvcc(fourByte, "video/avc")
+        assertNotNull(res4)
+        assertSame("Expected zero-copy in-place rewrite for 4-byte start codes", fourByte, res4!!.first)
+        assertEquals(androidx.media3.common.C.BUFFER_FLAG_KEY_FRAME, res4.second)
+        assertArrayEquals(
+            byteArrayOf(
+                0, 0, 0, 4, 0x67, 0x42, 0x00, 0x1E,
+                0, 0, 0, 5, 0x65, 0x11, 0x22, 0x33, 0x44
+            ),
+            res4.first
+        )
+
+        // 2) Mixed 3-byte start code + H.264 Filler NAL (0x0C) + non-IDR slice (0x41)
+        val mixed = byteArrayOf(
+            0, 0, 1, 0x0C, 0xFF.toByte(), 0x80.toByte(),
+            0, 0, 1, 0x41, 0x9A.toByte(), 0x02
+        )
+        val resMixed = com.example.download.Media3Remuxer.sanitizeAnnexBToAvcc(mixed, "video/avc")
+        assertNotNull(resMixed)
+        assertEquals(0, resMixed!!.second)
+        assertArrayEquals(
+            byteArrayOf(0, 0, 0, 3, 0x41, 0x9A.toByte(), 0x02),
+            resMixed.first
+        )
+
+        // 3) HEVC IRAP (BLA_W_LP = 16 -> 0x20) + FD_NUT (38 -> 0x4C) stripped
+        val hevc = byteArrayOf(
+            0, 0, 0, 1, 0x4C, 0x01, 0xFF.toByte(),
+            0, 0, 1, 0x20, 0x01, 0xAA.toByte(), 0xBB.toByte()
+        )
+        val resHevc = com.example.download.Media3Remuxer.sanitizeAnnexBToAvcc(hevc, "video/hevc")
+        assertNotNull(resHevc)
+        assertEquals(androidx.media3.common.C.BUFFER_FLAG_KEY_FRAME, resHevc!!.second)
+        assertArrayEquals(
+            byteArrayOf(0, 0, 0, 4, 0x20, 0x01, 0xAA.toByte(), 0xBB.toByte()),
+            resHevc.first
+        )
+
+        // 4) Filler-only sample returns null
+        val fillerOnly = byteArrayOf(0, 0, 0, 1, 0x0C, 0xFF.toByte(), 0x80.toByte())
+        assertNull(com.example.download.Media3Remuxer.sanitizeAnnexBToAvcc(fillerOnly, "video/avc"))
+    }
+
+    @Test
+    fun media3Remuxer_inPlaceMoovRelocation_handlesRemainderExactFitAndOverflow() {
+        fun makeBox(type: String, payloadSize: Int, fill: Byte): ByteArray {
+            val total = 8 + payloadSize
+            val b = ByteArray(total) { fill }
+            b[0] = (total ushr 24).toByte()
+            b[1] = (total ushr 16).toByte()
+            b[2] = (total ushr 8).toByte()
+            b[3] = total.toByte()
+            for (i in 0 until 4) b[4 + i] = type[i].code.toByte()
+            return b
+        }
+
+        val dir = java.nio.file.Files.createTempDirectory("m3_moov_reloc").toFile()
+        try {
+            // Case 1: free (64) > moov (24) with remainder 40 >= 8
+            val f1 = java.io.File(dir, "rem.mp4")
+            val ftyp = makeBox("ftyp", 12, 1)
+            val free64 = makeBox("free", 56, 0)
+            val mdat = makeBox("mdat", 100, 7)
+            val moov24 = makeBox("moov", 16, 9)
+            f1.writeBytes(ftyp + free64 + mdat + moov24)
+            assertTrue(com.example.download.Media3Remuxer.tryMoveMoovIntoLeadingFreeBoxInPlace(f1))
+            val out1 = f1.readBytes()
+            assertEquals(ftyp.size + free64.size + mdat.size, out1.size)
+            assertEquals("moov", String(out1, ftyp.size + 4, 4, Charsets.US_ASCII))
+            assertEquals("free", String(out1, ftyp.size + moov24.size + 4, 4, Charsets.US_ASCII))
+            val remSize = ((out1[ftyp.size + moov24.size].toInt() and 0xFF) shl 24) or
+                ((out1[ftyp.size + moov24.size + 1].toInt() and 0xFF) shl 16) or
+                ((out1[ftyp.size + moov24.size + 2].toInt() and 0xFF) shl 8) or
+                (out1[ftyp.size + moov24.size + 3].toInt() and 0xFF)
+            assertEquals(40, remSize)
+            assertEquals("mdat", String(out1, ftyp.size + free64.size + 4, 4, Charsets.US_ASCII))
+
+            // Case 2: exact fit free (24) == moov (24)
+            val f2 = java.io.File(dir, "exact.mp4")
+            val free24 = makeBox("free", 16, 0)
+            f2.writeBytes(ftyp + free24 + mdat + moov24)
+            assertTrue(com.example.download.Media3Remuxer.tryMoveMoovIntoLeadingFreeBoxInPlace(f2))
+            val out2 = f2.readBytes()
+            assertEquals(ftyp.size + free24.size + mdat.size, out2.size)
+            assertEquals("moov", String(out2, ftyp.size + 4, 4, Charsets.US_ASCII))
+            assertEquals("mdat", String(out2, ftyp.size + moov24.size + 4, 4, Charsets.US_ASCII))
+
+            // Case 3: overflow free (16) < moov (24) -> returns false, leaves file untouched
+            val f3 = java.io.File(dir, "overflow.mp4")
+            val free16 = makeBox("free", 8, 0)
+            val orig3 = ftyp + free16 + mdat + moov24
+            f3.writeBytes(orig3)
+            assertFalse(com.example.download.Media3Remuxer.tryMoveMoovIntoLeadingFreeBoxInPlace(f3))
+            assertArrayEquals(orig3, f3.readBytes())
+        } finally {
+            dir.deleteRecursively()
+        }
+    }
+
+    @Test
+    fun media3Remuxer_multiSegment60sHlsTs_remuxesFastAndStreamable() {
+        val ffmpeg = java.io.File("/usr/bin/ffmpeg")
+        val ffprobe = java.io.File("/usr/bin/ffprobe")
+        org.junit.Assume.assumeTrue(ffmpeg.exists() && ffprobe.exists())
+
+        val workDir = java.nio.file.Files.createTempDirectory("m3_perf_test").toFile()
+        try {
+            val playlist = java.io.File(workDir, "prog.m3u8")
+            val (ec, eOut) = runTool(
+                ffmpeg.absolutePath, "-y",
+                "-f", "lavfi", "-i", "color=c=blue:s=320x180:r=24:d=60",
+                "-f", "lavfi", "-i", "sine=frequency=440:sample_rate=48000:duration=60",
+                "-c:v", "libx264", "-preset", "ultrafast", "-bf", "2", "-g", "48", "-pix_fmt", "yuv420p",
+                "-c:a", "aac", "-b:a", "64k",
+                "-f", "hls", "-hls_time", "2", "-hls_list_size", "0",
+                "-hls_segment_filename", java.io.File(workDir, "seg_%03d.ts").absolutePath,
+                playlist.absolutePath
+            )
+            assertEquals("ffmpeg hls encode failed: $eOut", 0, ec)
+            val segs = workDir.listFiles { f -> f.name.startsWith("seg_") && f.name.endsWith(".ts") }
+                ?.sortedBy { it.name }
+                .orEmpty()
+            assertTrue("Expected ~30 segments, got ${segs.size}", segs.size >= 25)
+
+            val outMp4 = java.io.File(workDir, "out_60s.mp4")
+            val startNs = System.nanoTime()
+            val stats = com.example.download.Media3Remuxer.remuxTsSegmentsToMp4(
+                segmentFiles = segs,
+                outputMp4 = outMp4,
+                includeEmbeddedAudio = true
+            )
+            val elapsedMs = (System.nanoTime() - startNs) / 1_000_000L
+            assertTrue("Remux failed: $stats", stats.success)
+            assertTrue("Expected >= 1400 video frames, got ${stats.videoSamples}", stats.videoSamples >= 1400)
+            assertTrue("Expected >= 2700 audio frames, got ${stats.audioSamples}", stats.audioSamples >= 2700)
+            assertTrue("60s remux took too long: ${elapsedMs}ms", elapsedMs < 15_000L)
+
+            // Verify moov sits right after ftyp (relocated in-place before mdat)
+            val head = outMp4.inputStream().use { it.readNBytes(64) }
+            assertEquals("ftyp", String(head, 4, 4, Charsets.US_ASCII))
+            val ftypSize = ((head[0].toInt() and 0xFF) shl 24) or
+                ((head[1].toInt() and 0xFF) shl 16) or
+                ((head[2].toInt() and 0xFF) shl 8) or
+                (head[3].toInt() and 0xFF)
+            assertEquals("Expected moov immediately after ftyp", "moov", String(head, ftypSize + 4, 4, Charsets.US_ASCII))
+
+            val (pc, pOut) = runTool(
+                ffprobe.absolutePath, "-v", "error",
+                "-show_entries", "stream=codec_type,duration",
+                "-of", "default=noprint_wrappers=1",
+                outMp4.absolutePath
+            )
+            assertEquals("ffprobe failed: $pOut", 0, pc)
+            val durations = Regex("duration=([0-9.]+)").findAll(pOut).map { it.groupValues[1].toDouble() }.toList()
+            assertEquals("Expected 2 tracks:\n$pOut", 2, durations.size)
+            assertTrue("A/V drift too high on 60s stream: $durations", kotlin.math.abs(durations[0] - durations[1]) < 0.15)
         } finally {
             workDir.deleteRecursively()
         }

@@ -61,10 +61,18 @@ internal object Media3Remuxer {
         val length: Long
     )
 
+    private enum class ExtractorKind {
+        FMP4, MP4, TS, ADTS, MP3
+    }
+
     /**
-     * Zero-copy DataReader over one or more physical file slices with full seek support.
+     * Zero-copy DataReader over one or more physical file slices with full seek support
+     * and an internal reusable read-ahead buffer to avoid tiny syscall storms.
      */
-    private class SliceSequenceDataReader(private val slices: List<FileSlice>) : DataReader {
+    private class SliceSequenceDataReader(
+        private val slices: List<FileSlice>,
+        private val readBuf: ByteArray = ByteArray(256 * 1024)
+    ) : DataReader {
         val totalLength: Long = slices.sumOf { it.length }
         private val prefixEnds: LongArray = LongArray(slices.size).also { arr ->
             var acc = 0L
@@ -76,13 +84,29 @@ internal object Media3Remuxer {
         private var logicalPos = 0L
         private var currentSliceIdx = -1
         private var raf: RandomAccessFile? = null
+        private var bufPos = 0
+        private var bufLen = 0
+        private var bufSliceStartLogical = 0L
 
         fun seek(position: Long) {
-            logicalPos = position.coerceIn(0L, totalLength)
+            val target = position.coerceIn(0L, totalLength)
+            if (currentSliceIdx >= 0 && bufLen > 0) {
+                val bufEndLogical = bufSliceStartLogical + bufLen
+                if (target in bufSliceStartLogical..bufEndLogical) {
+                    logicalPos = target
+                    bufPos = (target - bufSliceStartLogical).toInt()
+                    return
+                }
+            }
+            logicalPos = target
+            bufPos = 0
+            bufLen = 0
             repositionRaf()
         }
 
         private fun repositionRaf() {
+            bufPos = 0
+            bufLen = 0
             if (logicalPos >= totalLength || slices.isEmpty()) {
                 closeRaf()
                 currentSliceIdx = -1
@@ -111,29 +135,51 @@ internal object Media3Remuxer {
         override fun read(buffer: ByteArray, offset: Int, length: Int): Int {
             if (length == 0) return 0
             if (logicalPos >= totalLength) return C.RESULT_END_OF_INPUT
+            val buffered = bufLen - bufPos
+            if (buffered > 0) {
+                val toCopy = minOf(buffered, length)
+                System.arraycopy(readBuf, bufPos, buffer, offset, toCopy)
+                bufPos += toCopy
+                logicalPos += toCopy
+                return toCopy
+            }
             if (currentSliceIdx < 0 || raf == null) {
                 repositionRaf()
             }
-            val idx = currentSliceIdx
+            var idx = currentSliceIdx
+            while (idx in slices.indices && logicalPos >= prefixEnds[idx]) {
+                repositionRaf()
+                idx = currentSliceIdx
+            }
             val r = raf ?: return C.RESULT_END_OF_INPUT
             if (idx < 0 || idx >= slices.size) return C.RESULT_END_OF_INPUT
             val sliceEnd = prefixEnds[idx]
-            val availInSlice = (sliceEnd - logicalPos).coerceAtMost(length.toLong()).toInt()
-            if (availInSlice <= 0) {
-                repositionRaf()
-                return read(buffer, offset, length)
+            val remInSlice = sliceEnd - logicalPos
+            if (length >= readBuf.size) {
+                val directLen = remInSlice.coerceAtMost(length.toLong()).toInt()
+                val n = r.read(buffer, offset, directLen)
+                if (n < 0) return C.RESULT_END_OF_INPUT
+                logicalPos += n
+                if (logicalPos >= sliceEnd) repositionRaf()
+                return n
             }
-            val n = r.read(buffer, offset, availInSlice)
+            val fillLen = remInSlice.coerceAtMost(readBuf.size.toLong()).toInt()
+            val n = r.read(readBuf, 0, fillLen)
             if (n < 0) return C.RESULT_END_OF_INPUT
-            logicalPos += n
-            if (logicalPos >= sliceEnd) {
-                repositionRaf()
-            }
-            return n
+            bufSliceStartLogical = logicalPos
+            bufPos = 0
+            bufLen = n
+            val toCopy = minOf(n, length)
+            System.arraycopy(readBuf, 0, buffer, offset, toCopy)
+            bufPos = toCopy
+            logicalPos += toCopy
+            return toCopy
         }
 
         fun close() {
             closeRaf()
+            bufPos = 0
+            bufLen = 0
         }
 
         private fun closeRaf() {
@@ -273,6 +319,8 @@ internal object Media3Remuxer {
         private var extractorInput: ExtractorInput? = null
         private val posHolder = PositionHolder()
         private var eofReached = false
+        private val sharedReadBuf = ByteArray(128 * 1024)
+        private var cachedKind: ExtractorKind? = null
 
         var detectedFormat: Format? = null
             private set
@@ -331,8 +379,14 @@ internal object Media3Remuxer {
                     unitIdx++
                     continue
                 }
-                val reader = SliceSequenceDataReader(slices)
-                val probeExt = pickExtractor(reader)
+                val reader = SliceSequenceDataReader(slices, sharedReadBuf)
+                val probeExt = cachedKind?.let { instantiateExtractor(it) } ?: run {
+                    val picked = pickExtractorWithKind(reader)
+                    if (picked != null) {
+                        cachedKind = picked.first
+                        picked.second
+                    } else null
+                }
                 if (probeExt == null) {
                     reader.close()
                     unitIdx++
@@ -422,10 +476,11 @@ internal object Media3Remuxer {
         onProgress: ((Float) -> Unit)? = null
     ): RemuxStats {
         if (segmentFiles.isEmpty()) return RemuxStats(false, 0, 0)
-        val segSlices = segmentFiles.mapNotNull { buildTsFileSlices(it) }
+        val probeBuf = ByteArray(64 * 1024)
+        val segSlices = segmentFiles.mapNotNull { buildTsFileSlices(it, probeBuf) }
         if (segSlices.isEmpty()) return RemuxStats(false, 0, 0)
 
-        val sepAudioUnits = buildSeparateAudioUnits(separateAudioFiles, separateAudioInitFile)
+        val sepAudioUnits = buildSeparateAudioUnits(separateAudioFiles, separateAudioInitFile, probeBuf)
         val audioCursor = if (sepAudioUnits.isNotEmpty()) AudioSampleStream(sepAudioUnits) else null
         return try {
             val firstSepAudio = audioCursor?.primeFormatAndFirstSample()
@@ -526,14 +581,18 @@ internal object Media3Remuxer {
                 if (fmt.sampleMimeType !in Mp4Muxer.SUPPORTED_AUDIO_SAMPLE_MIME_TYPES) {
                     return RemuxStats(false, 0, 0)
                 }
-                val estReserve = minOf(8 * 1024 * 1024, maxOf(32 * 1024, (inputFile.length() / 200L).toInt()))
+                val estReserve = maxOf(32L * 1024L, inputFile.length() / 64L)
+                    .coerceAtMost(8L * 1024L * 1024L)
+                    .toInt()
+                var audioCount = 0
                 FileOutputStream(outputFile).use { fos ->
                     val muxer = Mp4Muxer.Builder(fos)
-                        .setAttemptStreamableOutputEnabled(true)
+                        .setAttemptStreamableOutputEnabled(false)
+                        .setSampleBatchingEnabled(true)
+                        .setSampleCopyingEnabled(false)
                         .setLastSampleDurationBehavior(Mp4Muxer.LAST_SAMPLE_DURATION_BEHAVIOR_SET_FROM_END_OF_STREAM_BUFFER_OR_DUPLICATE_PREVIOUS)
                         .experimentalSetFreeSpaceAfterFileTypeBox(estReserve)
                         .build()
-                    var audioCount = 0
                     try {
                         val aTrackId = muxer.addTrack(fmt)
                         val pacer = AacAudioPacer(fmt.sampleRate)
@@ -563,9 +622,12 @@ internal object Media3Remuxer {
                     } finally {
                         muxer.close()
                     }
-                    onProgress?.invoke(1f)
-                    RemuxStats(audioCount > 0, 0, audioCount)
                 }
+                if (audioCount > 0) {
+                    tryMoveMoovIntoLeadingFreeBoxInPlace(outputFile)
+                }
+                onProgress?.invoke(1f)
+                RemuxStats(audioCount > 0, 0, audioCount)
             } catch (_: Throwable) {
                 RemuxStats(false, 0, 0)
             } finally {
@@ -652,22 +714,36 @@ internal object Media3Remuxer {
         var prevSepRawAudioPtsUs = Long.MIN_VALUE
         val sepAudioPacer = separateAudioFormat?.let { AacAudioPacer(it.sampleRate) }
         val recentVideoPts = ArrayDeque<Long>(64)
+        val sharedReadBuf = ByteArray(256 * 1024)
+        val nalScratch = NalScanScratch()
+        var avccPreconverted = false
+        var cachedVideoKind: ExtractorKind? = null
 
-        // Reserve enough header free space so even 2-hour movies place moov BEFORE mdat cleanly in-place
+        // Reserve leading free space written ONCE; attemptStreamableOutputEnabled is kept false so
+        // Mp4Writer does not re-serialize moov and rewrite megabytes of zeroes every second of video.
+        // After close(), tryMoveMoovIntoLeadingFreeBoxInPlace moves moov into this slot in-place (~ms).
         val totalVideoBytes = videoUnits.sumOf { u -> u.sumOf { it.length } }
-        val estReserve = minOf(
-            16 * 1024 * 1024,
-            maxOf(
-                32 * 1024,
-                maxOf(videoUnits.size * 12 * 1024, (totalVideoBytes / 160L).toInt())
-            )
-        )
+        val estReserve = maxOf(
+            32L * 1024L,
+            maxOf(videoUnits.size.toLong() * 8L * 1024L, totalVideoBytes / 240L)
+        ).coerceAtMost(12L * 1024L * 1024L).toInt()
 
         fun writeVideoSampleToMuxer(rawSample: QueuedSample) {
             if (muxer == null || muxVideoTrackId < 0) return
-            val clean = sanitizeAnnexBVideoSample(rawSample.data, activeVideoMime, rawSample.flags)
-                ?: return
-            val (payload, fixedFlags) = clean
+            val payload: ByteArray
+            val fixedFlags: Int
+            if (avccPreconverted) {
+                val res = sanitizeAnnexBToAvccInPlaceOrCopy(
+                    rawSample.data,
+                    activeVideoMime,
+                    nalScratch
+                ) ?: return
+                payload = res.first
+                fixedFlags = res.second
+            } else {
+                payload = rawSample.data
+                fixedFlags = rawSample.flags
+            }
             val isKey = (fixedFlags and C.BUFFER_FLAG_KEY_FRAME) != 0
             if (!hadFirstVideoKeyframe) {
                 if (!isKey) return
@@ -730,9 +806,14 @@ internal object Media3Remuxer {
 
         return try {
             fos = FileOutputStream(outputMp4)
+            val passThroughOrDefaultConverter = AnnexBToAvccConverter { inputBuffer ->
+                if (avccPreconverted) inputBuffer else AnnexBToAvccConverter.DEFAULT.process(inputBuffer)
+            }
             muxer = Mp4Muxer.Builder(fos)
-                .setAttemptStreamableOutputEnabled(true)
-                .setAnnexBToAvccConverter(AnnexBToAvccConverter.DEFAULT)
+                .setAttemptStreamableOutputEnabled(false)
+                .setSampleBatchingEnabled(true)
+                .setSampleCopyingEnabled(false)
+                .setAnnexBToAvccConverter(passThroughOrDefaultConverter)
                 .setLastSampleDurationBehavior(Mp4Muxer.LAST_SAMPLE_DURATION_BEHAVIOR_SET_FROM_END_OF_STREAM_BUFFER_OR_DUPLICATE_PREVIOUS)
                 .experimentalSetFreeSpaceAfterFileTypeBox(estReserve)
                 .build()
@@ -741,6 +822,9 @@ internal object Media3Remuxer {
             var lastProgressMs = 0L
 
             for ((unitIdx, slices) in videoUnits.withIndex()) {
+                if (Thread.currentThread().isInterrupted) {
+                    return RemuxStats(false, videoSamplesWritten, audioSamplesWritten, sawSourceAudioTrack)
+                }
                 if (onProgress != null) {
                     val now = System.currentTimeMillis()
                     if (now - lastProgressMs >= 200L || unitIdx == totalUnits - 1) {
@@ -751,17 +835,19 @@ internal object Media3Remuxer {
                 val totalLen = slices.sumOf { it.length }
                 if (totalLen < 64L) continue
 
-                val reader = SliceSequenceDataReader(slices)
+                val reader = SliceSequenceDataReader(slices, sharedReadBuf)
                 val extractor: Extractor = if (videoUnitIsTs) {
-                    TsExtractor(
-                        TsExtractor.MODE_SINGLE_PMT,
-                        TimestampAdjuster(TimestampAdjuster.MODE_NO_OFFSET),
-                        DefaultTsPayloadReaderFactory(0)
-                    )
+                    instantiateExtractor(ExtractorKind.TS)
                 } else {
-                    pickExtractor(reader) ?: run {
-                        reader.close()
-                        continue
+                    cachedVideoKind?.let { instantiateExtractor(it) } ?: run {
+                        val picked = pickExtractorWithKind(reader)
+                        if (picked != null) {
+                            cachedVideoKind = picked.first
+                            picked.second
+                        } else {
+                            reader.close()
+                            continue
+                        }
                     }
                 }
 
@@ -790,6 +876,8 @@ internal object Media3Remuxer {
                             }
                             videoFormat = sanitizedVFmt
                             activeVideoMime = sanitizedVFmt.sampleMimeType ?: MimeTypes.VIDEO_H264
+                            avccPreconverted = activeVideoMime == MimeTypes.VIDEO_H264 ||
+                                activeVideoMime == MimeTypes.VIDEO_H265
                             muxVideoTrackId = muxer!!.addTrack(sanitizedVFmt)
 
                             if (separateAudioFormat != null) {
@@ -946,8 +1034,9 @@ internal object Media3Remuxer {
                             if (!headFlushed) {
                                 headQueue.add(QueuedSample(samplePts, flags, sampleBytes, isVideo))
                                 val headVideoCount = headQueue.count { it.isVideo }
+                                val probeMime = unitVideoFormat?.sampleMimeType ?: activeVideoMime
                                 val hasKeyOrRunning = hadFirstVideoKeyframe ||
-                                    headQueue.any { it.isVideo && isKeySample(it.data, activeVideoMime, it.flags) }
+                                    headQueue.any { it.isVideo && isKeySample(it.data, probeMime, it.flags) }
                                 val needAudioFmt = includeEmbeddedAudio && separateAudioCursor == null &&
                                     embeddedAudioFormat == null && unitAudioTrackId < 0
                                 val ready = unitVideoFormat != null && hasKeyOrRunning &&
@@ -1011,6 +1100,9 @@ internal object Media3Remuxer {
             fos = null
 
             val ok = videoSamplesWritten > 0 && outputMp4.exists() && outputMp4.length() > 64L
+            if (ok) {
+                tryMoveMoovIntoLeadingFreeBoxInPlace(outputMp4)
+            }
             RemuxStats(ok, videoSamplesWritten, audioSamplesWritten, sawSourceAudioTrack)
         } catch (_: Throwable) {
             RemuxStats(false, videoSamplesWritten, audioSamplesWritten, sawSourceAudioTrack)
@@ -1050,26 +1142,40 @@ internal object Media3Remuxer {
         }
     }
 
-    private fun buildTsFileSlices(file: File): List<FileSlice>? {
-        if (!file.exists() || file.length() < 188L) return null
-        val head = ByteArray(minOf(64 * 1024, file.length().toInt()))
+    private fun buildTsFileSlices(file: File, probeBuf: ByteArray = ByteArray(64 * 1024)): List<FileSlice>? {
+        val fileLen = file.length()
+        if (!file.exists() || fileLen < 188L) return null
         val syncOff = try {
             file.inputStream().use { inp ->
-                val r = inp.read(head)
-                if (r > 0) MediaMuxerHelper.findMpegTsSyncOffset(head, r) else -1
+                val quickLen = minOf(1024, probeBuf.size, fileLen.toInt())
+                val r1 = inp.read(probeBuf, 0, quickLen)
+                if (r1 <= 0) -1
+                else if (probeBuf[0] == 0x47.toByte() && MediaMuxerHelper.findMpegTsSyncOffset(probeBuf, r1) == 0) {
+                    0
+                } else {
+                    val targetLen = minOf(probeBuf.size, fileLen.toInt())
+                    var total = r1
+                    while (total < targetLen) {
+                        val r = inp.read(probeBuf, total, targetLen - total)
+                        if (r <= 0) break
+                        total += r
+                    }
+                    MediaMuxerHelper.findMpegTsSyncOffset(probeBuf, total)
+                }
             }
         } catch (_: Throwable) {
             -1
         }
         if (syncOff < 0) return null
-        val len = file.length() - syncOff.toLong()
+        val len = fileLen - syncOff.toLong()
         if (len < 188L) return null
         return listOf(FileSlice(file, syncOff.toLong(), len))
     }
 
     private fun buildSeparateAudioUnits(
         audioFiles: List<File>,
-        audioInitFile: File?
+        audioInitFile: File?,
+        probeBuf: ByteArray = ByteArray(64 * 1024)
     ): List<List<FileSlice>> {
         if (audioFiles.isEmpty()) return emptyList()
         if (audioInitFile != null && audioInitFile.exists() && audioInitFile.length() >= 24L) {
@@ -1080,23 +1186,33 @@ internal object Media3Remuxer {
         }
         return audioFiles.mapNotNull { f ->
             if (!f.exists() || f.length() < 64L) null
-            else buildTsFileSlices(f) ?: listOf(FileSlice(f, 0L, f.length()))
+            else buildTsFileSlices(f, probeBuf) ?: listOf(FileSlice(f, 0L, f.length()))
         }
     }
 
-    private fun pickExtractor(reader: SliceSequenceDataReader): Extractor? {
-        val candidates = listOf(
-            FragmentedMp4Extractor(),
-            Mp4Extractor(),
-            TsExtractor(
-                TsExtractor.MODE_SINGLE_PMT,
-                TimestampAdjuster(TimestampAdjuster.MODE_NO_OFFSET),
-                DefaultTsPayloadReaderFactory(0)
-            ),
-            AdtsExtractor(),
-            Mp3Extractor()
+    @Suppress("DEPRECATION")
+    private fun instantiateExtractor(kind: ExtractorKind): Extractor = when (kind) {
+        ExtractorKind.FMP4 -> FragmentedMp4Extractor()
+        ExtractorKind.MP4 -> Mp4Extractor()
+        ExtractorKind.TS -> TsExtractor(
+            TsExtractor.MODE_SINGLE_PMT,
+            TimestampAdjuster(TimestampAdjuster.MODE_NO_OFFSET),
+            DefaultTsPayloadReaderFactory(0)
         )
-        for (ext in candidates) {
+        ExtractorKind.ADTS -> AdtsExtractor()
+        ExtractorKind.MP3 -> Mp3Extractor()
+    }
+
+    private fun pickExtractorWithKind(reader: SliceSequenceDataReader): Pair<ExtractorKind, Extractor>? {
+        val kinds = arrayOf(
+            ExtractorKind.FMP4,
+            ExtractorKind.MP4,
+            ExtractorKind.TS,
+            ExtractorKind.ADTS,
+            ExtractorKind.MP3
+        )
+        for (kind in kinds) {
+            val ext = instantiateExtractor(kind)
             val matched = try {
                 reader.seek(0L)
                 val probe = DefaultExtractorInput(reader, 0L, reader.totalLength)
@@ -1106,7 +1222,7 @@ internal object Media3Remuxer {
             }
             if (matched) {
                 reader.seek(0L)
-                return ext
+                return kind to ext
             }
             runCatching { ext.release() }
         }
@@ -1244,50 +1360,264 @@ internal object Media3Remuxer {
         if (mime != MimeTypes.VIDEO_H264 && mime != MimeTypes.VIDEO_H265) {
             return (rawFlags and C.BUFFER_FLAG_KEY_FRAME) != 0
         }
-        val nals = splitAnnexBNals(data)
-        if (nals.isEmpty()) return (rawFlags and C.BUFFER_FLAG_KEY_FRAME) != 0
-        return if (mime == MimeTypes.VIDEO_H264) {
-            nals.any { (it[0].toInt() and 0x1F) == 5 }
-        } else {
-            nals.any { ((it[0].toInt() ushr 1) and 0x3F) in 16..21 }
+        val scratch = NalScanScratch()
+        val count = scanAnnexBNalRanges(data, scratch)
+        if (count == 0) return (rawFlags and C.BUFFER_FLAG_KEY_FRAME) != 0
+        val isH264 = mime == MimeTypes.VIDEO_H264
+        for (k in 0 until count) {
+            val pStart = scratch.payloadStart[k]
+            if (pStart >= scratch.payloadEnd[k]) continue
+            val b = data[pStart].toInt()
+            if (isH264) {
+                if ((b and 0x1F) == 5) return true
+            } else {
+                if (((b ushr 1) and 0x3F) in 16..21) return true
+            }
+        }
+        return false
+    }
+
+    private class NalScanScratch {
+        var scStart = IntArray(32)
+        var payloadStart = IntArray(32)
+        var payloadEnd = IntArray(32)
+        var count = 0
+
+        fun add(startCodePos: Int, nalPayloadStart: Int) {
+            if (count == scStart.size) {
+                val next = scStart.size * 2
+                scStart = scStart.copyOf(next)
+                payloadStart = payloadStart.copyOf(next)
+                payloadEnd = payloadEnd.copyOf(next)
+            }
+            scStart[count] = startCodePos
+            payloadStart[count] = nalPayloadStart
+            payloadEnd[count] = nalPayloadStart
+            count++
         }
     }
 
     /**
-     * Strips Filler/empty NAL units, normalizes Annex-B start codes to 4 bytes, and sets exact
-     * keyframe flag based on actual IDR/IRAP NAL unit presence.
+     * Scans Annex-B NAL unit boundaries using a Boyer-Moore 3-byte skip on 0x00 0x00 0x01.
      */
-    private fun sanitizeAnnexBVideoSample(
+    private fun scanAnnexBNalRanges(data: ByteArray, scratch: NalScanScratch): Int {
+        scratch.count = 0
+        val len = data.size
+        if (len < 3) return 0
+        var from = 0
+        var i = 0
+        val end = len - 3
+        while (i <= end) {
+            val b2 = data[i + 2].toInt() and 0xFF
+            if (b2 > 1) {
+                i += 3
+            } else if (b2 == 0) {
+                i += 1
+            } else {
+                if (data[i].toInt() == 0 && data[i + 1].toInt() == 0) {
+                    val is4 = i > from && data[i - 1].toInt() == 0
+                    val scPos = if (is4) i - 1 else i
+                    val pStart = i + 3
+                    if (scratch.count > 0) {
+                        scratch.payloadEnd[scratch.count - 1] = scPos
+                    }
+                    scratch.add(scPos, pStart)
+                    from = pStart
+                    i = pStart
+                } else {
+                    i += 3
+                }
+            }
+        }
+        if (scratch.count > 0) {
+            scratch.payloadEnd[scratch.count - 1] = len
+        }
+        return scratch.count
+    }
+
+    /**
+     * Strips Filler/empty NAL units and converts Annex-B directly to 4-byte length-prefixed AVCC
+     * in a single pass. When all NALs already use 4-byte start codes and none are dropped, rewrites
+     * the 4-byte start codes in-place with zero extra allocation or copy.
+     */
+    internal fun sanitizeAnnexBToAvcc(data: ByteArray, mime: String): Pair<ByteArray, Int>? =
+        sanitizeAnnexBToAvccInPlaceOrCopy(data, mime, NalScanScratch())
+
+    private fun sanitizeAnnexBToAvccInPlaceOrCopy(
         data: ByteArray,
         mime: String,
-        rawFlags: Int
+        scratch: NalScanScratch
     ): Pair<ByteArray, Int>? {
-        if (mime != MimeTypes.VIDEO_H264 && mime != MimeTypes.VIDEO_H265) {
-            return data to rawFlags
-        }
-        val nals = splitAnnexBNals(data)
-        if (nals.isEmpty()) return null
-        val out = ByteArrayOutputStream(data.size + 16)
+        val count = scanAnnexBNalRanges(data, scratch)
+        if (count == 0) return null
+        val isH264 = mime == MimeTypes.VIDEO_H264
         var hasSlice = false
         var hasKeyNal = false
-        for (nal in nals) {
-            if (nal.isEmpty()) continue
-            if (mime == MimeTypes.VIDEO_H264) {
-                val t = nal[0].toInt() and 0x1F
-                if (t == 12) continue // drop Filler Data NAL
+        var totalAvccLen = 0
+        var canRewriteInPlace = scratch.scStart[0] == 0
+        var keptCount = 0
+
+        for (k in 0 until count) {
+            val scPos = scratch.scStart[k]
+            val pStart = scratch.payloadStart[k]
+            val pEnd = scratch.payloadEnd[k]
+            val nalLen = pEnd - pStart
+            if (nalLen <= 0) {
+                canRewriteInPlace = false
+                continue
+            }
+            val hdr = data[pStart].toInt()
+            if (isH264) {
+                val t = hdr and 0x1F
+                if (t == 12) {
+                    canRewriteInPlace = false
+                    continue
+                }
                 if (t == 5) hasKeyNal = true
                 if (t in 1..5) hasSlice = true
             } else {
-                val t = (nal[0].toInt() ushr 1) and 0x3F
-                if (t == 38) continue // drop HEVC FD_NUT
+                val t = (hdr ushr 1) and 0x3F
+                if (t == 38) {
+                    canRewriteInPlace = false
+                    continue
+                }
                 if (t in 16..21) hasKeyNal = true
                 if (t in 0..21) hasSlice = true
             }
-            out.write(0); out.write(0); out.write(0); out.write(1)
-            out.write(nal)
+            if (pStart - scPos != 4) {
+                canRewriteInPlace = false
+            }
+            if (k + 1 < count && pEnd != scratch.scStart[k + 1]) {
+                canRewriteInPlace = false
+            } else if (k + 1 == count && pEnd != data.size) {
+                canRewriteInPlace = false
+            }
+            totalAvccLen += 4 + nalLen
+            keptCount++
         }
-        if (!hasSlice) return null
+        if (!hasSlice || keptCount == 0) return null
         val cleanFlags = if (hasKeyNal) C.BUFFER_FLAG_KEY_FRAME else 0
-        return out.toByteArray() to cleanFlags
+
+        if (canRewriteInPlace && keptCount == count) {
+            for (k in 0 until count) {
+                val scPos = scratch.scStart[k]
+                val nalLen = scratch.payloadEnd[k] - scratch.payloadStart[k]
+                data[scPos] = (nalLen ushr 24).toByte()
+                data[scPos + 1] = (nalLen ushr 16).toByte()
+                data[scPos + 2] = (nalLen ushr 8).toByte()
+                data[scPos + 3] = nalLen.toByte()
+            }
+            return data to cleanFlags
+        }
+
+        val out = ByteArray(totalAvccLen)
+        var dst = 0
+        for (k in 0 until count) {
+            val pStart = scratch.payloadStart[k]
+            val pEnd = scratch.payloadEnd[k]
+            val nalLen = pEnd - pStart
+            if (nalLen <= 0) continue
+            val hdr = data[pStart].toInt()
+            if (isH264) {
+                if ((hdr and 0x1F) == 12) continue
+            } else {
+                if (((hdr ushr 1) and 0x3F) == 38) continue
+            }
+            out[dst] = (nalLen ushr 24).toByte()
+            out[dst + 1] = (nalLen ushr 16).toByte()
+            out[dst + 2] = (nalLen ushr 8).toByte()
+            out[dst + 3] = nalLen.toByte()
+            System.arraycopy(data, pStart, out, dst + 4, nalLen)
+            dst += 4 + nalLen
+        }
+        return out to cleanFlags
+    }
+
+    /**
+     * Moves a trailing moov box directly into the leading free box reserved after ftyp without
+     * copying mdat or altering any stco/co64 offsets. Truncates the trailing moov afterwards.
+     */
+    internal fun tryMoveMoovIntoLeadingFreeBoxInPlace(mp4File: File): Boolean {
+        val totalLen = mp4File.length()
+        if (!mp4File.exists() || totalLen < 48L) return false
+        return try {
+            RandomAccessFile(mp4File, "rw").use { raf ->
+                val hdr = ByteArray(16)
+                fun readBox(pos: Long): Triple<String, Long, Long>? {
+                    if (pos + 8L > totalLen) return null
+                    raf.seek(pos)
+                    if (raf.read(hdr, 0, 8) < 8) return null
+                    val s32 = ((hdr[0].toLong() and 0xFF) shl 24) or
+                        ((hdr[1].toLong() and 0xFF) shl 16) or
+                        ((hdr[2].toLong() and 0xFF) shl 8) or
+                        (hdr[3].toLong() and 0xFF)
+                    val type = String(hdr, 4, 4, Charsets.US_ASCII)
+                    val size = when (s32) {
+                        1L -> {
+                            if (pos + 16L > totalLen || raf.read(hdr, 8, 8) < 8) return null
+                            ((hdr[8].toLong() and 0xFF) shl 56) or
+                                ((hdr[9].toLong() and 0xFF) shl 48) or
+                                ((hdr[10].toLong() and 0xFF) shl 40) or
+                                ((hdr[11].toLong() and 0xFF) shl 32) or
+                                ((hdr[12].toLong() and 0xFF) shl 24) or
+                                ((hdr[13].toLong() and 0xFF) shl 16) or
+                                ((hdr[14].toLong() and 0xFF) shl 8) or
+                                (hdr[15].toLong() and 0xFF)
+                        }
+                        0L -> totalLen - pos
+                        else -> s32
+                    }
+                    if (size < 8L || pos + size > totalLen) return null
+                    return Triple(type, pos, size)
+                }
+
+                val b0 = readBox(0L) ?: return false
+                if (b0.first != "ftyp") return false
+                val b1 = readBox(b0.second + b0.third) ?: return false
+                if (b1.first != "free") return false
+                val b2 = readBox(b1.second + b1.third) ?: return false
+                if (b2.first != "mdat") return false
+                val b3 = readBox(b2.second + b2.third) ?: return false
+                if (b3.first != "moov") return false
+
+                // Ensure any trailing box after moov is only free/skip padding
+                var tailPos = b3.second + b3.third
+                while (tailPos < totalLen) {
+                    val bt = readBox(tailPos) ?: return false
+                    if (bt.first != "free" && bt.first != "skip") return false
+                    tailPos += bt.third
+                }
+
+                val freeStart = b1.second
+                val freeSize = b1.third
+                val moovStart = b3.second
+                val moovSize = b3.third
+                if (moovSize !in 16L..(64L * 1024L * 1024L)) return false
+                val remFree = freeSize - moovSize
+                if (remFree != 0L && (remFree < 8L || remFree > 0xFFFFFFFFL)) return false
+
+                val moovBytes = ByteArray(moovSize.toInt())
+                raf.seek(moovStart)
+                raf.readFully(moovBytes)
+
+                raf.seek(freeStart)
+                raf.write(moovBytes)
+                if (remFree >= 8L) {
+                    hdr[0] = (remFree ushr 24).toByte()
+                    hdr[1] = (remFree ushr 16).toByte()
+                    hdr[2] = (remFree ushr 8).toByte()
+                    hdr[3] = remFree.toByte()
+                    hdr[4] = 'f'.code.toByte()
+                    hdr[5] = 'r'.code.toByte()
+                    hdr[6] = 'e'.code.toByte()
+                    hdr[7] = 'e'.code.toByte()
+                    raf.write(hdr, 0, 8)
+                }
+                raf.setLength(moovStart)
+                true
+            }
+        } catch (_: Throwable) {
+            false
+        }
     }
 }
