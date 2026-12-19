@@ -1,8 +1,13 @@
 package com.example.ui.screens
 
+import android.content.ClipData
+import android.content.ClipboardManager
+import android.content.Context
 import android.content.Intent
 import android.net.Uri
+import android.os.Build
 import android.provider.Settings
+import android.widget.Toast
 import androidx.activity.compose.BackHandler
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
@@ -76,6 +81,8 @@ import com.example.ui.theme.VioletHeaderEnd
 import com.example.ui.theme.VioletHeaderStart
 import com.example.update.AppUpdateState
 import kotlin.math.roundToInt
+
+private const val SUPPORT_EMAIL = "vaseagirlean1992@gmail.com"
 
 @Composable
 fun SettingsScreen(
@@ -287,15 +294,29 @@ fun SettingsScreen(
 
                 SettingsClickItem(
                     title = strings.emailTitle,
-                    subtitle = strings.emailSubtitle,
+                    subtitle = "${strings.emailSubtitle}\n$SUPPORT_EMAIL",
                     onClick = {
+                        val subject = "Video Downloader v${BuildConfig.VERSION_NAME} - Feedback"
+                        val body = "\n\n---\n" +
+                            "App: ${BuildConfig.VERSION_NAME} (${BuildConfig.VERSION_CODE})\n" +
+                            "Android: ${Build.VERSION.RELEASE} (API ${Build.VERSION.SDK_INT})\n" +
+                            "Device: ${Build.MANUFACTURER} ${Build.MODEL}"
+                        val mailtoUri = Uri.parse(
+                            "mailto:${Uri.encode(SUPPORT_EMAIL)}" +
+                                "?subject=${Uri.encode(subject)}" +
+                                "&body=${Uri.encode(body)}"
+                        )
+                        val intent = Intent(Intent.ACTION_SENDTO, mailtoUri).apply {
+                            putExtra(Intent.EXTRA_EMAIL, arrayOf(SUPPORT_EMAIL))
+                            putExtra(Intent.EXTRA_SUBJECT, subject)
+                            putExtra(Intent.EXTRA_TEXT, body)
+                        }
                         try {
-                            val intent = Intent(Intent.ACTION_SENDTO).apply {
-                                data = Uri.parse("mailto:")
-                                putExtra(Intent.EXTRA_SUBJECT, "Video Downloader Feedback")
-                            }
-                            context.startActivity(intent)
+                            context.startActivity(Intent.createChooser(intent, strings.emailTitle))
                         } catch (_: Exception) {
+                            val cm = context.getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager
+                            cm?.setPrimaryClip(ClipData.newPlainText("email", SUPPORT_EMAIL))
+                            Toast.makeText(context, SUPPORT_EMAIL, Toast.LENGTH_LONG).show()
                         }
                     },
                     testTag = "settings_email"
