@@ -313,10 +313,12 @@ fun WebBrowserExtractorScreen(
                     if (abs.indexOf('http://') !== 0 && abs.indexOf('https://') !== 0) return;
                     var lClean = cleanLangStr(langHint);
                     window.__vdReported = window.__vdReported || {};
+                    window.__vdReportedCount = window.__vdReportedCount || 0;
                     var key = abs + '|' + lClean;
                     if (window.__vdReported[key]) return;
-                    if (Object.keys(window.__vdReported).length > 1000) window.__vdReported = {};
+                    if (window.__vdReportedCount > 2500) return;
                     window.__vdReported[key] = 1;
+                    window.__vdReportedCount++;
                     if (window.AndroidMediaBridge && AndroidMediaBridge.onMediaFound) {
                         AndroidMediaBridge.onMediaFound(abs, bestTitle(), !!isAudio, lClean);
                     }
@@ -404,15 +406,21 @@ fun WebBrowserExtractorScreen(
                 }
                 return out;
             }
-            function walkJsonForMedia(node, inheritedLang, isAudCtx, depth) {
-                if (!node || depth > 14) return;
+            function walkJsonForMedia(node, inheritedLang, isAudCtx, depth, budget) {
+                if (!node || depth > 10) return;
+                if (budget) {
+                    budget.visited++;
+                    if (budget.visited > 4000) return;
+                }
                 if (typeof node === 'string') {
-                    if (node.indexOf('http') !== -1) {
+                    if (node.indexOf('http') !== -1 && node.length < 4000) {
                         var normS = node.replace(/\\\//g, '/');
                         var urls = extractCleanMediaUrls(normS);
-                        for (var ui = 0; ui < urls.length; ui++) {
+                        var searchFrom = 0;
+                        for (var ui = 0; ui < urls.length && ui < 20; ui++) {
                             var u = urls[ui];
-                            var uPos = normS.indexOf(u);
+                            var uPos = normS.indexOf(u, searchFrom);
+                            if (uPos >= 0) searchFrom = uPos + u.length;
                             var prefixChunk = uPos > 0 ? normS.slice(Math.max(0, uPos - 48), uPos) : '';
                             var bracketMatch = prefixChunk.match(/[\[{]([^\[\]{}]{2,40})[\]}]\s*${'$'}/);
                             var inlineLang = (bracketMatch && looksLikeLangKeyword(bracketMatch[1])) ? cleanLangStr(bracketMatch[1]) : inheritedLang;
@@ -426,7 +434,8 @@ fun WebBrowserExtractorScreen(
                 }
                 if (Array.isArray(node)) {
                     for (var ai = 0; ai < node.length; ai++) {
-                        walkJsonForMedia(node[ai], inheritedLang, isAudCtx, depth + 1);
+                        if (budget && budget.visited > 4000) return;
+                        walkJsonForMedia(node[ai], inheritedLang, isAudCtx, depth + 1, budget);
                     }
                     return;
                 }
@@ -450,17 +459,18 @@ fun WebBrowserExtractorScreen(
                         }
                     }
                     for (var kj = 0; kj < keys.length; kj++) {
+                        if (budget && budget.visited > 4000) return;
                         var k2 = keys[kj];
                         var kl2 = k2.toLowerCase();
                         var childLang = looksLikeLangKeyword(k2) ? cleanLangStr(k2) : objLang;
                         var childAud = objAud || /^(audio|audios|audio_tracks|audiotracks|soundtracks)${'$'}/i.test(kl2);
-                        walkJsonForMedia(node[k2], childLang, childAud, depth + 1);
+                        walkJsonForMedia(node[k2], childLang, childAud, depth + 1, budget);
                     }
                 }
             }
-            function extractNearbyLangHint(normalizedTxt, url) {
+            function extractNearbyLangHint(normalizedTxt, url, knownPos) {
                 try {
-                    var idx = normalizedTxt.indexOf(url);
+                    var idx = (typeof knownPos === 'number' && knownPos >= 0) ? knownPos : normalizedTxt.indexOf(url);
                     if (idx === -1) return '';
                     var prefixWin = normalizedTxt.slice(Math.max(0, idx - 60), idx);
                     var bracketM = prefixWin.match(/\[([^\[\]]{2,40})\]\s*${'$'}/);
@@ -656,10 +666,10 @@ fun WebBrowserExtractorScreen(
                                     if (!r || !r.ok) return '';
                                     return r.text();
                                 }).then(function(bodyTxt) {
-                                    if (!bodyTxt || bodyTxt.length > 2500000) return;
+                                    if (!bodyTxt || bodyTxt.length > 600000) return;
                                     try {
                                         var obj = JSON.parse(bodyTxt);
-                                        walkJsonForMedia(obj, tr.lang, false, 0);
+                                        walkJsonForMedia(obj, tr.lang, false, 0, { visited: 0 });
                                     } catch(e) {
                                         scanJsonText(bodyTxt);
                                     }
@@ -671,7 +681,7 @@ fun WebBrowserExtractorScreen(
             }
             function scanJsonText(txt, sourceUrl, reqMeta, rawFetchFn) {
                 try {
-                    if (!txt || txt.length > 2500000) return;
+                    if (!txt || txt.length > 600000) return;
                     var trimmed = txt.trim();
                     if (trimmed.indexOf('#EXTM3U') === 0) {
                         parseHlsBlobText(trimmed);
@@ -683,7 +693,7 @@ fun WebBrowserExtractorScreen(
                     if (trimmed.charAt(0) === '{' || trimmed.charAt(0) === '[') {
                         try {
                             var parsed = JSON.parse(trimmed);
-                            walkJsonForMedia(parsed, '', false, 0);
+                            walkJsonForMedia(parsed, '', false, 0, { visited: 0 });
                             maybeProbeSiblingAudioTracks(parsed, sourceUrl, reqMeta, rawFetchFn);
                             return;
                         } catch(e) {}
@@ -691,14 +701,17 @@ fun WebBrowserExtractorScreen(
                     var normTxt = txt.replace(/\\\//g, '/');
                     var matches = extractCleanMediaUrls(normTxt);
                     if (!matches || matches.length === 0) return;
-                    for (var i = 0; i < matches.length; i++) {
+                    var searchFrom = 0;
+                    var limit = Math.min(matches.length, 200);
+                    for (var i = 0; i < limit; i++) {
                         var u = matches[i];
                         var audHint = isAudioUrlHint(u);
                         if (looksLikeMediaUrl(u) || audHint) {
-                            var uPos = normTxt.indexOf(u);
+                            var uPos = normTxt.indexOf(u, searchFrom);
+                            if (uPos >= 0) searchFrom = uPos + u.length;
                             var pChunk = uPos > 0 ? normTxt.slice(Math.max(0, uPos - 48), uPos) : '';
                             var brM = pChunk.match(/[\[{]([^\[\]{}]{2,40})[\]}]\s*${'$'}/);
-                            var lHint = (brM && looksLikeLangKeyword(brM[1])) ? cleanLangStr(brM[1]) : extractNearbyLangHint(normTxt, u);
+                            var lHint = (brM && looksLikeLangKeyword(brM[1])) ? cleanLangStr(brM[1]) : extractNearbyLangHint(normTxt, u, uPos);
                             report(u, audHint, lHint);
                         }
                     }
@@ -719,14 +732,16 @@ fun WebBrowserExtractorScreen(
                         doc.querySelectorAll('script').forEach(function(sc) {
                             try {
                                 var stxt = sc.textContent || '';
-                                if (stxt.length > 40 && stxt.length <= 1800000 && stxt.indexOf('http') !== -1 &&
+                                if (stxt.length > 40 && stxt.length <= 600000 && stxt.indexOf('http') !== -1 &&
                                     (stxt.indexOf('.m3u8') !== -1 || stxt.indexOf('.mpd') !== -1 || stxt.indexOf('.mp4') !== -1 || stxt.indexOf('.mp3') !== -1 ||
                                      stxt.indexOf('streams') !== -1 || stxt.indexOf('playlist') !== -1 || stxt.indexOf('audio_lang') !== -1 ||
                                      stxt.indexOf('audio_tracks') !== -1 || stxt.indexOf('audioTracks') !== -1 || stxt.indexOf('voices') !== -1 ||
                                      stxt.indexOf('translators') !== -1 || stxt.indexOf('translations') !== -1 || stxt.indexOf('Playerjs') !== -1 ||
                                      stxt.indexOf('playerjs') !== -1 || stxt.indexOf('vcdn') !== -1 ||
                                      stxt.indexOf('lang_short_name') !== -1 || stxt.indexOf('content_format') !== -1 || stxt.indexOf('soundtrack') !== -1)) {
-                                    scanJsonText(stxt, docHref, { method: 'GET' }, window.__vdRawFetch || null);
+                                    setTimeout(function() {
+                                        scanJsonText(stxt, docHref, { method: 'GET' }, window.__vdRawFetch || null);
+                                    }, 0);
                                 }
                             } catch(e) {}
                         });
@@ -745,11 +760,16 @@ fun WebBrowserExtractorScreen(
                     }
                     scanDocumentTree(document);
                     if (window.performance && performance.getEntriesByType) {
-                        performance.getEntriesByType('resource').forEach(function(r) {
-                            if (looksLikeMediaUrl(r.name)) {
-                                report(r.name, isAudioUrlHint(r.name));
+                        var entries = performance.getEntriesByType('resource');
+                        var startIdx = window.__vdPerfIdx || 0;
+                        if (startIdx > entries.length) startIdx = 0;
+                        for (var ei = startIdx; ei < entries.length; ei++) {
+                            var rName = entries[ei] && entries[ei].name;
+                            if (rName && looksLikeMediaUrl(rName)) {
+                                report(rName, isAudioUrlHint(rName));
                             }
-                        });
+                        }
+                        window.__vdPerfIdx = entries.length;
                     }
                 } catch(e) {}
             }
@@ -847,9 +867,11 @@ fun WebBrowserExtractorScreen(
                                         rl.indexOf('passport') === -1 && rl.indexOf('sso.') === -1 &&
                                         rl.indexOf('clck') === -1 && rl.indexOf('sentry') === -1 && rl.indexOf('manifest.json') === -1) {
                                         var cl = parseInt((resp.headers && resp.headers.get && resp.headers.get('content-length')) || '0', 10);
-                                        if (!(cl > 2500000)) {
+                                        if (!(cl > 600000)) {
                                             resp.clone().text().then(function(bodyTxt) {
-                                                scanJsonText(bodyTxt, rUrl, fMeta, rawFetchRef);
+                                                setTimeout(function() {
+                                                    scanJsonText(bodyTxt, rUrl, fMeta, rawFetchRef);
+                                                }, 0);
                                             }).catch(function(){});
                                         }
                                     }
@@ -892,8 +914,12 @@ fun WebBrowserExtractorScreen(
                                     } else if (!this.responseType || this.responseType === 'text') {
                                         txt = this.responseText || '';
                                     }
-                                    if (txt && txt.length <= 2500000) {
-                                        scanJsonText(txt, toAbs(rUrl), { method: this.__vdMethod || 'GET', body: this.__vdBody || null, headers: this.__vdHeaders || null }, rawFetchRef);
+                                    if (txt && txt.length <= 600000) {
+                                        var xUrl = toAbs(rUrl);
+                                        var xMeta = { method: this.__vdMethod || 'GET', body: this.__vdBody || null, headers: this.__vdHeaders || null };
+                                        setTimeout(function() {
+                                            scanJsonText(txt, xUrl, xMeta, rawFetchRef);
+                                        }, 0);
                                     }
                                 }
                             } catch(e) {}
@@ -901,7 +927,7 @@ fun WebBrowserExtractorScreen(
                         return origSend.apply(this, arguments);
                     };
                 } catch(e) {}
-                setInterval(scanDomAndPerf, 2000);
+                setInterval(scanDomAndPerf, 3500);
             }
             scanDomAndPerf();
         })();
@@ -1742,8 +1768,16 @@ fun WebBrowserExtractorScreen(
                                 }
                                 val isPost = request?.method?.equals("POST", ignoreCase = true) == true
                                 if (resUrl != null && !isPost && !WebAdBlocker.isAuthOrVerificationPage(snapPageUrl)) {
-                                    val ua = request.requestHeaders?.get("User-Agent") ?: snapUa
-                                    bridgeState.resourceCallback(resUrl, snapPageUrl, snapTitle, ua, false, null)
+                                    val pathLower = resUrl.substringBefore('?').substringBefore('#').lowercase()
+                                    val isStaticNonMedia = pathLower.endsWith(".js") || pathLower.endsWith(".css") ||
+                                        pathLower.endsWith(".png") || pathLower.endsWith(".jpg") || pathLower.endsWith(".jpeg") ||
+                                        pathLower.endsWith(".gif") || pathLower.endsWith(".webp") || pathLower.endsWith(".svg") ||
+                                        pathLower.endsWith(".woff") || pathLower.endsWith(".woff2") || pathLower.endsWith(".ttf") ||
+                                        pathLower.endsWith(".ico") || pathLower.endsWith(".ts") || pathLower.endsWith(".m4s")
+                                    if (!isStaticNonMedia) {
+                                        val ua = request.requestHeaders?.get("User-Agent") ?: snapUa
+                                        bridgeState.resourceCallback(resUrl, snapPageUrl, snapTitle, ua, false, null)
+                                    }
                                 }
                                 return super.shouldInterceptRequest(view, request)
                             }

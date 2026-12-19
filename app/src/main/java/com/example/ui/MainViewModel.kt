@@ -29,6 +29,7 @@ import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.flow.flowOn
 import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.flow.update
@@ -77,6 +78,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     private val _rawDetectedStreams = MutableStateFlow<List<DetectedStream>>(emptyList())
     val detectedStreams: StateFlow<List<DetectedStream>> = _rawDetectedStreams
         .map { buildGroupedStreamsForDisplay(it) }
+        .flowOn(Dispatchers.Default)
         .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), emptyList())
 
     private val _browserTitle = MutableStateFlow("")
@@ -1299,9 +1301,10 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
 
         if (expandedMasterUrls.contains(normalizedUrl)) return
         if (!seenStreamUrls.add(normalizedUrl)) {
-            // Refresh track title from mediaSession, audio hint, or newly discovered language hint
+            // Refresh track metadata only when something actually changed so StateFlow does not spam UI recompositions
             _rawDetectedStreams.update { cur ->
-                cur.map { item ->
+                var changed = false
+                val next = cur.map { item ->
                     if (item.url == normalizedUrl) {
                         val updatedTitle = when {
                             cleanTitle.contains(" - ") && !item.title.contains(" - ") -> cleanTitle
@@ -1309,17 +1312,28 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                             else -> item.title
                         }
                         val promotedAudio = hintIsAudio && !item.isAudioOnly && item.height == 0
+                        val nextFmt = if (promotedAudio && item.formatTag == "mp4") "mp3" else item.formatTag
                         val nextLangLabel = item.audioLanguage.ifBlank { resolvedHintLabel }
                         val nextLangCode = item.languageCode.ifBlank { resolvedHintCode }
-                        item.copy(
-                            title = updatedTitle,
-                            isAudioOnly = item.isAudioOnly || promotedAudio,
-                            formatTag = if (promotedAudio && item.formatTag == "mp4") "mp3" else item.formatTag,
-                            audioLanguage = nextLangLabel,
-                            languageCode = nextLangCode
-                        )
+                        val nextAudio = item.isAudioOnly || promotedAudio
+                        if (updatedTitle != item.title ||
+                            nextAudio != item.isAudioOnly ||
+                            nextFmt != item.formatTag ||
+                            nextLangLabel != item.audioLanguage ||
+                            nextLangCode != item.languageCode
+                        ) {
+                            changed = true
+                            item.copy(
+                                title = updatedTitle,
+                                isAudioOnly = nextAudio,
+                                formatTag = nextFmt,
+                                audioLanguage = nextLangLabel,
+                                languageCode = nextLangCode
+                            )
+                        } else item
                     } else item
                 }
+                if (changed) next else cur
             }
             return
         }
