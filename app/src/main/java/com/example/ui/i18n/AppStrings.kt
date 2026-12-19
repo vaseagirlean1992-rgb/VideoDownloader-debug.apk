@@ -212,6 +212,15 @@ data class AppStrings(
     val webpageOrSearchHint: String = "URL or search site/movie (e.g. viju)",
     val searchOnGoogle: String = "Search on Google",
     val openWithExternalPlayer: String = "Open in external player",
+    val castToTv: String = "Cast to Smart TV",
+    val castDialogTitle: String = "Cast to Smart TV",
+    val castScanning: String = "Searching for Smart TVs on Wi-Fi…",
+    val castConnectingPrefix: String = "Connecting to",
+    val castPlayingOnPrefix: String = "Playing on",
+    val castNoDevicesFound: String = "No Smart TV found on this Wi-Fi network. Make sure the TV is turned on and connected to the same Wi-Fi, or use Smart View / Screen Mirroring below.",
+    val castOpenSmartView: String = "Smart View / Screen Mirroring",
+    val castRescan: String = "Search again",
+    val castStop: String = "Stop",
     val over4GbQualityWarning: String = "> 4 GB • May not play in some players or copy to FAT32 USB/SD (720p recommended)"
 ) {
     fun describeHeight(height: Int): String {
@@ -459,6 +468,15 @@ object StringsProvider {
         webpageOrSearchHint = "URL sau caută site/film (ex. viju)",
         searchOnGoogle = "Caută pe Google",
         openWithExternalPlayer = "Deschide cu alt player",
+        castToTv = "Trimite pe Smart TV",
+        castDialogTitle = "Trimite pe Smart TV (Samsung / Cast)",
+        castScanning = "Se caută televizoare Smart TV pe Wi-Fi…",
+        castConnectingPrefix = "Se conectează la",
+        castPlayingOnPrefix = "Se redă pe",
+        castNoDevicesFound = "Nu s-a găsit niciun Smart TV în această rețea Wi-Fi. Asigură-te că televizorul este pornit și conectat la același Wi-Fi, sau folosește Smart View / Oglindire ecran mai jos.",
+        castOpenSmartView = "Smart View / Oglindire ecran",
+        castRescan = "Caută din nou",
+        castStop = "Oprește",
         over4GbQualityWarning = "> 4 GB • Unele playere sau USB/SD FAT32 nu îl citesc (recomandat 720p)"
     )
 
@@ -615,6 +633,15 @@ object StringsProvider {
         webpageOrSearchHint = "URL или поиск сайта/фильма (напр. viju)",
         searchOnGoogle = "Найти в Google",
         openWithExternalPlayer = "Открыть в другом плеере",
+        castToTv = "Трансляция на Smart TV",
+        castDialogTitle = "Трансляция на Smart TV (Samsung / Cast)",
+        castScanning = "Поиск Smart TV в сети Wi-Fi…",
+        castConnectingPrefix = "Подключение к",
+        castPlayingOnPrefix = "Воспроизводится на",
+        castNoDevicesFound = "Smart TV в этой сети Wi-Fi не найден. Убедитесь, что телевизор включён и подключён к той же сети Wi-Fi, или используйте Smart View ниже.",
+        castOpenSmartView = "Smart View / Повтор экрана",
+        castRescan = "Искать снова",
+        castStop = "Остановить",
         over4GbQualityWarning = "> 4 ГБ • Может не открыться в некоторых плеерах или на FAT32 (лучше 720p)"
     )
 

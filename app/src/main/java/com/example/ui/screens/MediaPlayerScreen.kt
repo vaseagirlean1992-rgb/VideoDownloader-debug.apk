@@ -25,12 +25,15 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.ArrowBack
 import androidx.compose.material.icons.automirrored.filled.OpenInNew
+import androidx.compose.material.icons.filled.Cast
+import androidx.compose.material.icons.filled.CastConnected
 import androidx.compose.material.icons.filled.Forward10
 import androidx.compose.material.icons.filled.MusicNote
 import androidx.compose.material.icons.filled.Pause
 import androidx.compose.material.icons.filled.PlayArrow
 import androidx.compose.material.icons.filled.Replay10
 import androidx.compose.material.icons.filled.Share
+import androidx.compose.material.icons.filled.Tv
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
@@ -47,6 +50,7 @@ import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableLongStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -67,9 +71,12 @@ import androidx.media3.common.util.UnstableApi
 import androidx.media3.exoplayer.ExoPlayer
 import androidx.media3.exoplayer.source.DefaultMediaSourceFactory
 import androidx.media3.extractor.DefaultExtractorsFactory
+import com.example.cast.CastUiState
+import com.example.cast.DlnaCastManager
 import com.example.data.local.DownloadTaskEntity
 import com.example.data.local.MediaOutputType
 import com.example.download.MediaStoreSaver
+import com.example.ui.components.CastDeviceDialog
 import com.example.ui.i18n.LocalAppStrings
 import com.example.ui.theme.CyanAccent
 import com.example.ui.theme.DarkBackground
@@ -81,6 +88,7 @@ import com.example.ui.theme.VioletHeaderEnd
 import com.example.ui.theme.VioletHeaderStart
 import com.example.ui.theme.VioletPrimary
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.launch
 import java.io.File
 
 @OptIn(UnstableApi::class)
@@ -95,6 +103,10 @@ fun MediaPlayerScreen(
 
     val context = androidx.compose.ui.platform.LocalContext.current
     val strings = LocalAppStrings.current
+    val scope = rememberCoroutineScope()
+    val castManager = remember(context) { DlnaCastManager(context.applicationContext) }
+    var showCastDialog by remember { mutableStateOf(false) }
+    var castState by remember { mutableStateOf<CastUiState>(CastUiState.Idle) }
     val isAudio = media.outputType == MediaOutputType.AUDIO.name
     val exoPlayer = remember(media.id) {
         val extractorsFactory = DefaultExtractorsFactory()
@@ -110,6 +122,14 @@ fun MediaPlayerScreen(
     var speed by remember { mutableFloatStateOf(1.0f) }
     var videoAspectRatio by remember { mutableFloatStateOf(16f / 9f) }
     var playerError by remember { mutableStateOf<String?>(null) }
+
+    fun scanCastDevices() {
+        castState = CastUiState.Scanning
+        scope.launch {
+            val found = castManager.discoverDevices()
+            castState = CastUiState.DevicesReady(found)
+        }
+    }
 
     LaunchedEffect(isPlaying, isPrepared) {
         while (isPlaying && isPrepared) {
@@ -175,6 +195,7 @@ fun MediaPlayerScreen(
         }
 
         onDispose {
+            runCatching { castManager.stopServer() }
             runCatching { exoPlayer.removeListener(listener) }
             runCatching { exoPlayer.stop() }
             runCatching { exoPlayer.release() }
@@ -209,6 +230,22 @@ fun MediaPlayerScreen(
                 overflow = TextOverflow.Ellipsis,
                 modifier = Modifier.weight(1f)
             )
+            val isCastingActive = castState is CastUiState.Casting
+            IconButton(
+                onClick = {
+                    showCastDialog = true
+                    if (castState !is CastUiState.Casting && castState !is CastUiState.Connecting) {
+                        scanCastDevices()
+                    }
+                },
+                modifier = Modifier.testTag("player_cast_button")
+            ) {
+                Icon(
+                    imageVector = if (isCastingActive) Icons.Filled.CastConnected else Icons.Filled.Cast,
+                    contentDescription = strings.castToTv,
+                    tint = if (isCastingActive) MintSection else Color.White
+                )
+            }
             if (media.mediaStoreUri != null) {
                 IconButton(
                     onClick = onOpenExternal,
@@ -234,7 +271,32 @@ fun MediaPlayerScreen(
                 .background(Color.Black),
             contentAlignment = Alignment.Center
         ) {
-            if (playerError != null) {
+            val activeCast = castState as? CastUiState.Casting
+            if (activeCast != null) {
+                Column(
+                    modifier = Modifier.padding(24.dp),
+                    horizontalAlignment = Alignment.CenterHorizontally,
+                    verticalArrangement = Arrangement.spacedBy(12.dp)
+                ) {
+                    Icon(
+                        imageVector = Icons.Filled.Tv,
+                        contentDescription = null,
+                        tint = MintSection,
+                        modifier = Modifier.size(72.dp)
+                    )
+                    Text(
+                        text = "${strings.castPlayingOnPrefix} ${activeCast.device.name}",
+                        color = MintSection,
+                        style = MaterialTheme.typography.titleMedium,
+                        textAlign = TextAlign.Center
+                    )
+                    androidx.compose.material3.OutlinedButton(
+                        onClick = { showCastDialog = true }
+                    ) {
+                        Text(strings.castDialogTitle)
+                    }
+                }
+            } else if (playerError != null) {
                 Column(
                     modifier = Modifier.padding(24.dp),
                     horizontalAlignment = Alignment.CenterHorizontally,
@@ -385,6 +447,20 @@ fun MediaPlayerScreen(
                     ) {
                         IconButton(
                             onClick = {
+                                val curCast = castState as? CastUiState.Casting
+                                if (curCast != null) {
+                                    scope.launch {
+                                        val res = if (curCast.isPaused) {
+                                            castManager.resumeDevice(curCast.device)
+                                        } else {
+                                            castManager.pauseDevice(curCast.device)
+                                        }
+                                        if (res.isSuccess) {
+                                            castState = curCast.copy(isPaused = !curCast.isPaused)
+                                        }
+                                    }
+                                    return@IconButton
+                                }
                                 if (!isPrepared) return@IconButton
                                 if (exoPlayer.isPlaying) {
                                     exoPlayer.pause()
@@ -397,9 +473,13 @@ fun MediaPlayerScreen(
                             },
                             modifier = Modifier.testTag("player_play_pause_button")
                         ) {
+                            val showPause = when (val cs = castState) {
+                                is CastUiState.Casting -> !cs.isPaused
+                                else -> isPlaying
+                            }
                             Icon(
-                                imageVector = if (isPlaying) Icons.Filled.Pause else Icons.Filled.PlayArrow,
-                                contentDescription = if (isPlaying) strings.pause else strings.play,
+                                imageVector = if (showPause) Icons.Filled.Pause else Icons.Filled.PlayArrow,
+                                contentDescription = if (showPause) strings.pause else strings.play,
                                 tint = Color.White,
                                 modifier = Modifier.size(32.dp)
                             )
@@ -422,6 +502,50 @@ fun MediaPlayerScreen(
                 }
             }
         }
+    }
+
+    if (showCastDialog) {
+        CastDeviceDialog(
+            state = castState,
+            onRescan = { scanCastDevices() },
+            onSelectDevice = { device ->
+                castState = CastUiState.Connecting(device)
+                runCatching { exoPlayer.pause() }
+                scope.launch {
+                    val localFile = media.localFilePath?.let { File(it) }?.takeIf { it.exists() }
+                    val contentUri = media.mediaStoreUri?.takeIf { it.isNotBlank() }?.let { Uri.parse(it) }
+                    val res = castManager.castMediaToDevice(
+                        device = device,
+                        localFile = localFile,
+                        contentUri = contentUri,
+                        title = media.title,
+                        isAudio = isAudio
+                    )
+                    castState = if (res.isSuccess) {
+                        CastUiState.Casting(device = device, isPaused = false)
+                    } else {
+                        CastUiState.Error(res.exceptionOrNull()?.message ?: "Cast failed")
+                    }
+                }
+            },
+            onTogglePause = {
+                val cur = castState as? CastUiState.Casting ?: return@CastDeviceDialog
+                scope.launch {
+                    val res = if (cur.isPaused) castManager.resumeDevice(cur.device) else castManager.pauseDevice(cur.device)
+                    if (res.isSuccess) {
+                        castState = cur.copy(isPaused = !cur.isPaused)
+                    }
+                }
+            },
+            onStopCast = {
+                val cur = castState as? CastUiState.Casting
+                scope.launch {
+                    castManager.stopDevice(cur?.device)
+                    scanCastDevices()
+                }
+            },
+            onDismiss = { showCastDialog = false }
+        )
     }
 }
 
