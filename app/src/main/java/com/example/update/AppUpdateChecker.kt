@@ -38,7 +38,7 @@ object AppUpdateChecker {
      * Built-in official release repository (e.g. "owner/repo").
      * Hidden from regular users so they only see the update status and download button.
      */
-    const val DEFAULT_UPDATE_SOURCE: String = ""
+    const val DEFAULT_UPDATE_SOURCE: String = "vaseagirlean1992-rgb/VideoDownloader-debug.apk"
 
     private val httpClient: OkHttpClient by lazy {
         OkHttpClient.Builder()
