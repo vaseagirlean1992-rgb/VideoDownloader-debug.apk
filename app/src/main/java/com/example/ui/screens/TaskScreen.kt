@@ -1,17 +1,17 @@
 package com.example.ui.screens
 
-import androidx.compose.foundation.background
+import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
-import androidx.compose.foundation.layout.ExperimentalLayoutApi
-import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
@@ -27,11 +27,8 @@ import androidx.compose.material.icons.filled.Clear
 import androidx.compose.material.icons.filled.ContentPaste
 import androidx.compose.material.icons.filled.Download
 import androidx.compose.material.icons.filled.Language
-import androidx.compose.material.icons.filled.PlayCircleOutline
 import androidx.compose.material.icons.filled.SdStorage
 import androidx.compose.material3.AlertDialog
-import androidx.compose.material3.AssistChip
-import androidx.compose.material3.AssistChipDefaults
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.HorizontalDivider
@@ -61,9 +58,12 @@ import com.example.download.MediaStoreSaver
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.text.input.KeyboardType
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import com.example.data.local.MediaOutputType
 import com.example.data.settings.DownloaderSettings
+import com.example.ui.components.PlatformBrand
+import com.example.ui.components.PlatformLogoBadge
 import com.example.ui.i18n.LocalAppStrings
 import com.example.ui.theme.DarkOutline
 import com.example.ui.theme.DarkSurface
@@ -76,17 +76,23 @@ import com.example.ui.theme.VioletPrimary
 
 data class QuickSitePreset(
     val label: String,
+    val subtitle: String,
     val url: String,
-    val outputType: MediaOutputType
+    val outputType: MediaOutputType,
+    val brand: PlatformBrand
 )
 
 private val VIDEO_SITES = listOf(
-    QuickSitePreset("Kinopoisk", "https://hd.kinopoisk.ru", MediaOutputType.VIDEO),
-    QuickSitePreset("Ivi.ru", "https://www.ivi.ru", MediaOutputType.VIDEO),
-    QuickSitePreset("Megogo", "https://megogo.net", MediaOutputType.VIDEO)
+    QuickSitePreset("Kinopoisk", "hd.kinopoisk.ru", "https://hd.kinopoisk.ru", MediaOutputType.VIDEO, PlatformBrand.KINOPOISK),
+    QuickSitePreset("Ivi.ru", "ivi.ru", "https://www.ivi.ru", MediaOutputType.VIDEO, PlatformBrand.IVI),
+    QuickSitePreset("Megogo", "megogo.net", "https://megogo.net", MediaOutputType.VIDEO, PlatformBrand.MEGOGO),
+    QuickSitePreset("Rutube", "rutube.ru", "https://rutube.ru", MediaOutputType.VIDEO, PlatformBrand.RUTUBE),
+    QuickSitePreset("VK Video", "vkvideo.ru", "https://m.vkvideo.ru", MediaOutputType.VIDEO, PlatformBrand.VK_VIDEO),
+    QuickSitePreset("viju", "viju.ru", "https://viju.ru", MediaOutputType.VIDEO, PlatformBrand.VIJU),
+    QuickSitePreset("Tvigle", "tvigle.ru", "https://www.tvigle.ru", MediaOutputType.VIDEO, PlatformBrand.TVIGLE),
+    QuickSitePreset("OK Video", "ok.ru/video", "https://m.ok.ru/video", MediaOutputType.VIDEO, PlatformBrand.OK_VIDEO)
 )
 
-@OptIn(ExperimentalLayoutApi::class)
 @Composable
 fun TaskScreen(
     urlInput: String,
@@ -297,35 +303,68 @@ fun TaskScreen(
                     style = MaterialTheme.typography.titleSmall,
                     color = TextSecondary
                 )
-                Spacer(Modifier.height(8.dp))
-                FlowRow(
-                    modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.spacedBy(8.dp),
-                    verticalArrangement = Arrangement.spacedBy(6.dp)
-                ) {
-                    VIDEO_SITES.forEach { site ->
-                        AssistChip(
-                            onClick = {
-                                onOutputTypeSelect(MediaOutputType.VIDEO)
-                                onUrlChange(site.url)
-                                onSubTabSelect(0)
-                                onOpenWebExtractor(site.url)
-                            },
-                            label = { Text(site.label) },
-                            leadingIcon = {
-                                Icon(
-                                    Icons.Filled.PlayCircleOutline,
-                                    contentDescription = null,
-                                    modifier = Modifier.size(16.dp),
-                                    tint = VioletBright
-                                )
-                            },
-                            colors = AssistChipDefaults.assistChipColors(
-                                containerColor = DarkSurfaceElevated,
-                                labelColor = MaterialTheme.colorScheme.onSurface
-                            ),
-                            modifier = Modifier.testTag("preset_${site.label.lowercase()}")
-                        )
+                Spacer(Modifier.height(12.dp))
+                BoxWithConstraints(modifier = Modifier.fillMaxWidth()) {
+                    val columns = if (maxWidth >= 520.dp) 3 else 2
+                    val rows = VIDEO_SITES.chunked(columns)
+                    Column(
+                        verticalArrangement = Arrangement.spacedBy(10.dp),
+                        modifier = Modifier.fillMaxWidth()
+                    ) {
+                        rows.forEach { rowSites ->
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                horizontalArrangement = Arrangement.spacedBy(10.dp)
+                            ) {
+                                rowSites.forEach { site ->
+                                    Surface(
+                                        onClick = {
+                                            onOutputTypeSelect(MediaOutputType.VIDEO)
+                                            onUrlChange(site.url)
+                                            onSubTabSelect(0)
+                                            onOpenWebExtractor(site.url)
+                                        },
+                                        shape = RoundedCornerShape(14.dp),
+                                        color = DarkSurfaceElevated,
+                                        border = BorderStroke(1.dp, DarkOutline.copy(alpha = 0.7f)),
+                                        modifier = Modifier
+                                            .weight(1f)
+                                            .heightIn(min = 58.dp)
+                                            .testTag("preset_${site.label.lowercase().replace(' ', '_')}")
+                                    ) {
+                                        Row(
+                                            modifier = Modifier
+                                                .fillMaxWidth()
+                                                .padding(horizontal = 10.dp, vertical = 10.dp),
+                                            verticalAlignment = Alignment.CenterVertically
+                                        ) {
+                                            PlatformLogoBadge(brand = site.brand)
+                                            Spacer(Modifier.width(10.dp))
+                                            Column(modifier = Modifier.weight(1f)) {
+                                                Text(
+                                                    text = site.label,
+                                                    style = MaterialTheme.typography.bodyMedium,
+                                                    fontWeight = FontWeight.SemiBold,
+                                                    color = MaterialTheme.colorScheme.onSurface,
+                                                    maxLines = 1,
+                                                    overflow = TextOverflow.Ellipsis
+                                                )
+                                                Text(
+                                                    text = site.subtitle,
+                                                    style = MaterialTheme.typography.labelSmall,
+                                                    color = TextMuted,
+                                                    maxLines = 1,
+                                                    overflow = TextOverflow.Ellipsis
+                                                )
+                                            }
+                                        }
+                                    }
+                                }
+                                repeat(columns - rowSites.size) {
+                                    Spacer(modifier = Modifier.weight(1f))
+                                }
+                            }
+                        }
                     }
                 }
             }

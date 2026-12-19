@@ -34,6 +34,7 @@ import androidx.compose.material.icons.filled.Add
 import androidx.compose.material.icons.filled.Delete
 import androidx.compose.material.icons.filled.SdStorage
 import androidx.compose.material3.AlertDialog
+import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
@@ -59,24 +60,28 @@ import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
+import com.example.BuildConfig
 import com.example.data.local.IgnoreRuleEntity
 import com.example.data.settings.DownloaderSettings
 import com.example.download.MediaStoreSaver
 import com.example.ui.components.LanguagePickerDialog
 import com.example.ui.i18n.AppLanguage
 import com.example.ui.i18n.LocalAppStrings
+import com.example.ui.theme.CoralCancel
 import com.example.ui.theme.DarkBackground
 import com.example.ui.theme.DarkOutline
 import com.example.ui.theme.MintSection
 import com.example.ui.theme.TextSecondary
 import com.example.ui.theme.VioletHeaderEnd
 import com.example.ui.theme.VioletHeaderStart
+import com.example.update.AppUpdateState
 import kotlin.math.roundToInt
 
 @Composable
 fun SettingsScreen(
     settings: DownloaderSettings,
     ignoreRules: List<IgnoreRuleEntity>,
+    updateState: AppUpdateState = AppUpdateState.Idle,
     onUpdateLanguage: (String) -> Unit,
     onUpdateSaveFolder: (String) -> Unit,
     onUpdateCustomTreeUri: (String?) -> Unit,
@@ -88,6 +93,9 @@ fun SettingsScreen(
     onToggleIgnoreRule: (IgnoreRuleEntity) -> Unit,
     onAddCustomIgnoreRule: (String) -> Unit,
     onDeleteCustomIgnoreRule: (Long) -> Unit,
+    onCheckForUpdate: (String?) -> Unit = {},
+    onSaveUpdateSource: (String) -> Unit = {},
+    onResetUpdateState: () -> Unit = {},
     onBack: () -> Unit
 ) {
     BackHandler(onBack = onBack)
@@ -99,6 +107,7 @@ fun SettingsScreen(
     var showConnectionsDialog by remember { mutableStateOf(false) }
     var showPredefinedIgnoreDialog by remember { mutableStateOf(false) }
     var showCustomIgnoreDialog by remember { mutableStateOf(false) }
+    var showUpdateDialog by remember { mutableStateOf(false) }
 
     Column(
         modifier = Modifier
@@ -267,6 +276,23 @@ fun SettingsScreen(
                 )
 
                 SettingsClickItem(
+                    title = strings.appUpdatesTitle,
+                    subtitle = buildString {
+                        append("${strings.appVersionPrefix} ${BuildConfig.VERSION_NAME}")
+                        if (settings.updateSourceUrl.isNotBlank()) {
+                            append(" · ${settings.updateSourceUrl}")
+                        }
+                    },
+                    onClick = {
+                        showUpdateDialog = true
+                        if (settings.updateSourceUrl.isNotBlank()) {
+                            onCheckForUpdate(null)
+                        }
+                    },
+                    testTag = "settings_check_updates"
+                )
+
+                SettingsClickItem(
                     title = strings.emailTitle,
                     subtitle = strings.emailSubtitle,
                     onClick = {
@@ -428,6 +454,128 @@ fun SettingsScreen(
             },
             confirmButton = {
                 TextButton(onClick = { showCustomIgnoreDialog = false }) { Text(strings.done) }
+            }
+        )
+    }
+
+    if (showUpdateDialog) {
+        var sourceDraft by remember(settings.updateSourceUrl) { mutableStateOf(settings.updateSourceUrl) }
+        AlertDialog(
+            onDismissRequest = {
+                showUpdateDialog = false
+                onResetUpdateState()
+            },
+            title = { Text(strings.appUpdatesTitle) },
+            text = {
+                Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                    Text(
+                        text = "${strings.appVersionPrefix}: ${BuildConfig.VERSION_NAME} (${BuildConfig.VERSION_CODE})",
+                        style = MaterialTheme.typography.bodyMedium,
+                        fontWeight = FontWeight.SemiBold
+                    )
+                    Text(
+                        text = strings.updateSourceExplain,
+                        style = MaterialTheme.typography.bodySmall,
+                        color = TextSecondary
+                    )
+                    OutlinedTextField(
+                        value = sourceDraft,
+                        onValueChange = { sourceDraft = it },
+                        label = { Text(strings.updateSourceLabel) },
+                        placeholder = { Text(strings.updateSourceHint) },
+                        singleLine = true,
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .testTag("update_source_input")
+                    )
+                    when (val st = updateState) {
+                        is AppUpdateState.Idle -> Unit
+                        is AppUpdateState.NoSourceConfigured -> Text(
+                            text = strings.updateSourceNotConfigured,
+                            style = MaterialTheme.typography.bodySmall,
+                            color = TextSecondary
+                        )
+                        is AppUpdateState.Checking -> Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(10.dp)
+                        ) {
+                            CircularProgressIndicator(strokeWidth = 2.dp, modifier = Modifier.height(18.dp).width(18.dp))
+                            Text(strings.updateChecking, style = MaterialTheme.typography.bodySmall)
+                        }
+                        is AppUpdateState.UpToDate -> Text(
+                            text = "${strings.updateUpToDate} (v${st.latestVersion})",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MintSection,
+                            fontWeight = FontWeight.Medium
+                        )
+                        is AppUpdateState.UpdateAvailable -> Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                            Text(
+                                text = "${strings.updateAvailableTitle}: v${st.latestVersion}",
+                                style = MaterialTheme.typography.bodyMedium,
+                                color = MintSection,
+                                fontWeight = FontWeight.SemiBold
+                            )
+                            if (st.releaseNotes.isNotBlank()) {
+                                Text(
+                                    text = st.releaseNotes,
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = TextSecondary
+                                )
+                            }
+                        }
+                        is AppUpdateState.Error -> {
+                            val errMsg = when (st.kind) {
+                                AppUpdateState.ErrorKind.INVALID_SOURCE -> strings.updateErrInvalidSource
+                                AppUpdateState.ErrorKind.NO_RELEASE_FOUND -> strings.updateErrNoRelease
+                                AppUpdateState.ErrorKind.NETWORK ->
+                                    if (st.detail.isNotBlank()) "${strings.updateErrNetwork} (${st.detail})"
+                                    else strings.updateErrNetwork
+                                AppUpdateState.ErrorKind.PARSE -> strings.updateErrParse
+                            }
+                            Text(
+                                text = errMsg,
+                                style = MaterialTheme.typography.bodySmall,
+                                color = CoralCancel
+                            )
+                        }
+                    }
+                }
+            },
+            confirmButton = {
+                val avail = updateState as? AppUpdateState.UpdateAvailable
+                if (avail != null) {
+                    TextButton(
+                        onClick = {
+                            runCatching {
+                                context.startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(avail.downloadPageUrl)))
+                            }
+                        },
+                        modifier = Modifier.testTag("open_update_download_button")
+                    ) {
+                        Text(strings.updateOpenDownloadPage)
+                    }
+                } else {
+                    TextButton(
+                        onClick = {
+                            onSaveUpdateSource(sourceDraft)
+                            onCheckForUpdate(sourceDraft)
+                        },
+                        enabled = updateState !is AppUpdateState.Checking,
+                        modifier = Modifier.testTag("check_updates_now_button")
+                    ) {
+                        Text(strings.checkUpdatesAction)
+                    }
+                }
+            },
+            dismissButton = {
+                TextButton(
+                    onClick = {
+                        showUpdateDialog = false
+                        onResetUpdateState()
+                    }
+                ) {
+                    Text(strings.close)
+                }
             }
         )
     }

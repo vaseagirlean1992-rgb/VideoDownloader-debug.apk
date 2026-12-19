@@ -239,9 +239,11 @@ private fun VideoDownloaderRoot(viewModel: MainViewModel) {
         }
 
         is OverlayRoute.Settings -> {
+            val updateState by viewModel.updateState.collectAsStateWithLifecycle()
             SettingsScreen(
                 settings = settings,
                 ignoreRules = ignoreRules,
+                updateState = updateState,
                 onUpdateLanguage = viewModel::updateLanguage,
                 onUpdateSaveFolder = viewModel::updateSaveFolder,
                 onUpdateCustomTreeUri = viewModel::updateCustomTreeUri,
@@ -253,6 +255,9 @@ private fun VideoDownloaderRoot(viewModel: MainViewModel) {
                 onToggleIgnoreRule = viewModel::toggleIgnoreRule,
                 onAddCustomIgnoreRule = viewModel::addCustomIgnoreRule,
                 onDeleteCustomIgnoreRule = viewModel::deleteCustomIgnoreRule,
+                onCheckForUpdate = viewModel::checkForAppUpdate,
+                onSaveUpdateSource = viewModel::updateReleaseSourceUrl,
+                onResetUpdateState = viewModel::resetUpdateState,
                 onBack = { overlayRoute = OverlayRoute.None }
             )
         }

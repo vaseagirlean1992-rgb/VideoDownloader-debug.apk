@@ -22,7 +22,8 @@ data class DownloaderSettings(
     val soundNotificationEnabled: Boolean = true,
     val vibrateNotificationEnabled: Boolean = true,
     val customTreeUri: String? = null,
-    val adBlockerEnabled: Boolean = true
+    val adBlockerEnabled: Boolean = true,
+    val updateSourceUrl: String = ""
 )
 
 class SettingsRepository(private val context: Context) {
@@ -37,6 +38,7 @@ class SettingsRepository(private val context: Context) {
         val VIBRATE_NOTIFY = booleanPreferencesKey("vibrate_notify")
         val CUSTOM_TREE_URI = stringPreferencesKey("custom_tree_uri")
         val AD_BLOCKER_ENABLED = booleanPreferencesKey("ad_blocker_enabled")
+        val UPDATE_SOURCE_URL = stringPreferencesKey("update_source_url")
     }
 
     val settingsFlow: Flow<DownloaderSettings> = context.dataStore.data.map { prefs ->
@@ -49,7 +51,8 @@ class SettingsRepository(private val context: Context) {
             soundNotificationEnabled = prefs[Keys.SOUND_NOTIFY] ?: true,
             vibrateNotificationEnabled = prefs[Keys.VIBRATE_NOTIFY] ?: true,
             customTreeUri = prefs[Keys.CUSTOM_TREE_URI],
-            adBlockerEnabled = prefs[Keys.AD_BLOCKER_ENABLED] ?: true
+            adBlockerEnabled = prefs[Keys.AD_BLOCKER_ENABLED] ?: true,
+            updateSourceUrl = prefs[Keys.UPDATE_SOURCE_URL] ?: ""
         )
     }
 
@@ -85,5 +88,9 @@ class SettingsRepository(private val context: Context) {
 
     suspend fun setAdBlockerEnabled(enabled: Boolean) {
         context.dataStore.edit { it[Keys.AD_BLOCKER_ENABLED] = enabled }
+    }
+
+    suspend fun setUpdateSourceUrl(url: String) {
+        context.dataStore.edit { it[Keys.UPDATE_SOURCE_URL] = url.trim() }
     }
 }

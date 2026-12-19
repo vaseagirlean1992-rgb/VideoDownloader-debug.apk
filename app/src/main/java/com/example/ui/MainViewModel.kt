@@ -7,6 +7,7 @@ import android.provider.DocumentsContract
 import android.provider.MediaStore
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
+import com.example.BuildConfig
 import com.example.VideoDownloaderApp
 import com.example.data.local.DownloadTaskEntity
 import com.example.data.local.IgnoreRuleEntity
@@ -20,6 +21,8 @@ import com.example.download.StreamInspectionResult
 import com.example.download.StreamQualityOption
 import com.example.ui.components.QualityPickerUiState
 import com.example.ui.i18n.StringsProvider
+import com.example.update.AppUpdateChecker
+import com.example.update.AppUpdateState
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.async
 import kotlinx.coroutines.awaitAll
@@ -60,6 +63,9 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
 
     private val _urlInput = MutableStateFlow("")
     val urlInput: StateFlow<String> = _urlInput.asStateFlow()
+
+    private val _updateState = MutableStateFlow<AppUpdateState>(AppUpdateState.Idle)
+    val updateState: StateFlow<AppUpdateState> = _updateState.asStateFlow()
 
     private val _customTitleInput = MutableStateFlow("")
     val customTitleInput: StateFlow<String> = _customTitleInput.asStateFlow()
@@ -1913,6 +1919,35 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
 
     fun updateAdBlockerEnabled(enabled: Boolean) {
         viewModelScope.launch { settingsRepo.setAdBlockerEnabled(enabled) }
+    }
+
+    fun updateReleaseSourceUrl(rawSource: String) {
+        viewModelScope.launch {
+            settingsRepo.setUpdateSourceUrl(rawSource.trim())
+            _updateState.value = AppUpdateState.Idle
+        }
+    }
+
+    fun checkForAppUpdate(overrideSource: String? = null) {
+        viewModelScope.launch {
+            val source = (overrideSource ?: settings.value.updateSourceUrl).trim()
+            if (overrideSource != null) {
+                settingsRepo.setUpdateSourceUrl(source)
+            }
+            if (source.isBlank()) {
+                _updateState.value = AppUpdateState.NoSourceConfigured
+                return@launch
+            }
+            _updateState.value = AppUpdateState.Checking
+            _updateState.value = AppUpdateChecker.checkForUpdates(
+                rawSource = source,
+                currentVersion = BuildConfig.VERSION_NAME
+            )
+        }
+    }
+
+    fun resetUpdateState() {
+        _updateState.value = AppUpdateState.Idle
     }
 
     companion object {
