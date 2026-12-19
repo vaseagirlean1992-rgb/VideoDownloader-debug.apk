@@ -1930,7 +1930,9 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
 
     fun checkForAppUpdate(overrideSource: String? = null) {
         viewModelScope.launch {
-            val source = (overrideSource ?: settings.value.updateSourceUrl).trim()
+            val source = (overrideSource ?: settings.value.updateSourceUrl)
+                .trim()
+                .ifBlank { AppUpdateChecker.DEFAULT_UPDATE_SOURCE.trim() }
             if (overrideSource != null) {
                 settingsRepo.setUpdateSourceUrl(source)
             }
@@ -1941,7 +1943,8 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             _updateState.value = AppUpdateState.Checking
             _updateState.value = AppUpdateChecker.checkForUpdates(
                 rawSource = source,
-                currentVersion = BuildConfig.VERSION_NAME
+                currentVersion = BuildConfig.VERSION_NAME,
+                currentVersionCode = BuildConfig.VERSION_CODE
             )
         }
     }

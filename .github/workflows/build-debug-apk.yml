@@ -76,12 +76,16 @@ jobs:
         if: github.event_name != 'pull_request'
         id: release_meta
         run: |
+          VERSION_NAME=$(grep -oP 'versionName\s*=\s*"\K[^"]+' app/build.gradle.kts | head -n 1 || echo "1.0")
+          VERSION_CODE=$(grep -oP 'versionCode\s*=\s*\K[0-9]+' app/build.gradle.kts | head -n 1 || echo "1")
+          echo "version_name=${VERSION_NAME}" >> "$GITHUB_OUTPUT"
+          echo "version_code=${VERSION_CODE}" >> "$GITHUB_OUTPUT"
           if [[ "${GITHUB_REF}" == refs/tags/* ]]; then
             echo "tag=${GITHUB_REF_NAME}" >> "$GITHUB_OUTPUT"
             echo "title=Video Downloader ${GITHUB_REF_NAME}" >> "$GITHUB_OUTPUT"
           else
             echo "tag=latest-debug" >> "$GITHUB_OUTPUT"
-            echo "title=Video Downloader Debug (Build #${GITHUB_RUN_NUMBER})" >> "$GITHUB_OUTPUT"
+            echo "title=Video Downloader v${VERSION_NAME} (Build #${GITHUB_RUN_NUMBER})" >> "$GITHUB_OUTPUT"
           fi
 
       - name: Publish Debug APK to GitHub Releases
@@ -91,9 +95,10 @@ jobs:
           tag_name: ${{ steps.release_meta.outputs.tag }}
           name: ${{ steps.release_meta.outputs.title }}
           body: |
-            Automatic debug APK build from commit `${{ github.sha }}`.
+            Version: ${{ steps.release_meta.outputs.version_name }} (${{ steps.release_meta.outputs.version_code }})
+            Commit: ${{ github.sha }}
 
-            Download **`VideoDownloader-debug.apk`** below and install it on Android.
+            Download VideoDownloader-debug.apk below and install it on Android.
           files: release-apk/VideoDownloader-debug.apk
           overwrite_files: true
           make_latest: true

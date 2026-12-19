@@ -277,17 +277,10 @@ fun SettingsScreen(
 
                 SettingsClickItem(
                     title = strings.appUpdatesTitle,
-                    subtitle = buildString {
-                        append("${strings.appVersionPrefix} ${BuildConfig.VERSION_NAME}")
-                        if (settings.updateSourceUrl.isNotBlank()) {
-                            append(" · ${settings.updateSourceUrl}")
-                        }
-                    },
+                    subtitle = "${strings.appVersionPrefix} ${BuildConfig.VERSION_NAME}",
                     onClick = {
                         showUpdateDialog = true
-                        if (settings.updateSourceUrl.isNotBlank()) {
-                            onCheckForUpdate(null)
-                        }
+                        onCheckForUpdate(null)
                     },
                     testTag = "settings_check_updates"
                 )
@@ -459,7 +452,6 @@ fun SettingsScreen(
     }
 
     if (showUpdateDialog) {
-        var sourceDraft by remember(settings.updateSourceUrl) { mutableStateOf(settings.updateSourceUrl) }
         AlertDialog(
             onDismissRequest = {
                 showUpdateDialog = false
@@ -472,21 +464,6 @@ fun SettingsScreen(
                         text = "${strings.appVersionPrefix}: ${BuildConfig.VERSION_NAME} (${BuildConfig.VERSION_CODE})",
                         style = MaterialTheme.typography.bodyMedium,
                         fontWeight = FontWeight.SemiBold
-                    )
-                    Text(
-                        text = strings.updateSourceExplain,
-                        style = MaterialTheme.typography.bodySmall,
-                        color = TextSecondary
-                    )
-                    OutlinedTextField(
-                        value = sourceDraft,
-                        onValueChange = { sourceDraft = it },
-                        label = { Text(strings.updateSourceLabel) },
-                        placeholder = { Text(strings.updateSourceHint) },
-                        singleLine = true,
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .testTag("update_source_input")
                     )
                     when (val st = updateState) {
                         is AppUpdateState.Idle -> Unit
@@ -503,14 +480,14 @@ fun SettingsScreen(
                             Text(strings.updateChecking, style = MaterialTheme.typography.bodySmall)
                         }
                         is AppUpdateState.UpToDate -> Text(
-                            text = "${strings.updateUpToDate} (v${st.latestVersion})",
+                            text = "${strings.updateUpToDate} (${st.latestVersion})",
                             style = MaterialTheme.typography.bodySmall,
                             color = MintSection,
                             fontWeight = FontWeight.Medium
                         )
-                        is AppUpdateState.UpdateAvailable -> Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                        is AppUpdateState.UpdateAvailable -> Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
                             Text(
-                                text = "${strings.updateAvailableTitle}: v${st.latestVersion}",
+                                text = "${strings.updateAvailableTitle}: ${st.latestVersion}",
                                 style = MaterialTheme.typography.bodyMedium,
                                 color = MintSection,
                                 fontWeight = FontWeight.SemiBold
@@ -556,10 +533,7 @@ fun SettingsScreen(
                     }
                 } else {
                     TextButton(
-                        onClick = {
-                            onSaveUpdateSource(sourceDraft)
-                            onCheckForUpdate(sourceDraft)
-                        },
+                        onClick = { onCheckForUpdate(null) },
                         enabled = updateState !is AppUpdateState.Checking,
                         modifier = Modifier.testTag("check_updates_now_button")
                     ) {
