@@ -26,8 +26,8 @@ import androidx.compose.material.icons.automirrored.filled.HelpOutline
 import androidx.compose.material.icons.filled.Clear
 import androidx.compose.material.icons.filled.ContentPaste
 import androidx.compose.material.icons.filled.Download
-import androidx.compose.material.icons.filled.Language
 import androidx.compose.material.icons.filled.SdStorage
+import androidx.compose.material.icons.filled.Search
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
@@ -204,13 +204,20 @@ fun TaskScreen(
                         }
                     ),
                     trailingIcon = {
-                        Row {
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            modifier = Modifier.padding(end = 4.dp)
+                        ) {
                             if (urlInput.isNotEmpty()) {
                                 IconButton(
                                     onClick = { onUrlChange("") },
                                     modifier = Modifier.testTag("clear_url_button")
                                 ) {
-                                    Icon(Icons.Filled.Clear, contentDescription = strings.clearUrl)
+                                    Icon(
+                                        imageVector = Icons.Filled.Clear,
+                                        contentDescription = strings.clearUrl,
+                                        modifier = Modifier.size(20.dp)
+                                    )
                                 }
                             } else {
                                 IconButton(
@@ -221,7 +228,41 @@ fun TaskScreen(
                                     },
                                     modifier = Modifier.testTag("paste_url_button")
                                 ) {
-                                    Icon(Icons.Filled.ContentPaste, contentDescription = strings.pasteUrl)
+                                    Icon(
+                                        imageVector = Icons.Filled.ContentPaste,
+                                        contentDescription = strings.pasteUrl,
+                                        modifier = Modifier.size(20.dp)
+                                    )
+                                }
+                            }
+                            if (selectedSubTab == 0) {
+                                IconButton(
+                                    onClick = { onOpenWebExtractor(urlInput) },
+                                    enabled = urlInput.isNotBlank(),
+                                    modifier = Modifier.testTag("primary_action_button")
+                                ) {
+                                    Surface(
+                                        modifier = Modifier.size(38.dp),
+                                        shape = RoundedCornerShape(9.dp),
+                                        color = if (urlInput.isNotBlank()) {
+                                            VioletPrimary
+                                        } else {
+                                            DarkOutline.copy(alpha = 0.55f)
+                                        }
+                                    ) {
+                                        Box(contentAlignment = Alignment.Center) {
+                                            Icon(
+                                                imageVector = Icons.Filled.Search,
+                                                contentDescription = strings.btnOpenExtract,
+                                                tint = if (urlInput.isNotBlank()) {
+                                                    MaterialTheme.colorScheme.onPrimary
+                                                } else {
+                                                    TextMuted
+                                                },
+                                                modifier = Modifier.size(20.dp)
+                                            )
+                                        }
+                                    }
                                 }
                             }
                         }
@@ -257,45 +298,39 @@ fun TaskScreen(
                     )
                 }
 
-                Spacer(Modifier.height(20.dp))
+                if (selectedSubTab == 1) {
+                    Spacer(Modifier.height(20.dp))
 
-                // Primary Action Button centered like Screenshot 1
-                Button(
-                    onClick = {
-                        if (selectedSubTab == 0) {
-                            onOpenWebExtractor(urlInput)
-                        } else {
-                            onStartDirectDownload()
-                        }
-                    },
-                    enabled = urlInput.isNotBlank(),
-                    modifier = Modifier
-                        .align(Alignment.CenterHorizontally)
-                        .height(48.dp)
-                        .testTag("primary_action_button"),
-                    shape = RoundedCornerShape(8.dp),
-                    colors = ButtonDefaults.buttonColors(
-                        containerColor = VioletPrimary,
-                        contentColor = MaterialTheme.colorScheme.onPrimary
-                    )
-                ) {
-                    Icon(
-                        imageVector = if (selectedSubTab == 0) Icons.Filled.Language else Icons.Filled.Download,
-                        contentDescription = null,
-                        modifier = Modifier.size(18.dp)
-                    )
-                    Spacer(Modifier.width(8.dp))
-                    Text(
-                        text = if (selectedSubTab == 0) {
-                            strings.btnOpenExtract
-                        } else {
-                            strings.btnStartDownload
-                        },
-                        style = MaterialTheme.typography.labelLarge
-                    )
+                    // Primary Action Button for direct stream download
+                    Button(
+                        onClick = { onStartDirectDownload() },
+                        enabled = urlInput.isNotBlank(),
+                        modifier = Modifier
+                            .align(Alignment.CenterHorizontally)
+                            .height(48.dp)
+                            .testTag("primary_action_button"),
+                        shape = RoundedCornerShape(8.dp),
+                        colors = ButtonDefaults.buttonColors(
+                            containerColor = VioletPrimary,
+                            contentColor = MaterialTheme.colorScheme.onPrimary
+                        )
+                    ) {
+                        Icon(
+                            imageVector = Icons.Filled.Download,
+                            contentDescription = null,
+                            modifier = Modifier.size(18.dp)
+                        )
+                        Spacer(Modifier.width(8.dp))
+                        Text(
+                            text = strings.btnStartDownload,
+                            style = MaterialTheme.typography.labelLarge
+                        )
+                    }
+
+                    Spacer(Modifier.height(28.dp))
+                } else {
+                    Spacer(Modifier.height(24.dp))
                 }
-
-                Spacer(Modifier.height(28.dp))
 
                 // Quick-Launch Video Site Presets (MP4)
                 Text(
