@@ -758,22 +758,34 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         val isMuxedAudioChoice = chosenAudio?.isMuxedVideoSource == true
         if (state.outputType == MediaOutputType.VIDEO && isMuxedAudioChoice && chosenAudio != null) {
             val embeddedTrackIdx = MediaStreamParser.extractPreferredAudioTrackIndex(chosenAudio.targetUrl)
-            val resolvedStreamUrl = if (embeddedTrackIdx != null) {
-                MediaStreamParser.appendAudioTrackFragment(option.targetUrl, embeddedTrackIdx)
+            val resolvedStreamUrl: String
+            val finalFormatTag: String
+            if (embeddedTrackIdx != null) {
+                resolvedStreamUrl = MediaStreamParser.appendAudioTrackFragment(option.targetUrl, embeddedTrackIdx)
+                finalFormatTag = if (chosenAudio.audioLanguageLabel.isNotBlank()) {
+                    "${option.formatTag} • ${chosenAudio.audioLanguageLabel}"
+                } else option.formatTag
             } else {
                 val pool = (allPickerVideoVariants + state.options).distinctBy { "${it.targetUrl}#${it.languageCode}" }
                 val langMatches = pool.filter { matchesMuxedLanguage(it, chosenAudio) }
-                val matchedVideo = when {
-                    langMatches.isNotEmpty() && option.height > 0 ->
-                        langMatches.minByOrNull { kotlin.math.abs(it.height - option.height) } ?: langMatches.first()
-                    langMatches.isNotEmpty() -> langMatches.first()
-                    else -> chosenAudio
+                val exactHeightMatch = if (option.height > 0) {
+                    langMatches.firstOrNull { it.height == option.height }
+                } else {
+                    langMatches.firstOrNull()
                 }
-                matchedVideo.targetUrl
+                if (exactHeightMatch != null) {
+                    resolvedStreamUrl = exactHeightMatch.targetUrl
+                    finalFormatTag = if (chosenAudio.audioLanguageLabel.isNotBlank()) {
+                        "${option.formatTag} • ${chosenAudio.audioLanguageLabel}"
+                    } else option.formatTag
+                } else {
+                    // Preserve the user's chosen resolution (e.g. 2160p/1440p) instead of downgrading to a lower-height track
+                    resolvedStreamUrl = option.targetUrl
+                    finalFormatTag = if (option.audioLanguageLabel.isNotBlank()) {
+                        "${option.formatTag} • ${option.audioLanguageLabel}"
+                    } else option.formatTag
+                }
             }
-            val finalFormatTag = if (chosenAudio.audioLanguageLabel.isNotBlank()) {
-                "${option.formatTag} • ${chosenAudio.audioLanguageLabel}"
-            } else option.formatTag
             engine.enqueueDownload(
                 title = state.title,
                 sourceUrl = state.sourceUrl,
@@ -796,8 +808,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             val pool = (allPickerVideoVariants + state.options).distinctBy { "${it.targetUrl}#${it.languageCode}" }
             val langMatches = pool.filter { matchesMuxedLanguage(it, chosenAudio) }
             when {
-                langMatches.isNotEmpty() && option.height > 0 ->
-                    langMatches.minByOrNull { kotlin.math.abs(it.height - option.height) } ?: langMatches.first()
+                option.height > 0 -> langMatches.firstOrNull { it.height == option.height } ?: option
                 langMatches.isNotEmpty() -> langMatches.first()
                 else -> option
             }
@@ -1970,10 +1981,24 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             selectedAudio: StreamQualityOption?
         ): List<StreamQualityOption> {
             if (allVariants.isEmpty()) return emptyList()
-            val filtered = if (selectedAudio != null &&
+            val langMatched = if (selectedAudio != null &&
                 (selectedAudio.audioLanguageLabel.isNotBlank() || selectedAudio.languageCode.isNotBlank())
             ) {
-                allVariants.filter { matchesMuxedLanguage(it, selectedAudio) }.ifEmpty { allVariants }
+                allVariants.filter { matchesMuxedLanguage(it, selectedAudio) }
+            } else {
+                emptyList()
+            }
+            val filtered = if (langMatched.isNotEmpty() && selectedAudio != null) {
+                val matchedHeights = langMatched.map { it.height }.filter { it > 0 }.toSet()
+                val maxMatchedHeight = matchedHeights.maxOrNull() ?: 0
+                val extraResolutions = allVariants.filter { opt ->
+                    !matchesMuxedLanguage(opt, selectedAudio) &&
+                        opt.height > 0 &&
+                        opt.height !in matchedHeights &&
+                        (opt.height > maxMatchedHeight ||
+                            (opt.audioLanguageLabel.isBlank() && opt.languageCode.isBlank()))
+                }
+                langMatched + extraResolutions
             } else {
                 allVariants
             }

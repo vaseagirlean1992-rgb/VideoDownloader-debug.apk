@@ -344,8 +344,14 @@ class DownloadEngine(
                 )
                 dao.updateTask(task)
 
-                val effectiveConns = (if (totalSegs >= 100) maxOf(settings.maxConnections, 6) else settings.maxConnections)
-                    .coerceIn(1, 8)
+                val isLiveTranscode = isLiveTranscodeStream(task.streamUrl) ||
+                    isLiveTranscodeStream(videoSegUrls.firstOrNull().orEmpty())
+                val effectiveConns = if (isLiveTranscode) {
+                    1
+                } else {
+                    (if (totalSegs >= 100) maxOf(settings.maxConnections, 6) else settings.maxConnections)
+                        .coerceIn(1, 8)
+                }
                 val originHeader = MediaStreamParser.originFromUrl(task.refererUrl)
                 val cachedCookie = (videoSegUrls.firstOrNull() ?: audioSegUrls.firstOrNull())?.let {
                     MediaStreamParser.safeCookieFor(it)
@@ -558,8 +564,14 @@ class DownloadEngine(
                 )
                 dao.updateTask(task)
 
-                val effectiveConns = (if (totalSegs >= 100) maxOf(settings.maxConnections, 6) else settings.maxConnections)
-                    .coerceIn(1, 8)
+                val isLiveTranscode = isLiveTranscodeStream(task.streamUrl) ||
+                    isLiveTranscodeStream(parsed.segments.firstOrNull()?.url.orEmpty())
+                val effectiveConns = if (isLiveTranscode) {
+                    1
+                } else {
+                    (if (totalSegs >= 100) maxOf(settings.maxConnections, 6) else settings.maxConnections)
+                        .coerceIn(1, 8)
+                }
                 val originHeader = MediaStreamParser.originFromUrl(task.refererUrl)
                 val cachedCookie = (parsed.segments.firstOrNull()?.url ?: audioSegs.firstOrNull()?.url)?.let {
                     MediaStreamParser.safeCookieFor(it)
@@ -1063,6 +1075,14 @@ class DownloadEngine(
                 onInFlightDelta?.invoke(-reportedInFlight)
             }
         }
+    }
+
+    private fun isLiveTranscodeStream(url: String): Boolean {
+        if (url.isBlank()) return false
+        val lower = url.lowercase()
+        return lower.contains("transcodereasons=") ||
+            lower.contains("playsessionid=") ||
+            lower.contains("transcodingmaxaudiochannels=")
     }
 
     private fun skipExactBytes(input: java.io.InputStream, bytesToSkip: Long, scratch: ByteArray) {

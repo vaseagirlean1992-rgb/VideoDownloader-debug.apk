@@ -210,12 +210,17 @@ fun QualityPickerDialog(
                             val primaryColor = if (isSelected) MintSection else MaterialTheme.colorScheme.onSurface
                             val secondaryColor = if (isSelected) MintSection else TextSecondary
 
+                            val optionMatchesSelectedAudio = selectedAudio == null ||
+                                (option.audioLanguageLabel.isBlank() && option.languageCode.isBlank() && !option.isMuxedVideoSource) ||
+                                (option.audioLanguageLabel.isNotBlank() && option.audioLanguageLabel.equals(selectedAudio.audioLanguageLabel, true)) ||
+                                (option.languageCode.isNotBlank() && option.languageCode.equals(selectedAudio.languageCode, true))
+
                             val displayLangLabel = selectedAudio
-                                ?.takeIf { hasMultiAudioChoice && it.audioLanguageLabel.isNotBlank() }
+                                ?.takeIf { hasMultiAudioChoice && optionMatchesSelectedAudio && it.audioLanguageLabel.isNotBlank() }
                                 ?.audioLanguageLabel
                                 ?: option.audioLanguageLabel
                             val displayAudioKbps = selectedAudio
-                                ?.takeIf { hasMultiAudioChoice && it.audioBitrateKbps > 0 }
+                                ?.takeIf { hasMultiAudioChoice && optionMatchesSelectedAudio && it.audioBitrateKbps > 0 }
                                 ?.audioBitrateKbps
                                 ?: option.audioBitrateKbps
 
