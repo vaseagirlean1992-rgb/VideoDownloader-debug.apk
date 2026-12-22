@@ -101,6 +101,7 @@ jobs:
             Download VideoDownloader-debug.apk below and install it on Android.
           files: release-apk/VideoDownloader-debug.apk
           overwrite_files: true
-          make_latest: true
+          prerelease: true
+          make_latest: false
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
