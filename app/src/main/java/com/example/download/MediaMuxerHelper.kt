@@ -3031,6 +3031,27 @@ object MediaMuxerHelper {
         }
     }
 
+    /**
+     * Fail-safe check: returns true ONLY when bytes form a valid MP4 init segment
+     * with NO CENC/Widevine encryption boxes (encv, enca, sinf, schm, tenc).
+     */
+    fun isVerifiedClearMp4Init(bytes: ByteArray): Boolean {
+        if (bytes.size < 16) return false
+        val tmp = try {
+            File.createTempFile("mp4init_", ".bin")
+        } catch (_: Throwable) {
+            return false
+        }
+        return try {
+            tmp.writeBytes(bytes)
+            looksLikeMp4File(tmp) && !containsEncryptedMp4Track(tmp)
+        } catch (_: Throwable) {
+            false
+        } finally {
+            tmp.delete()
+        }
+    }
+
     private fun inspectMp4RangeForEncryption(
         raf: RandomAccessFile,
         startPos: Long,
@@ -3068,7 +3089,7 @@ object MediaMuxerHelper {
             if (boxSize < headerSize || pos + boxSize > endPos) break
             val boxEnd = pos + boxSize
             when (type) {
-                "encv", "enca", "sinf", "schm", "tenc", "pssh" -> return true
+                "encv", "enca", "sinf", "schm", "tenc" -> return true
                 "stsd" -> {
                     val childStart = pos + headerSize + 8L
                     if (childStart < boxEnd && inspectMp4RangeForEncryption(raf, childStart, boxEnd, depth + 1, moofBudget)) {
