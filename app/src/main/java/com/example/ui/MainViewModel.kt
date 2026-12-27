@@ -1759,6 +1759,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                                                 availableAudioTracks = emptyList(),
                                                 isMultiVariant = false,
                                                 isDrmProtected = true,
+                                                drmReason = result.drmReason,
                                                 isProbing = false
                                             )
                                         } else {

@@ -3024,7 +3024,7 @@ object MediaMuxerHelper {
         if (!looksLikeMp4File(file)) return false
         return try {
             RandomAccessFile(file, "r").use { raf ->
-                inspectMp4RangeForEncryption(raf, 0L, raf.length(), depth = 0, moofBudget = intArrayOf(3))
+                inspectMp4RangeForEncryptionBox(raf, 0L, raf.length(), depth = 0, moofBudget = intArrayOf(3)) != null
             }
         } catch (_: Throwable) {
             false
@@ -3032,34 +3032,48 @@ object MediaMuxerHelper {
     }
 
     /**
-     * Fail-safe check: returns true ONLY when bytes form a valid MP4 init segment
+     * Fail-safe check: returns null ONLY when bytes form a valid MP4 init/segment
      * with NO CENC/Widevine encryption boxes (encv, enca, sinf, schm, tenc).
+     * Otherwise returns a short reason token (e.g. "encv", "sinf", "NOT_MP4", "TOO_SHORT").
      */
-    fun isVerifiedClearMp4Init(bytes: ByteArray): Boolean {
-        if (bytes.size < 16) return false
+    fun inspectMp4EncryptionBox(bytes: ByteArray): String? {
+        if (bytes.size < 16) return "TOO_SHORT(${bytes.size})"
         val tmp = try {
             File.createTempFile("mp4init_", ".bin")
         } catch (_: Throwable) {
-            return false
+            return "TMP_ERR"
         }
         return try {
             tmp.writeBytes(bytes)
-            looksLikeMp4File(tmp) && !containsEncryptedMp4Track(tmp)
-        } catch (_: Throwable) {
-            false
+            if (!looksLikeMp4File(tmp)) {
+                val head = bytes.copyOfRange(0, minOf(8, bytes.size))
+                    .joinToString("") { b -> if (b in 32..126) b.toInt().toChar().toString() else "." }
+                return "NOT_MP4:$head"
+            }
+            RandomAccessFile(tmp, "r").use { raf ->
+                inspectMp4RangeForEncryptionBox(raf, 0L, raf.length(), depth = 0, moofBudget = intArrayOf(3))
+            }
+        } catch (t: Throwable) {
+            "ERR:${t.javaClass.simpleName}"
         } finally {
             tmp.delete()
         }
     }
 
-    private fun inspectMp4RangeForEncryption(
+    /**
+     * Fail-safe check: returns true ONLY when bytes form a valid MP4 init segment
+     * with NO CENC/Widevine encryption boxes (encv, enca, sinf, schm, tenc).
+     */
+    fun isVerifiedClearMp4Init(bytes: ByteArray): Boolean = inspectMp4EncryptionBox(bytes) == null
+
+    private fun inspectMp4RangeForEncryptionBox(
         raf: RandomAccessFile,
         startPos: Long,
         endPos: Long,
         depth: Int,
         moofBudget: IntArray
-    ): Boolean {
-        if (depth > 8 || startPos >= endPos) return false
+    ): String? {
+        if (depth > 8 || startPos >= endPos) return null
         val hdr = ByteArray(16)
         var pos = startPos
         while (pos + 8L <= endPos) {
@@ -3089,30 +3103,26 @@ object MediaMuxerHelper {
             if (boxSize < headerSize || pos + boxSize > endPos) break
             val boxEnd = pos + boxSize
             when (type) {
-                "encv", "enca", "sinf", "schm", "tenc" -> return true
+                "encv", "enca", "sinf", "schm", "tenc" -> return type
                 "stsd" -> {
                     val childStart = pos + headerSize + 8L
-                    if (childStart < boxEnd && inspectMp4RangeForEncryption(raf, childStart, boxEnd, depth + 1, moofBudget)) {
-                        return true
+                    if (childStart < boxEnd) {
+                        inspectMp4RangeForEncryptionBox(raf, childStart, boxEnd, depth + 1, moofBudget)?.let { return it }
                     }
                 }
                 "moov", "trak", "mdia", "minf", "stbl", "traf" -> {
-                    if (inspectMp4RangeForEncryption(raf, pos + headerSize, boxEnd, depth + 1, moofBudget)) {
-                        return true
-                    }
+                    inspectMp4RangeForEncryptionBox(raf, pos + headerSize, boxEnd, depth + 1, moofBudget)?.let { return it }
                 }
                 "moof" -> {
                     if (moofBudget[0] > 0) {
                         moofBudget[0]--
-                        if (inspectMp4RangeForEncryption(raf, pos + headerSize, boxEnd, depth + 1, moofBudget)) {
-                            return true
-                        }
+                        inspectMp4RangeForEncryptionBox(raf, pos + headerSize, boxEnd, depth + 1, moofBudget)?.let { return it }
                     }
                 }
             }
             pos = boxEnd
         }
-        return false
+        return null
     }
 
     fun convertMpegTsToMp4IfNeeded(

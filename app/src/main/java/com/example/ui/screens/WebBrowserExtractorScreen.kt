@@ -2254,9 +2254,14 @@ fun WebBrowserExtractorScreen(
                                     if (stream.isDrmProtected) {
                                         FilledTonalButton(
                                             onClick = {
+                                                val toastMsg = if (stream.drmReason.isNotBlank()) {
+                                                    "${strings.drmProtectedToast} (${stream.drmReason})"
+                                                } else {
+                                                    strings.drmProtectedToast
+                                                }
                                                 android.widget.Toast.makeText(
                                                     context,
-                                                    strings.drmProtectedToast,
+                                                    toastMsg,
                                                     android.widget.Toast.LENGTH_LONG
                                                 ).show()
                                             },
